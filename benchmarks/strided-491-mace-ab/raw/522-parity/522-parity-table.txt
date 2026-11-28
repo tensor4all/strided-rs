@@ -38,7 +38,7 @@
 | Apple M5 | cg-vjp | f32 | 128 | 4T | 0.813 | 0.700 | 0.672 | 0.86 | 7.7 -> 6.3 |
 | Apple M5 | cg-vjp | f32 | 1024 | 4T | 0.827 | 0.707 | 0.656 | 0.85 | 62.9 -> 53.7 |
 
-## f32 4T vs 131baaa (x86-64; strided median ms; 131baaa = raw/522-x86/campaign.txt, 03e8760 = raw/522-rebaseline)
+## f32 4T vs 131baaa (x86-64; strided median ms, FUSED vjp call for cg-vjp rows (not the split total of the other tables); 131baaa = raw/522-x86/campaign.txt, 03e8760 = raw/522-rebaseline)
 | cell | dtype | atoms | 4T @131baaa | 4T @03e8760 | change | llmlip change |
 |---|---|---|---|---|---|---|
 | cg-fwd | f32 | 128 | 2.31 | 2.50 | +8.3 % | -7.5 % |

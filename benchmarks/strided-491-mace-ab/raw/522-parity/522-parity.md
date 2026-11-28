@@ -11,10 +11,10 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 
 | | x86-64 | Apple M5 |
 |---|---|---|
-| host | EVO-X2, Ryzen AI MAX+ 395, Linux, `PIN=1 SETTLE=5` | Apple M5 Max, macOS 26.7.2, `PIN=0 SETTLE=5` (no core binding) |
+| host | EVO-X2, Ryzen AI MAX+ 395, Linux, `PIN=1 SETTLE=5` for the **after** campaign (`raw/522-rebaseline`); the `raw/496-after` before campaign has no `host.txt`/`commands.txt`, so its pinning and settle are **not recorded** | Apple M5 Max, macOS 26.7.2, `PIN=0 SETTLE=5` (no core binding) |
 | SIMD | V4 (AVX-512): 8 f64 / 16 f32 lanes | NEON: 2 f64 / 4 f32 lanes |
-| **before** | `raw/496-after` — the state after the #496 fix (#497, fe97a7b), **before** #499 and #501 | `raw/500-before4` — main `dcdf3f0` (**includes** #499), **before** #501 |
-| **after** | `raw/522-rebaseline` — main **`03e8760`** | `raw/500-after7` — code at **`6c86031`** (#501) |
+| **before** | `raw/496-after` — recorded on the #496 fix branch; I take it to be the state of #497 (`fe97a7b`), **before** #499 and #501. No commit is recorded in the directory, so that tie is inferred | `raw/500-before4` — main `dcdf3f0` (**includes** #499), **before** #501 |
+| **after** | `raw/522-rebaseline` — main **`03e8760`** | `raw/500-after7` — `commands.txt` records the branch `perf/500-aarch64-m5` (main `dcdf3f0` + the #501 kernel), not a SHA; I take it to equal `6c86031` (#501, whose parent is `dcdf3f0`), inferred, not recorded |
 
 - **The two "before" states are different commits**, so the before/after column is *not* the same change on both platforms:
   x86-64 spans #498/#499/#501 (and later), M5 spans #501 only.
@@ -24,7 +24,7 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 - The vjp **before** and **after (split)** columns time strided's x/w/y as three separate calls, which is what
   `raw/496-after` recorded, so those two columns are like for like. **after (fused)** is the one-pass call added
   with #499 and is not comparable to `496-after`.
-- llmlip is the out-of-repo tree recorded in each `host.txt`, assumed unchanged between campaigns, not verified.
+- llmlip is an out-of-repo tree. Only `raw/522-rebaseline/host.txt` records its pin (`6bfb0418`); `raw/522-x86/host.txt` and `raw/496-after` do not, so "llmlip unchanged between campaigns" is an assumption, not a verified fact, for the 131baaa and 496-after columns.
 
 ## x86-64 — before = `496-after`, after = `03e8760`
 
@@ -70,6 +70,8 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 
 ## Unexplained: f32 4T is 8-11 % slower at `03e8760` than at `131baaa` (x86-64)
 
+Strided medians in this table are the **fused** VJP call for `cg-vjp` rows (as in `raw/522-rebaseline-table.txt`), so they differ from the split-total `strided ms` column of the tables above (e.g. vjp f32 1024 4T: 57.87 ms fused here, 67.8 ms split above). The percentages compare like with like (fused vs fused).
+
 | cell | dtype | atoms | 4T @131baaa | 4T @03e8760 | change | llmlip change |
 |---|---|---|---|---|---|---|
 | cg-fwd | f32 | 128 | 2.31 | 2.50 | +8.3 % | -7.5 % |
@@ -82,7 +84,7 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 | cg-vjp | f64 | 1024 | 97.01 | 97.54 | +0.5 % | +0.8 % |
 
 All four **f32** 4T cells moved +8.1 / +8.3 / +10.1 / +11.0 % while **f64** 4T stayed within ±3 % and
-llmlip's own medians stayed within ±0.5 % (one cell, f32 fwd 128, -7.5 %). `strided-multilinear` is unchanged
+llmlip's own medians moved by ≤ 0.9 % in six of the eight cells, but by -7.5 % (f32 fwd 128) and -5.8 % (**f64** vjp 128) in two, so llmlip's own run-to-run movement at 4T is not negligible either. `strided-multilinear` is unchanged
 between the two commits but `strided-basic` changed (tile walk #526, alias checks #524, `serial_cost` #521); **it
 was not bisected and is not attributed to noise.** The same anchor cell spans about 10 % within the one
 `522-rebaseline` campaign, so +8.1 / +8.3 % are inside that floor and +10.1 / +11.0 % are not. Both tables are
@@ -122,12 +124,11 @@ Reading, scoped to what the rows show:
   in llmlip's *f64* path. The consequence is where most of strided's advantage comes from: at 1T VJP strided is
   **4.1-4.5x ahead in f64 and 1.7-2.0x ahead in f32**.
 - Forward, x86-64 1T: same shape (llmlip 2.25-2.26x, strided 1.56-1.74x), smaller effect on the ratio.
-- **Not x86-only-proof, so not generalised:** at 4T the x86-64 llmlip speedups fall to 1.16-1.63x (forward 1.16-1.20x), and on
+- **Not x86-only-proof, so not generalised:** at 4T the x86-64 llmlip speedups are 1.16-2.88x (forward 1.16-1.20x, VJP 1.63-2.88x; the 128-atom VJP cell at 2.88x is also above the 2x limit), and on
   **Apple M5** llmlip's VJP f64/f32 is 1.60-1.75x, *below* the limit, strided's 1.72-1.87x. There the f64 advantage
   is only 1.35-1.40x and the f32 one 1.49-1.52x, i.e. llmlip's f64 VJP is not unusually slow on the M5. (The record
   has llmlip's f64 VJP at 1560 ms on x86-64 vs 393 ms on M5, which is consistent with this but is an observation, not a
   proven cause: there is no llmlip profile.)
 - `cg-vjp f32` is below 1 on both platforms (x86-64 0.586 / 0.511 fused at 1T; M5 0.664 / 0.664), so there is no
-  x86-only regression. The f32/f64 VJP code path in strided is identical in kernel tier and instruction count
-  (`raw/522-rebaseline/522-diagnosis.txt`), so there is no f32-specific cost left to fix in strided.
+  x86-only regression. In `522-diagnosis.txt` the f32 and f64 VJP code are the same kernel tier with equal instruction counts in 10 sampled shape pairs (the `SegPolyPlan` entry points differ by ≤ 7 instructions); that file does not establish that the sampled shapes cover the hot path, and `perf` counters were unavailable. So: no f32-specific cost was *found* in strided, not proven absent.
 - Cross-platform comparison is of direction only: absolute times and ratios come from different CPUs, llmlip builds and pinning.

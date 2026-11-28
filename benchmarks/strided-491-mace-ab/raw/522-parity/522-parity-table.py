@@ -4,7 +4,7 @@ usage: python3 raw/522-parity/522-parity-table.py   (from benchmarks/strided-491
 ratio = strided / llmlip, per platform; LOWER = strided faster.
 vjp 'before'/'after' use strided's SPLIT total (x+w+y as three calls), which is what
 raw/496-after recorded, so the column is like for like; 'fused' is the one-pass call (#499)."""
-import json, glob, os, re
+import json, glob, os
 R = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 def cells(d):
     out = {}
@@ -17,14 +17,16 @@ def campaign(d):  # cells from a campaign.txt (no per-cell files); skip the anch
         if l.startswith('=== cg-') and i + 1 < len(lines) and lines[i+1].startswith('{'):
             r = json.loads(lines[i+1]); out[(r['cell'], r['dtype'], r['threads'], r['atoms'])] = r
     return out
-def med(r, which):
+def med(r, which, d_is_prefused=False):
     t = r['timings']; L = t['llmlip']['median_ns']
     if r['cell'] == 'cg-fwd': S = t['strided']['median_ns']
     elif which == 'fused': S = t['strided_vjp_fused']['median_ns']
-    else: S = t.get('strided_split_total_ns', t.get('strided_total_ns'))
+    elif 'strided_split_total_ns' in t: S = t['strided_split_total_ns']
+    elif d_is_prefused: S = t['strided_total_ns']  # 496-after: total == x+w+y, no fused call existed
+    else: raise KeyError('no split total in record')
     return S, L
 def row(plat, k, b, a):
-    sb, lb = med(b, 'split'); sa, la = med(a, 'split')
+    sb, lb = med(b, 'split', 'strided_vjp_fused' not in b['timings'] if b['cell']=='cg-vjp' else False); sa, la = med(a, 'split')
     fused = ''
     if k[0] == 'cg-vjp': sf, lf = med(a, 'fused'); fused = f'{sf/lf:.3f}'
     return (f'| {plat} | {k[0]} | {k[1]} | {k[3]} | {k[2]}T | {sb/lb:.3f} | {sa/la:.3f} | {fused} | '
@@ -38,7 +40,7 @@ for k in sorted(xa, key=ORDER): print(row('x86-64', k, xb[k], xa[k]))
 print('\n## Apple M5 Max  before = raw/500-before4 (dcdf3f0), after = raw/500-after7 (#501 code, 6c86031)')
 print(hdr); mb, ma = cells('500-before4'), cells('500-after7')
 for k in sorted(ma, key=ORDER): print(row('Apple M5', k, mb[k], ma[k]))
-print('\n## f32 4T vs 131baaa (x86-64; strided median ms; 131baaa = raw/522-x86/campaign.txt, 03e8760 = raw/522-rebaseline)')
+print('\n## f32 4T vs 131baaa (x86-64; strided median ms, FUSED vjp call for cg-vjp rows (not the split total of the other tables); 131baaa = raw/522-x86/campaign.txt, 03e8760 = raw/522-rebaseline)')
 print('| cell | dtype | atoms | 4T @131baaa | 4T @03e8760 | change | llmlip change |\n|---|---|---|---|---|---|---|')
 o = campaign('522-x86')
 for dt in ('f32', 'f64'):
