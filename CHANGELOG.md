@@ -6,6 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-nn`: softmax over any axis, forward and VJP (#504, A4)
+
+`softmax_axis_{f32,f64}` and `softmax_vjp_axis_{f32,f64}` take `AxisShape { inner, axis_len, outer }` (column-major
+`[inner, axis_len, outer]`, softmax over the middle axis) plus `softmax_axis_scratch_len` / `softmax_vjp_axis_scratch_len`.
+`inner == 1` delegates to `softmax_axis0_*` unchanged. `inner > 1` walks the strided axis in place (no transpose, no copy)
+with per-column running max/sum in caller scratch. `SoftmaxError` gains `ShapeMismatch` (additive variant on a public
+enum: exhaustive matches must add an arm). `softmax_axis0_*` is untouched. Numerics and measurements: see the PR.
+
 ### `strided-basic`: `UpdatePlan::serial_cost`, with the semantics of `CopyPlan::serial_cost`
 
 `UpdatePlan::serial_cost::<T>()` returns the serial `Duration` one replay of the plan is priced at: the element count times the rate the update replay's own width decision uses. That rate is the one `CopyPlan` uses for the same layout, because both replay the same fused traversal. It does not depend on `alpha` or `beta`. `T` is a parameter because the working set in bytes picks the cache level. A caller that runs `UpdatePlan`s under its own outer split can price them without restating the model, as #521 allows for `CopyPlan`. Additive only.
