@@ -9,7 +9,8 @@ R = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..')
 def cells(d):
     out = {}
     for f in glob.glob(f'{R}/{d}/cg-*.jsonl'):
-        r = json.loads(open(f).read().splitlines()[-1]); out[(r['cell'], r['dtype'], r['threads'], r['atoms'])] = r
+        ls = open(f).read().splitlines(); assert len(ls) == 1, f'{f}: expected one record'
+        r = json.loads(ls[0]); out[(r['cell'], r['dtype'], r['threads'], r['atoms'])] = r
     return out
 def campaign(d):  # cells from a campaign.txt (no per-cell files); skip the anchor reads
     out = {}; lines = open(f'{R}/{d}/campaign.txt').read().splitlines()
