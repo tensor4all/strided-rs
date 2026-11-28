@@ -89,14 +89,45 @@ was not bisected and is not attributed to noise.** The same anchor cell spans ab
 measurements; neither supersedes the other. Not measured: `perf stat` counters (`perf_event_paranoid=4`, no root),
 the Intel minisforum host, any M5 run at `03e8760`.
 
-## What remains is a scaling difference, not a regression
+## What remains: is strided at its width limit? (f64 -> f32 columns, so the reasoning can be checked)
 
-f64 -> f32 speedup at 1T / 1024 atoms, x86-64 `03e8760`:
+Going f64 -> f32 doubles the lanes (x86-64 V4: 8 -> 16; M5 NEON: 2 -> 4), so a precision change alone can buy
+**at most 2x** on a kernel that is bound by lane width. A speedup above 2x therefore cannot come from the f32 path
+being better; the extra factor has to sit in the slower f64 path. This is *not* "strided has headroom to reach
+llmlip's 3.6x" — that would exceed the limit.
 
-cg-fwd: strided 1.56x, llmlip 2.26x
-cg-vjp: strided 1.72x, llmlip 3.63x
+| platform | cell | atoms | threads | strided f64/f32 | llmlip f64/f32 | strided ahead f64 (1/ratio) | strided ahead f32 (1/ratio) |
+|---|---|---|---|---|---|---|---|
+| x86-64 @03e8760 | cg-fwd | 128 | 1T | 1.74x | 2.25x | 4.81x | 3.74x |
+| x86-64 @03e8760 | cg-fwd | 128 | 4T | 1.79x | 1.16x | 2.31x | 3.56x |
+| x86-64 @03e8760 | cg-fwd | 1024 | 1T | 1.56x | 2.26x | 4.38x | 3.02x |
+| x86-64 @03e8760 | cg-fwd | 1024 | 4T | 1.44x | 1.20x | 2.19x | 2.62x |
+| x86-64 @03e8760 | cg-vjp | 128 | 1T | 1.62x | 4.26x | 4.49x | 1.71x |
+| x86-64 @03e8760 | cg-vjp | 128 | 4T | 1.68x | 2.88x | 2.93x | 1.72x |
+| x86-64 @03e8760 | cg-vjp | 1024 | 1T | 1.72x | 3.63x | 4.13x | 1.96x |
+| x86-64 @03e8760 | cg-vjp | 1024 | 4T | 1.69x | 1.63x | 2.69x | 2.79x |
+| Apple M5 @6c86031 | cg-fwd | 128 | 1T | 1.83x | 2.42x | 4.23x | 3.20x |
+| Apple M5 @6c86031 | cg-fwd | 128 | 4T | 1.92x | 1.42x | 2.68x | 3.64x |
+| Apple M5 @6c86031 | cg-fwd | 1024 | 1T | 1.73x | 2.42x | 4.17x | 2.99x |
+| Apple M5 @6c86031 | cg-fwd | 1024 | 4T | 1.82x | 1.47x | 2.56x | 3.17x |
+| Apple M5 @6c86031 | cg-vjp | 128 | 1T | 1.72x | 1.60x | 1.40x | 1.51x |
+| Apple M5 @6c86031 | cg-vjp | 128 | 4T | 1.87x | 1.75x | 1.39x | 1.49x |
+| Apple M5 @6c86031 | cg-vjp | 1024 | 1T | 1.78x | 1.60x | 1.35x | 1.51x |
+| Apple M5 @6c86031 | cg-vjp | 1024 | 4T | 1.87x | 1.67x | 1.37x | 1.52x |
 
-`cg-vjp f32` now sits below 1 on both platforms (x86-64 0.586 / 0.511 fused at 1T, M5 0.664 / 0.664). The
-f32/f64 VJP code path is identical in kernel tier and instruction count (`raw/522-rebaseline/522-diagnosis.txt`), so
-the remaining gap sits in how llmlip's f32 scales (3.63x vs strided 1.72x); no f32-specific cost is left in strided.
-That reading of llmlip is an observation, not a proven cause (no llmlip profile).
+Reading, scoped to what the rows show:
+
+- **x86-64 VJP: strided is at the limit, llmlip is not.** Strided's f64/f32 speedup is 1.62-1.72x in all four VJP
+  cells (limit 2x); llmlip's is 4.26x / 3.63x at 1T (and 2.88x at 128 atoms 4T), above the limit, so the extra factor is
+  in llmlip's *f64* path. The consequence is where most of strided's advantage comes from: at 1T VJP strided is
+  **4.1-4.5x ahead in f64 and 1.7-2.0x ahead in f32**.
+- Forward, x86-64 1T: same shape (llmlip 2.25-2.26x, strided 1.56-1.74x), smaller effect on the ratio.
+- **Not x86-only-proof, so not generalised:** at 4T the x86-64 llmlip speedups fall to 1.16-1.63x (forward 1.16-1.20x), and on
+  **Apple M5** llmlip's VJP f64/f32 is 1.60-1.75x, *below* the limit, strided's 1.72-1.87x. There the f64 advantage
+  is only 1.35-1.40x and the f32 one 1.49-1.52x, i.e. llmlip's f64 VJP is not unusually slow on the M5. (The record
+  has llmlip's f64 VJP at 1560 ms on x86-64 vs 393 ms on M5, which is consistent with this but is an observation, not a
+  proven cause: there is no llmlip profile.)
+- `cg-vjp f32` is below 1 on both platforms (x86-64 0.586 / 0.511 fused at 1T; M5 0.664 / 0.664), so there is no
+  x86-only regression. The f32/f64 VJP code path in strided is identical in kernel tier and instruction count
+  (`raw/522-rebaseline/522-diagnosis.txt`), so there is no f32-specific cost left to fix in strided.
+- Cross-platform comparison is of direction only: absolute times and ratios come from different CPUs, llmlip builds and pinning.

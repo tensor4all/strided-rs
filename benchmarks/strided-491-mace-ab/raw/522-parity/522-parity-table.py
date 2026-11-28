@@ -46,8 +46,11 @@ for dt in ('f32', 'f64'):
         for n in (128, 1024):
             k = (c, dt, 4, n); s0, l0 = med(o[k], 'fused'); s1, l1 = med(xa[k], 'fused')
             print(f'| {c} | {dt} | {n} | {s0/1e6:.2f} | {s1/1e6:.2f} | {100*(s1/s0-1):+.1f} % | {100*(l1/l0-1):+.1f} % |')
-print('\n## f64 -> f32 speedup at 1T/1024 (x86-64, 03e8760): median(f64)/median(f32)')
-for c in ('cg-fwd', 'cg-vjp'):
-    a, b = xa[(c,'f64',1,1024)], xa[(c,'f32',1,1024)]
-    (s64, l64), (s32, l32) = med(a, 'fused'), med(b, 'fused')
-    print(f'{c}: strided {s64/s32:.2f}x, llmlip {l64/l32:.2f}x')
+print('\n## f64 -> f32 speedup per cell: median(f64 time) / median(f32 time). Width limit = f32 lanes / f64 lanes = 2 on both platforms.')
+print('| platform | cell | atoms | threads | strided f64/f32 | llmlip f64/f32 | strided ahead f64 (1/ratio) | strided ahead f32 (1/ratio) |\n|---|---|---|---|---|---|---|---|')
+for plat, d in (('x86-64 @03e8760', xa), ('Apple M5 @6c86031', ma)):
+    for c in ('cg-fwd', 'cg-vjp'):
+        for n in (128, 1024):
+            for T in (1, 4):
+                (s64, l64), (s32, l32) = med(d[(c,'f64',T,n)], 'fused'), med(d[(c,'f32',T,n)], 'fused')
+                print(f'| {plat} | {c} | {n} | {T}T | {s64/s32:.2f}x | {l64/l32:.2f}x | {l64/s64:.2f}x | {l32/s32:.2f}x |')

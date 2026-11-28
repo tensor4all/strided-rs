@@ -50,6 +50,22 @@
 | cg-vjp | f64 | 128 | 11.81 | 11.81 | +0.0 % | -5.8 % |
 | cg-vjp | f64 | 1024 | 97.01 | 97.54 | +0.5 % | +0.8 % |
 
-## f64 -> f32 speedup at 1T/1024 (x86-64, 03e8760): median(f64)/median(f32)
-cg-fwd: strided 1.56x, llmlip 2.26x
-cg-vjp: strided 1.72x, llmlip 3.63x
+## f64 -> f32 speedup per cell: median(f64 time) / median(f32 time). Width limit = f32 lanes / f64 lanes = 2 on both platforms.
+| platform | cell | atoms | threads | strided f64/f32 | llmlip f64/f32 | strided ahead f64 (1/ratio) | strided ahead f32 (1/ratio) |
+|---|---|---|---|---|---|---|---|
+| x86-64 @03e8760 | cg-fwd | 128 | 1T | 1.74x | 2.25x | 4.81x | 3.74x |
+| x86-64 @03e8760 | cg-fwd | 128 | 4T | 1.79x | 1.16x | 2.31x | 3.56x |
+| x86-64 @03e8760 | cg-fwd | 1024 | 1T | 1.56x | 2.26x | 4.38x | 3.02x |
+| x86-64 @03e8760 | cg-fwd | 1024 | 4T | 1.44x | 1.20x | 2.19x | 2.62x |
+| x86-64 @03e8760 | cg-vjp | 128 | 1T | 1.62x | 4.26x | 4.49x | 1.71x |
+| x86-64 @03e8760 | cg-vjp | 128 | 4T | 1.68x | 2.88x | 2.93x | 1.72x |
+| x86-64 @03e8760 | cg-vjp | 1024 | 1T | 1.72x | 3.63x | 4.13x | 1.96x |
+| x86-64 @03e8760 | cg-vjp | 1024 | 4T | 1.69x | 1.63x | 2.69x | 2.79x |
+| Apple M5 @6c86031 | cg-fwd | 128 | 1T | 1.83x | 2.42x | 4.23x | 3.20x |
+| Apple M5 @6c86031 | cg-fwd | 128 | 4T | 1.92x | 1.42x | 2.68x | 3.64x |
+| Apple M5 @6c86031 | cg-fwd | 1024 | 1T | 1.73x | 2.42x | 4.17x | 2.99x |
+| Apple M5 @6c86031 | cg-fwd | 1024 | 4T | 1.82x | 1.47x | 2.56x | 3.17x |
+| Apple M5 @6c86031 | cg-vjp | 128 | 1T | 1.72x | 1.60x | 1.40x | 1.51x |
+| Apple M5 @6c86031 | cg-vjp | 128 | 4T | 1.87x | 1.75x | 1.39x | 1.49x |
+| Apple M5 @6c86031 | cg-vjp | 1024 | 1T | 1.78x | 1.60x | 1.35x | 1.51x |
+| Apple M5 @6c86031 | cg-vjp | 1024 | 4T | 1.87x | 1.67x | 1.37x | 1.52x |
