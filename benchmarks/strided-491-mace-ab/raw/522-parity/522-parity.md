@@ -11,9 +11,9 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 
 | | x86-64 | Apple M5 |
 |---|---|---|
-| host | EVO-X2, Ryzen AI MAX+ 395, Linux, `PIN=1 SETTLE=5` for the **after** campaign (`raw/522-rebaseline`); the `raw/496-after` before campaign has no `host.txt`/`commands.txt`, so its pinning and settle are **not recorded** | Apple M5 Max, macOS 26.7.2, `PIN=0 SETTLE=5` (no core binding) |
+| host | EVO-X2, Ryzen AI MAX+ 395, Linux, `PIN=1 SETTLE=5` for the **after** campaign (`raw/522-rebaseline`); the `raw/496-after` before campaign pinned the same cpus (1T cpu 4, 4T cpus 4-7, per its `campaign.txt` headers; `campaign.sh` at `fe97a7b` always used `taskset`) but had **no settle pause** (`SETTLE` did not exist yet), and has no `host.txt`/`commands.txt` | Apple M5 Max, macOS 26.7.2, `PIN=0 SETTLE=5` (no core binding) |
 | SIMD | V4 (AVX-512): 8 f64 / 16 f32 lanes | NEON: 2 f64 / 4 f32 lanes |
-| **before** | `raw/496-after` — recorded on the #496 fix branch; I take it to be the state of #497 (`fe97a7b`), **before** #499 and #501. No commit is recorded in the directory, so that tie is inferred | `raw/500-before4` — main `dcdf3f0` (**includes** #499), **before** #501 |
+| **before** | `raw/496-after` — recorded on the #496 fix branch; I take it to be the state of #497 (`fe97a7b`), **before** #499 and #501. No commit is recorded, and the run (2026-11-17 21:58 +0900) **predates** the #496 branch commit (23:04) and `fe97a7b` (23:18), so it measured an uncommitted working tree: anything changed in the last ~hour before commit is unmeasured. The tie is inferred | `raw/500-before4` — main `dcdf3f0` (**includes** #499), **before** #501 |
 | **after** | `raw/522-rebaseline` — main **`03e8760`** | `raw/500-after7` — `commands.txt` records the branch `perf/500-aarch64-m5` (main `dcdf3f0` + the #501 kernel), not a SHA; I take it to equal `6c86031` (#501, whose parent is `dcdf3f0`), inferred, not recorded |
 
 - **The two "before" states are different commits**, so the before/after column is *not* the same change on both platforms:
@@ -21,6 +21,7 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 - **The M5 was NOT re-run at `03e8760`.** Its "after" is the recorded `500-after7`, code at #501.
   Between #501 and `03e8760` main also gained #505, #526 (strided-basic tile walk), #524, #528, etc.; their
   effect on M5 is unmeasured. The x86-64 f32 4T observation below is exactly the kind of effect this leaves open.
+- **The x86-64 harness also changed between the two campaigns** (`git diff fe97a7b 03e8760 -- src/main.rs src/measure.rs campaign.sh`): the measure loop gained a fifth interleaved side (`run_fused`) beside `run_llmlip, run_x, run_w, run_y`, and `campaign.sh` gained `SETTLE`. So `after/before` attributes to the library only what the library changed *plus* these protocol differences; the 131baaa vs 03e8760 comparison is **not** affected (harness files identical).
 - The vjp **before** and **after (split)** columns time strided's x/w/y as three separate calls, which is what
   `raw/496-after` recorded, so those two columns are like for like. **after (fused)** is the one-pass call added
   with #499 and is not comparable to `496-after`.
@@ -91,6 +92,8 @@ measurements; neither supersedes the other. Not measured: `perf stat` counters (
 the Intel minisforum host, any M5 run at `03e8760`.
 
 ## What remains: is strided at its width limit? (f64 -> f32 columns, so the reasoning can be checked)
+
+(All `cg-vjp` rows of this table use strided's **fused** call, so e.g. strided's x86 f64/f32 speedup is 1.62-1.72x here but 1.63-1.84x if recomputed from the split totals of the main tables (x86-64 VJP 128/1024 at 1T/4T: 1.84, 1.76, 1.80, 1.63); still at or below the 2x limit on either basis.)
 
 Going f64 -> f32 doubles the lanes (x86-64 V4: 8 -> 16; M5 NEON: 2 -> 4), so a precision change alone can buy
 **at most 2x** on a kernel that is bound by lane width. A speedup above 2x then cannot come from the f32 path
