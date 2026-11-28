@@ -24,6 +24,7 @@ it and it cannot affect a released artifact.
 | `campaign.sh` | all 16 cells, observer pinned off the measured L3 domain |
 | `raw/` | the recorded cells, host/load/command logs, and the llmlip patch |
 | `raw/522-rebaseline*` | the #522 x86-64 re-baseline at 03e8760: `522-rebaseline-table.txt` (regenerate ratios with `raw/522-rebaseline/522-table.py`), the f32/f64 disassembly comparison `522-disasm.sh` / `522-disasm.txt`, and `522-diagnosis.txt` |
+| `raw/522-parity/` | the #522 two-platform before/after table, `522-parity.md`, regenerated from the recorded data (no re-run) by `522-parity-table.py` |
 
 ## Prerequisite: the llmlip checkout
 
