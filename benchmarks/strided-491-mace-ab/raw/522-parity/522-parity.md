@@ -24,7 +24,7 @@ unpinned on macOS); compare ratios within a platform, and only the *direction* a
 - The vjp **before** and **after (split)** columns time strided's x/w/y as three separate calls, which is what
   `raw/496-after` recorded, so those two columns are like for like. **after (fused)** is the one-pass call added
   with #499 and is not comparable to `496-after`.
-- llmlip is an out-of-repo tree. Only `raw/522-rebaseline/host.txt` records its pin (`6bfb0418`); `raw/522-x86/host.txt` and `raw/496-after` do not, so "llmlip unchanged between campaigns" is an assumption, not a verified fact, for the 131baaa and 496-after columns.
+- llmlip is an out-of-repo tree. `raw/522-rebaseline/host.txt` records its pin (`6bfb0418`), as does `raw/500-before4/commands.txt` for the M5 before campaign; `raw/522-x86/host.txt` and `raw/496-after` do not, so "llmlip unchanged between campaigns" is an assumption, not a verified fact, for the 131baaa and 496-after columns.
 
 ## x86-64 — before = `496-after`, after = `03e8760`
 
@@ -85,17 +85,16 @@ Strided medians in this table are the **fused** VJP call for `cg-vjp` rows (as i
 
 All four **f32** 4T cells moved +8.1 / +8.3 / +10.1 / +11.0 % while **f64** 4T stayed within ±3 % and
 llmlip's own medians moved by ≤ 0.9 % in six of the eight cells, but by -7.5 % (f32 fwd 128) and -5.8 % (**f64** vjp 128) in two, so llmlip's own run-to-run movement at 4T is not negligible either. `strided-multilinear` is unchanged
-between the two commits but `strided-basic` changed (tile walk #526, alias checks #524, `serial_cost` #521); **it
-was not bisected and is not attributed to noise.** The same anchor cell spans about 10 % within the one
-`522-rebaseline` campaign, so +8.1 / +8.3 % are inside that floor and +10.1 / +11.0 % are not. Both tables are
+between the two commits but `strided-basic` changed (tile walk #526, alias checks #524; `#521` `serial_cost` is the 131baaa commit itself, so it is not a candidate); **it
+was not bisected and is not attributed to noise.** The noise floor is only roughly known: in the one `522-rebaseline` campaign the f64 **1T** anchor cell (`cg-fwd f64 1T 128`) was read three times, 16.9 -> 17.7 ms (the 4.2 % start/end drift) and 16.16 ms (the cell's own run), a 9.4 % peak-to-peak spread (`raw/522-rebaseline-table.txt`). That floor comes from a 1T f64 cell, is applied here to 4T f32 cells, and llmlip's own 4T medians moved -5.8 / -7.5 % in two cells, so treat +8.1 / +8.3 % as not distinguishable from it and +10.1 / +11.0 % as probably above it, not as established. Both tables are
 measurements; neither supersedes the other. Not measured: `perf stat` counters (`perf_event_paranoid=4`, no root),
 the Intel minisforum host, any M5 run at `03e8760`.
 
 ## What remains: is strided at its width limit? (f64 -> f32 columns, so the reasoning can be checked)
 
 Going f64 -> f32 doubles the lanes (x86-64 V4: 8 -> 16; M5 NEON: 2 -> 4), so a precision change alone can buy
-**at most 2x** on a kernel that is bound by lane width. A speedup above 2x therefore cannot come from the f32 path
-being better; the extra factor has to sit in the slower f64 path. This is *not* "strided has headroom to reach
+**at most 2x** on a kernel that is bound by lane width. A speedup above 2x then cannot come from the f32 path
+being better; the extra factor has to sit in the slower f64 path. *Assumption:* the kernel is lane-bound. f32 also halves the bytes moved (peak-live 1.97x in `522-diagnosis.txt`), so a memory-traffic- or page-fault-bound kernel could exceed 2x without an f64 defect; the evidence for lane-bound strided is the identical tier and instruction counts, not a derivation, and I have no llmlip profile. llmlip also makes 17 allocation calls per VJP call in f32 against 46 in f64 (`522-diagnosis.txt`), which is the one recorded non-width difference on its side. This is *not* "strided has headroom to reach
 llmlip's 3.6x" — that would exceed the limit.
 
 | platform | cell | atoms | threads | strided f64/f32 | llmlip f64/f32 | strided ahead f64 (1/ratio) | strided ahead f32 (1/ratio) |
@@ -129,6 +128,5 @@ Reading, scoped to what the rows show:
   is only 1.35-1.40x and the f32 one 1.49-1.52x, i.e. llmlip's f64 VJP is not unusually slow on the M5. (The record
   has llmlip's f64 VJP at 1560 ms on x86-64 vs 393 ms on M5, which is consistent with this but is an observation, not a
   proven cause: there is no llmlip profile.)
-- `cg-vjp f32` is below 1 on both platforms (x86-64 0.586 / 0.511 fused at 1T; M5 0.664 / 0.664), so there is no
-  x86-only regression. In `522-diagnosis.txt` the f32 and f64 VJP code are the same kernel tier with equal instruction counts in 10 sampled shape pairs (the `SegPolyPlan` entry points differ by ≤ 7 instructions); that file does not establish that the sampled shapes cover the hot path, and `perf` counters were unavailable. So: no f32-specific cost was *found* in strided, not proven absent.
+- `cg-vjp f32` is below 1 on both platforms (x86-64 0.586 / 0.511 fused at 1T; M5 0.664 / 0.664), so against llmlip there is no x86-only loss. (Strided's own f32 4T time did rise 8-11 % against `131baaa`, an unexplained x86-64 observation, see above; it does not push any cell near 1.) In `522-diagnosis.txt` the f32 and f64 VJP code are the same kernel tier with equal instruction counts in 10 sampled shape pairs (the `SegPolyPlan` entry points differ by ≤ 7 instructions); that file does not establish that the sampled shapes cover the hot path, and `perf` counters were unavailable. So: no f32-specific cost was *found* in strided, not proven absent.
 - Cross-platform comparison is of direction only: absolute times and ratios come from different CPUs, llmlip builds and pinning.
