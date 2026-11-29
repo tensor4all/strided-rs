@@ -6,6 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-nn`: strided softmax block width follows the thread budget (#537)
+
+The strided walk's column block was capped by cache only, so an `outer == 1` call with `inner` below the cache block was one
+unit and one task at any budget. With a budget above 1 the block is now narrowed so the call has about `budget` blocks,
+never below 512 B of a row (128 `f32` / 64 `f64` columns): a smaller `inner` stays one serial block. Serial calls,
+the public API and every output bit are unchanged (columns are independent). `f32`, axis 512, `inner` 1024: 2.4-2.6x at
+4 and 8 threads. Sweep and tables: `benchmarks/504-a4/block_sweep.md`.
+
 ### `strided-nn`: softmax over any axis, forward and VJP (#504, A4)
 
 `softmax_axis_{f32,f64}` and `softmax_vjp_axis_{f32,f64}` take `AxisShape { inner, axis_len, outer }` (column-major
