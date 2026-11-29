@@ -124,7 +124,10 @@ fn block_for_budget(
         return cache;
     }
     let per_slab = budget.div_ceil(outer.max(1));
-    let even = inner.div_ceil(per_slab).div_ceil(MIN_BLOCK) * MIN_BLOCK;
+    let even = inner
+        .div_ceil(per_slab)
+        .div_ceil(MIN_BLOCK)
+        .saturating_mul(MIN_BLOCK);
     let floor = (PAR_BLOCK_BYTES / size.max(1)).max(MIN_BLOCK);
     cache.min(even.max(floor)).min(inner)
 }

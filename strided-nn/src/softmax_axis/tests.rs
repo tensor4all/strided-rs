@@ -292,6 +292,13 @@ fn small_inner_stays_one_block_and_wide_inner_splits_by_budget() {
     assert_eq!(block_for_budget(1024, 512, 8, 4, 8), 1024);
 }
 
+#[test]
+fn scratch_len_does_not_overflow_on_huge_inner() {
+    let shape = sh(usize::MAX, 1, 2);
+    let _ = softmax_axis_scratch_len::<f32>(shape, 2);
+    let _ = softmax_vjp_axis_scratch_len::<f32>(shape, 8);
+}
+
 /// A scratch sized for one budget still serves an `Exec` of a smaller one.
 #[test]
 fn scratch_sized_for_a_larger_budget_serves_a_smaller_exec() {
