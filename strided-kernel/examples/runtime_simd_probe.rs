@@ -166,6 +166,12 @@ fn main() {
         Exec::serial(),
     )
     .unwrap();
+    // SAFETY: the `+ eps` kernels wrote every element.
+    let (e32, e64) = unsafe { (eps32[0].assume_init(), eps64[0].assume_init()) };
+    // SAFETY: the kernels wrote every element.
+    let (p32, p64) = unsafe { (axis32[0].assume_init(), axis64[0].assume_init()) };
+    assert_eq!(e32, p32 + 1e-6);
+    assert_eq!(e64, p64 + 1e-6);
     // SAFETY: the kernels wrote every element.
     let y64: Vec<f64> = axis64.iter().map(|v| unsafe { v.assume_init() }).collect();
     let y32: Vec<f32> = axis32.iter().map(|v| unsafe { v.assume_init() }).collect();

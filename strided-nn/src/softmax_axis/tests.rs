@@ -327,6 +327,14 @@ fn errors_and_empty() {
         softmax_axis_f32(sh(0, 3, 2), &[], &mut [], &mut sc, e()),
         Ok(())
     );
+    // `inner == 1` is `softmax_axis0`, which accepts an empty tensor, so the entry does too;
+    // sizing scratch for a zero axis does not panic.
+    assert_eq!(
+        softmax_axis_f32(sh(1, 0, 0), &[], &mut [], &mut sc, e()),
+        softmax_axis0_f32(0, &[], &mut [], &mut sc, e())
+    );
+    assert_eq!(softmax_axis_scratch_len::<f32>(sh(1, 0, 0), 1), 0);
+    assert_eq!(softmax_vjp_axis_scratch_len::<f32>(sh(1, 0, 0), 1), 0);
 }
 
 #[test]

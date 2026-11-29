@@ -66,6 +66,8 @@ pub struct AxisShape {
 const BLOCK_BYTES: usize = 2097152;
 /// Smallest block width in columns: one 64-byte line of `f32`.
 const MIN_BLOCK: usize = 16;
+/// Smallest contiguous-VJP task, in elements (see the contiguous branch of `vjp`).
+const VJP_TASK_ELEMS: usize = 16384;
 /// `exp` dominates the passes, as in the contiguous kernel.
 const CLASS: KernelClass = KernelClass::Transcendental;
 
@@ -144,6 +146,9 @@ fn strided_scratch_len<T>(shape: AxisShape, budget: usize, rows: usize) -> usize
         outer,
     } = shape;
     let size = core::mem::size_of::<T>();
+    if axis_len == 0 {
+        return 0;
+    }
     if inner == 1 {
         return axis0_scratch_len::<T>(axis_len, axis_len.saturating_mul(outer), budget);
     }
@@ -215,6 +220,10 @@ fn forward<T: Lanes>(
         outer,
     } = shape_in;
     let size = core::mem::size_of::<T>();
+    if inner == 1 && axis_len == 0 && input.is_empty() && output.is_empty() {
+        // The contiguous entry is `softmax_axis0`, which answers an empty tensor with `Ok`.
+        return T::softmax_axis0(0, input, output, scratch, exec);
+    }
     let len = check_shape(inner, axis_len, outer, size)?;
     if input.len() != len {
         return Err(SoftmaxError::ShapeMismatch {
@@ -318,7 +327,10 @@ fn vjp<T: Lanes>(
     }
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     if inner == 1 {
-        for_unit_ranges(outer, len, CLASS, exec, usize::MAX, |r0, r1| {
+        // At least `VJP_TASK_ELEMS` elements per task: below that, dispatch costs more than the
+        // rows (measured: 8 threads on 512 x 16 f32 was 4x slower than serial without the floor).
+        let max_tasks = (len / VJP_TASK_ELEMS).max(1);
+        for_unit_ranges(outer, len, CLASS, exec, max_tasks, |r0, r1| {
             let (a, b) = (r0 * axis_len, r1 * axis_len);
             // SAFETY: `r0..r1` lies inside `0..outer`, so `a..b` lies inside `dx`; ranges of
             // distinct tasks are disjoint and `dx` is borrowed `&mut` for the call.
