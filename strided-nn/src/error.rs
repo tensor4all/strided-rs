@@ -22,7 +22,7 @@ pub enum SoftmaxError {
     LengthMismatch { input: usize, output: usize },
 
     /// The scratch holds less than one cache-sized group of columns (axis 0) or less than one
-/// block-width row group (strided axis).
+    /// block-width row group (strided axis).
     #[error("softmax scratch holds {got} elements; {need} needed")]
     ScratchTooSmall { need: usize, got: usize },
 
