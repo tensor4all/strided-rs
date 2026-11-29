@@ -145,6 +145,27 @@ fn main() {
         Exec::serial(),
     )
     .unwrap();
+    // `+ eps` entries: the added pass runs the `add_scalar` leaf (own outputs, `y` stays plain).
+    let mut eps32 = vec![core::mem::MaybeUninit::<f32>::uninit(); n];
+    let mut eps64 = vec![core::mem::MaybeUninit::<f64>::uninit(); n];
+    strided_nn::softmax_plus_eps_axis_f32(
+        shape,
+        1e-6,
+        &logits32,
+        &mut eps32,
+        &mut axis_scratch32,
+        Exec::serial(),
+    )
+    .unwrap();
+    strided_nn::softmax_plus_eps_axis_f64(
+        shape,
+        1e-6,
+        &logits64,
+        &mut eps64,
+        &mut axis_scratch64,
+        Exec::serial(),
+    )
+    .unwrap();
     // SAFETY: the kernels wrote every element.
     let y64: Vec<f64> = axis64.iter().map(|v| unsafe { v.assume_init() }).collect();
     let y32: Vec<f32> = axis32.iter().map(|v| unsafe { v.assume_init() }).collect();

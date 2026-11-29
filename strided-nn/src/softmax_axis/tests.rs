@@ -384,3 +384,111 @@ fn strided_f32_differs_from_axis0_only_by_summation_order() {
         assert!(worst < 1e-5, "{worst}");
     }
 }
+
+/// Run a `+ eps` forward entry.
+fn plus_eps_f64(shape: AxisShape, eps: f64, x: &[f64], exec: Exec<'_>, budget: usize) -> Vec<f64> {
+    let mut out = vec![MaybeUninit::<f64>::uninit(); x.len()];
+    let mut scratch = vec![0.0; softmax_axis_scratch_len::<f64>(shape, budget)];
+    softmax_plus_eps_axis_f64(shape, eps, x, &mut out, &mut scratch, exec).unwrap();
+    // SAFETY: the call returned `Ok`, so every slot is written.
+    out.into_iter()
+        .map(|v| unsafe { v.assume_init() })
+        .collect()
+}
+
+#[test]
+fn plus_eps_is_the_plain_softmax_plus_eps_bit_for_bit() {
+    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    for &(inner, a, outer) in SHAPES {
+        let x = data(inner * a * outer, 11);
+        let shape = sh(inner, a, outer);
+        let plain = plus_eps_f64(shape, 0.0, &x, Exec::serial(), 1);
+        for eps in [1e-6, 0.25] {
+            let serial = plus_eps_f64(shape, eps, &x, Exec::serial(), 1);
+            let threaded = plus_eps_f64(shape, eps, &x, Exec::new(&pool, 4).unwrap(), 4);
+            for ((s, t), p) in serial.iter().zip(&threaded).zip(&plain) {
+                assert_eq!(
+                    s.to_bits(),
+                    (p + eps).to_bits(),
+                    "shape {inner}x{a}x{outer}"
+                );
+                assert_eq!(
+                    s.to_bits(),
+                    t.to_bits(),
+                    "threads, shape {inner}x{a}x{outer}"
+                );
+            }
+        }
+        // Not renormalised: each axis sums to `1 + a * eps` (f64 oracle bound).
+        let eps = 1e-3;
+        let y = plus_eps_f64(shape, eps, &x, Exec::serial(), 1);
+        for o in 0..outer {
+            for i in 0..inner {
+                let s: f64 = (0..a).map(|j| y[i + inner * (j + a * o)]).sum();
+                let want = 1.0 + a as f64 * eps;
+                assert!((s - want).abs() <= 1e-12 * want, "sum {s} vs {want}");
+            }
+        }
+    }
+}
+
+#[test]
+fn plus_eps_f32_matches_plain_plus_eps() {
+    let (inner, a, outer) = (33usize, 65usize, 3usize);
+    let x32: Vec<f32> = data(inner * a * outer, 3)
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let shape = sh(inner, a, outer);
+    let mut scratch = vec![0.0f32; softmax_axis_scratch_len::<f32>(shape, 1)];
+    let mut run = |eps: Option<f32>| {
+        let mut out = vec![MaybeUninit::<f32>::uninit(); x32.len()];
+        match eps {
+            Some(e) => {
+                softmax_plus_eps_axis_f32(shape, e, &x32, &mut out, &mut scratch, Exec::serial())
+            }
+            None => softmax_axis_f32(shape, &x32, &mut out, &mut scratch, Exec::serial()),
+        }
+        .unwrap();
+        // SAFETY: the call returned `Ok`, so every slot is written.
+        out.into_iter()
+            .map(|v| unsafe { v.assume_init() })
+            .collect::<Vec<f32>>()
+    };
+    let (plain, with) = (run(None), run(Some(1e-6)));
+    assert!(plain
+        .iter()
+        .zip(&with)
+        .all(|(p, w)| (p + 1e-6f32).to_bits() == w.to_bits()));
+}
+
+#[test]
+fn vjp_of_plus_eps_is_the_plain_vjp_at_the_softmax_output() {
+    // Central differences of the `+ eps` forward against the plain VJP at `y`.
+    let (inner, a, outer) = (3usize, 5usize, 2usize);
+    let n = inner * a * outer;
+    let shape = sh(inner, a, outer);
+    let eps = 1e-3;
+    let x = data(n, 9);
+    let dy = data(n, 21);
+    let y = plus_eps_f64(shape, 0.0, &x, Exec::serial(), 1);
+    let mut dx = vec![0.0; n];
+    let mut vs = vec![0.0; softmax_vjp_axis_scratch_len::<f64>(shape, 1)];
+    softmax_vjp_axis_f64(shape, &y, &dy, &mut dx, &mut vs, Exec::serial()).unwrap();
+    let h = 1e-6;
+    for k in 0..n {
+        let (mut xp, mut xm) = (x.clone(), x.clone());
+        xp[k] += h;
+        xm[k] -= h;
+        let (fp, fm) = (
+            plus_eps_f64(shape, eps, &xp, Exec::serial(), 1),
+            plus_eps_f64(shape, eps, &xm, Exec::serial(), 1),
+        );
+        let fd: f64 = (0..n).map(|m| dy[m] * (fp[m] - fm[m]) / (2.0 * h)).sum();
+        assert!(
+            (fd - dx[k]).abs() <= 1e-7 * (1.0 + dx[k].abs()),
+            "k={k}: {fd} vs {}",
+            dx[k]
+        );
+    }
+}

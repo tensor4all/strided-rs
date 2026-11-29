@@ -22,6 +22,19 @@
 //! (`j = 0, 1, ...`), which is bit-identical to `softmax_axis0_f64` (a source-order
 //! sum) and differs from the lane-order `softmax_axis0_f32` sum by rounding only.
 //!
+//! # `+ epsilon` variant (routing)
+//!
+//! `softmax_plus_eps_axis_*` returns `softmax(x) + eps`, the routing form of #504 A4
+//! (`fairchem_uma_mole_softmax_plus_epsilon_rows`): `eps` is added to every element **after**
+//! the division, as the issue writes it; the result is **not** renormalised, so each axis sums
+//! to `1 + axis_len * eps`. The softmax itself is the plain kernel above, bit for bit, on both
+//! the contiguous and the strided path; the add is one extra elementwise pass over the output.
+//!
+//! **VJP:** the Jacobian of `softmax(x) + eps` equals that of `softmax(x)`, because `eps` is
+//! a constant. There is therefore no `+ eps` VJP: call [`softmax_vjp_axis_f32`] with the
+//! softmax output `y`, not with `y + eps`. A caller that kept only `y + eps` can recover `y`
+//! by subtracting `eps`, which loses the bits of `y` below `ulp(eps)`; saving `y` avoids that.
+//!
 //! The VJP is the standard `dx = y * (dy - sum(y * dy))` over the same axis. It
 //! consumes the forward output `y`; it does not change the forward numerics (the
 //! stable formulation of #335 is a separate decision).
@@ -387,6 +400,59 @@ macro_rules! entries {
         }
     };
 }
+fn forward_plus_eps<T: Lanes>(
+    shape: AxisShape,
+    eps: T,
+    input: &[T],
+    output: &mut [MaybeUninit<T>],
+    scratch: &mut [T],
+    mut exec: Exec<'_>,
+) -> Result<(), SoftmaxError> {
+    forward(shape, input, output, scratch, exec.reborrow())?;
+    let len = output.len();
+    if len == 0 {
+        return Ok(());
+    }
+    let out_ptr = SendPtr(output.as_mut_ptr());
+    // The add is elementwise, so any split is bit-identical; units are 16-element lines.
+    let lines = len.div_ceil(MIN_BLOCK);
+    for_unit_ranges(lines, len, KernelClass::Map, exec, usize::MAX, |l0, l1| {
+        let (a, b) = (l0 * MIN_BLOCK, (l1 * MIN_BLOCK).min(len));
+        // SAFETY: `a..b` lies inside `output`, ranges of distinct tasks are disjoint, `output`
+        // is borrowed `&mut` for the call and `forward` initialised every element.
+        let row = unsafe { initialized(span_mut(out_ptr, a, b - a)) };
+        T::add_scalar(row, eps);
+    });
+    Ok(())
+}
+
+macro_rules! plus_eps {
+    ($t:ty, $name:ident) => {
+        /// `softmax(x) + eps` over the middle axis of a column-major `[inner, axis_len, outer]`
+        /// slice: the softmax of the matching `softmax_axis_*` entry, then `eps` added to every
+        /// element without renormalising (module docs, `+ epsilon` variant). The VJP is that of
+        /// the plain softmax, evaluated at the softmax output.
+        ///
+        /// The scratch is sized by [`softmax_axis_scratch_len`].
+        ///
+        /// # Errors
+        ///
+        /// [`SoftmaxError`] as for the plain forward entry.
+        pub fn $name(
+            shape: AxisShape,
+            eps: $t,
+            input: &[$t],
+            output: &mut [MaybeUninit<$t>],
+            scratch: &mut [$t],
+            exec: Exec<'_>,
+        ) -> Result<(), SoftmaxError> {
+            forward_plus_eps(shape, eps, input, output, scratch, exec)
+        }
+    };
+}
+plus_eps!(f32, softmax_plus_eps_axis_f32);
+plus_eps!(f64, softmax_plus_eps_axis_f64);
+
 entries!(f32, softmax_axis_f32, softmax_vjp_axis_f32);
 entries!(f64, softmax_axis_f64, softmax_vjp_axis_f64);
 

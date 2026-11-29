@@ -20,9 +20,18 @@ use std::time::Instant;
 use strided_basic::Exec;
 use strided_nn::{
     scratch_len, softmax_axis0_f32, softmax_axis0_f64, softmax_axis_f32, softmax_axis_f64,
-    softmax_axis_scratch_len, softmax_vjp_axis_f32, softmax_vjp_axis_f64,
-    softmax_vjp_axis_scratch_len, AxisShape,
+    softmax_axis_scratch_len, softmax_plus_eps_axis_f32, softmax_plus_eps_axis_f64,
+    softmax_vjp_axis_f32, softmax_vjp_axis_f64, softmax_vjp_axis_scratch_len, AxisShape,
 };
+
+/// `THREADS=n` (default 1 = serial `Exec`) runs every call with an `n`-thread pool budget.
+fn threads() -> usize {
+    std::env::var("THREADS")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or(1)
+}
 
 fn samples() -> usize {
     std::env::var("SAMPLES")
@@ -52,7 +61,7 @@ fn time(mut f: impl FnMut()) -> (f64, f64) {
 }
 
 macro_rules! grid {
-    ($t:ty, $name:literal, $axis0:ident, $fwd:ident, $vjp:ident) => {{
+    ($t:ty, $name:literal, $axis0:ident, $fwd:ident, $vjp:ident, $eps:ident) => {{
         for &width in &[512usize, 1024, 2048, 4096] {
             for &rows in &[16usize, 256, 4096] {
                 if let Ok(only) = std::env::var("ONLY") {
@@ -69,15 +78,17 @@ macro_rules! grid {
                 let mut out = vec![MaybeUninit::<$t>::uninit(); n];
                 let mut y = vec![0.0 as $t; n];
                 let mut dx = vec![0.0 as $t; n];
-                let mut e = Exec::serial();
+                let nt = threads();
+                let pool = threadteam::Pool::builder().threads(nt).build().unwrap();
+                let mut e = if nt == 1 { Exec::serial() } else { Exec::new(&pool, nt).unwrap() };
 
                 // Contiguous axis: the existing kernel and the generalised entry.
-                let mut sc0 = vec![0.0 as $t; scratch_len::<$t>(width, n, 1)];
+                let mut sc0 = vec![0.0 as $t; scratch_len::<$t>(width, n, nt)];
                 let old = time(|| {
                     $axis0(width, black_box(&x), &mut out, &mut sc0, e.reborrow()).unwrap();
                 });
                 let c = AxisShape { inner: 1, axis_len: width, outer: rows };
-                let mut scc = vec![0.0 as $t; softmax_axis_scratch_len::<$t>(c, 1)];
+                let mut scc = vec![0.0 as $t; softmax_axis_scratch_len::<$t>(c, nt)];
                 let new = time(|| {
                     $fwd(c, black_box(&x), &mut out, &mut scc, e.reborrow()).unwrap();
                 });
@@ -97,13 +108,13 @@ macro_rules! grid {
 
                 // Strided axis: stride `rows`, native walk versus gather-copy.
                 let s = AxisShape { inner: rows, axis_len: width, outer: 1 };
-                let mut scs = vec![0.0 as $t; softmax_axis_scratch_len::<$t>(s, 1)];
+                let mut scs = vec![0.0 as $t; softmax_axis_scratch_len::<$t>(s, nt)];
                 let walk = time(|| {
                     $fwd(s, black_box(&x), &mut out, &mut scs, e.reborrow()).unwrap();
                 });
                 let mut tin = vec![0.0 as $t; n];
                 let mut tout = vec![MaybeUninit::<$t>::uninit(); n];
-                let mut sct = vec![0.0 as $t; scratch_len::<$t>(width, n, 1)];
+                let mut sct = vec![0.0 as $t; scratch_len::<$t>(width, n, nt)];
                 let gather = time(|| {
                     // [rows, width] column-major -> [width, rows] columns.
                     let src = black_box(&x);
@@ -126,7 +137,7 @@ macro_rules! grid {
                     // SAFETY: written by the call above.
                     *d = unsafe { o.assume_init() };
                 }
-                let mut vs = vec![0.0 as $t; softmax_vjp_axis_scratch_len::<$t>(s, 1)];
+                let mut vs = vec![0.0 as $t; softmax_vjp_axis_scratch_len::<$t>(s, nt)];
                 let vjp_s = time(|| {
                     $vjp(s, black_box(&y), &dy, &mut dx, &mut vs, e.reborrow()).unwrap();
                 });
@@ -134,25 +145,34 @@ macro_rules! grid {
                     "{} w={:<5} rows={:<5} strided fwd walk  {:>10.0} ns  gather {:>10.0} ns  walk/axis0-contig {:.3}  gather/walk {:.3}   vjp {:>10.0} ns",
                     $name, width, rows, walk.0, gather.0, walk.0 / old.0, gather.0 / walk.0, vjp_s.0
                 );
+                let plus = time(|| {
+                    $eps(s, 1e-6, black_box(&x), &mut out, &mut scs, e.reborrow()).unwrap();
+                });
+                println!(
+                    "{} w={:<5} rows={:<5} strided +eps   {:>10.0} ns  eps/walk {:.3}",
+                    $name, width, rows, plus.0, plus.0 / walk.0
+                );
             }
         }
     }};
 }
 
 fn main() {
-    println!("samples per cell: {}", samples());
+    println!("samples per cell: {}  threads: {}", samples(), threads());
     grid!(
         f32,
         "f32",
         softmax_axis0_f32,
         softmax_axis_f32,
-        softmax_vjp_axis_f32
+        softmax_vjp_axis_f32,
+        softmax_plus_eps_axis_f32
     );
     grid!(
         f64,
         "f64",
         softmax_axis0_f64,
         softmax_axis_f64,
-        softmax_vjp_axis_f64
+        softmax_vjp_axis_f64,
+        softmax_plus_eps_axis_f64
     );
 }

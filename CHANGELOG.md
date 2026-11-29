@@ -12,7 +12,8 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `[inner, axis_len, outer]`, softmax over the middle axis) plus `softmax_axis_scratch_len` / `softmax_vjp_axis_scratch_len`.
 `inner == 1` delegates to `softmax_axis0_*` unchanged. `inner > 1` walks the strided axis in place (no transpose, no copy)
 with per-column running max/sum in caller scratch. `SoftmaxError` gains `ShapeMismatch` (additive variant on a public
-enum: exhaustive matches must add an arm). `softmax_axis0_*` is untouched. Numerics and measurements: see the PR.
+enum: exhaustive matches must add an arm). `softmax_axis0_*` is untouched. `softmax_plus_eps_axis_{f32,f64}` return `softmax(x) + eps` (routing form; `eps` added after
+the division, not renormalised; its VJP is the plain softmax VJP at `y`). Numerics and measurements: see the PR.
 
 ### `strided-basic`: `UpdatePlan::serial_cost`, with the semantics of `CopyPlan::serial_cost`
 

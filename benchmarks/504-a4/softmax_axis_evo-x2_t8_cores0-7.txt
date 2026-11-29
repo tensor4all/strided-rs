@@ -1,0 +1,73 @@
+samples per cell: 21  threads: 8
+f32 w=512   rows=16    contig  fwd axis0       3101 ns  axis       3044 ns  ratio 0.982   vjp       5662 ns
+f32 w=512   rows=16    strided fwd walk       12374 ns  gather      21592 ns  walk/axis0-contig 3.991  gather/walk 1.745   vjp       5972 ns
+f32 w=512   rows=16    strided +eps        12840 ns  eps/walk 1.038
+f32 w=512   rows=256   contig  fwd axis0      12393 ns  axis      12214 ns  ratio 0.986   vjp       8250 ns
+f32 w=512   rows=256   strided fwd walk       74675 ns  gather     684009 ns  walk/axis0-contig 6.026  gather/walk 9.160   vjp      38387 ns
+f32 w=512   rows=256   strided +eps        78741 ns  eps/walk 1.054
+f32 w=512   rows=4096  contig  fwd axis0     115116 ns  axis     114595 ns  ratio 0.995   vjp      61274 ns
+f32 w=512   rows=4096  strided fwd walk      310747 ns  gather   18677829 ns  walk/axis0-contig 2.699  gather/walk 60.106   vjp     244120 ns
+f32 w=512   rows=4096  strided +eps       354587 ns  eps/walk 1.141
+f32 w=1024  rows=16    contig  fwd axis0       9428 ns  axis       9454 ns  ratio 1.003   vjp       5480 ns
+f32 w=1024  rows=16    strided fwd walk       24392 ns  gather      89975 ns  walk/axis0-contig 2.587  gather/walk 3.689   vjp      11665 ns
+f32 w=1024  rows=16    strided +eps        25299 ns  eps/walk 1.037
+f32 w=1024  rows=256   contig  fwd axis0      20268 ns  axis      20311 ns  ratio 1.002   vjp      12740 ns
+f32 w=1024  rows=256   strided fwd walk      156555 ns  gather    3583548 ns  walk/axis0-contig 7.724  gather/walk 22.890   vjp      82456 ns
+f32 w=1024  rows=256   strided +eps       182506 ns  eps/walk 1.166
+f32 w=1024  rows=4096  contig  fwd axis0     303259 ns  axis     294144 ns  ratio 0.970   vjp     364848 ns
+f32 w=1024  rows=4096  strided fwd walk      513604 ns  gather   65857830 ns  walk/axis0-contig 1.694  gather/walk 128.227   vjp     665803 ns
+f32 w=1024  rows=4096  strided +eps       580175 ns  eps/walk 1.130
+f32 w=2048  rows=16    contig  fwd axis0       9897 ns  axis       9711 ns  ratio 0.981   vjp       6292 ns
+f32 w=2048  rows=16    strided fwd walk       48083 ns  gather     160630 ns  walk/axis0-contig 4.859  gather/walk 3.341   vjp      23692 ns
+f32 w=2048  rows=16    strided +eps        49546 ns  eps/walk 1.030
+f32 w=2048  rows=256   contig  fwd axis0      35216 ns  axis      34996 ns  ratio 0.994   vjp      21410 ns
+f32 w=2048  rows=256   strided fwd walk      270662 ns  gather    6671032 ns  walk/axis0-contig 7.686  gather/walk 24.647   vjp     154585 ns
+f32 w=2048  rows=256   strided +eps       303006 ns  eps/walk 1.120
+f32 w=2048  rows=4096  contig  fwd axis0    1399931 ns  axis    1411121 ns  ratio 1.008   vjp    1644078 ns
+f32 w=2048  rows=4096  strided fwd walk     2216871 ns  gather  132847303 ns  walk/axis0-contig 1.584  gather/walk 59.926   vjp    2524031 ns
+f32 w=2048  rows=4096  strided +eps      3631827 ns  eps/walk 1.638
+f32 w=4096  rows=16    contig  fwd axis0       9816 ns  axis       9688 ns  ratio 0.987   vjp       6905 ns
+f32 w=4096  rows=16    strided fwd walk       96563 ns  gather     337621 ns  walk/axis0-contig 9.838  gather/walk 3.496   vjp      46466 ns
+f32 w=4096  rows=16    strided +eps        98589 ns  eps/walk 1.021
+f32 w=4096  rows=256   contig  fwd axis0      62446 ns  axis      62667 ns  ratio 1.004   vjp      31857 ns
+f32 w=4096  rows=256   strided fwd walk      541856 ns  gather   14729461 ns  walk/axis0-contig 8.677  gather/walk 27.183   vjp     259041 ns
+f32 w=4096  rows=256   strided +eps       588857 ns  eps/walk 1.087
+f32 w=4096  rows=4096  contig  fwd axis0    2138473 ns  axis    2023367 ns  ratio 0.946   vjp    3402764 ns
+f32 w=4096  rows=4096  strided fwd walk     8359310 ns  gather  269526747 ns  walk/axis0-contig 3.909  gather/walk 32.243   vjp    7813896 ns
+f32 w=4096  rows=4096  strided +eps      9376918 ns  eps/walk 1.122
+f64 w=512   rows=16    contig  fwd axis0      13929 ns  axis      13925 ns  ratio 1.000   vjp       6168 ns
+f64 w=512   rows=16    strided fwd walk       16585 ns  gather      56670 ns  walk/axis0-contig 1.191  gather/walk 3.417   vjp       6768 ns
+f64 w=512   rows=16    strided +eps        17574 ns  eps/walk 1.060
+f64 w=512   rows=256   contig  fwd axis0      34606 ns  axis      34523 ns  ratio 0.998   vjp      12762 ns
+f64 w=512   rows=256   strided fwd walk      173558 ns  gather    1840298 ns  walk/axis0-contig 5.015  gather/walk 10.603   vjp      74515 ns
+f64 w=512   rows=256   strided +eps       189464 ns  eps/walk 1.092
+f64 w=512   rows=4096  contig  fwd axis0     521701 ns  axis     514214 ns  ratio 0.986   vjp     350859 ns
+f64 w=512   rows=4096  strided fwd walk      518576 ns  gather   34252774 ns  walk/axis0-contig 0.994  gather/walk 66.052   vjp     546920 ns
+f64 w=512   rows=4096  strided +eps       581889 ns  eps/walk 1.122
+f64 w=1024  rows=16    contig  fwd axis0      14463 ns  axis      14373 ns  ratio 0.994   vjp       6048 ns
+f64 w=1024  rows=16    strided fwd walk       32018 ns  gather      93403 ns  walk/axis0-contig 2.214  gather/walk 2.917   vjp      15914 ns
+f64 w=1024  rows=16    strided +eps        33462 ns  eps/walk 1.045
+f64 w=1024  rows=256   contig  fwd axis0      64326 ns  axis      64252 ns  ratio 0.999   vjp      21797 ns
+f64 w=1024  rows=256   strided fwd walk      341058 ns  gather    3391834 ns  walk/axis0-contig 5.302  gather/walk 9.945   vjp     151034 ns
+f64 w=1024  rows=256   strided +eps       377936 ns  eps/walk 1.108
+f64 w=1024  rows=4096  contig  fwd axis0    1160258 ns  axis    1128330 ns  ratio 0.972   vjp    1309789 ns
+f64 w=1024  rows=4096  strided fwd walk     2011247 ns  gather   69799506 ns  walk/axis0-contig 1.733  gather/walk 34.705   vjp    2213551 ns
+f64 w=1024  rows=4096  strided +eps      2250290 ns  eps/walk 1.119
+f64 w=2048  rows=16    contig  fwd axis0      21642 ns  axis      21782 ns  ratio 1.006   vjp       7189 ns
+f64 w=2048  rows=16    strided fwd walk       67691 ns  gather     187235 ns  walk/axis0-contig 3.128  gather/walk 2.766   vjp      29210 ns
+f64 w=2048  rows=16    strided +eps        71390 ns  eps/walk 1.055
+f64 w=2048  rows=256   contig  fwd axis0     122843 ns  axis     122206 ns  ratio 0.995   vjp      31467 ns
+f64 w=2048  rows=256   strided fwd walk      484745 ns  gather    7138888 ns  walk/axis0-contig 3.946  gather/walk 14.727   vjp     273090 ns
+f64 w=2048  rows=256   strided +eps       527526 ns  eps/walk 1.088
+f64 w=2048  rows=4096  contig  fwd axis0    2321007 ns  axis    2247140 ns  ratio 0.968   vjp    3185200 ns
+f64 w=2048  rows=4096  strided fwd walk     7082729 ns  gather  140285242 ns  walk/axis0-contig 3.052  gather/walk 19.807   vjp    7543785 ns
+f64 w=2048  rows=4096  strided +eps      7926073 ns  eps/walk 1.119
+f64 w=4096  rows=16    contig  fwd axis0      20577 ns  axis      20535 ns  ratio 0.998   vjp       8753 ns
+f64 w=4096  rows=16    strided fwd walk      136331 ns  gather     346995 ns  walk/axis0-contig 6.625  gather/walk 2.545   vjp      53952 ns
+f64 w=4096  rows=16    strided +eps       141744 ns  eps/walk 1.040
+f64 w=4096  rows=256   contig  fwd axis0     243168 ns  axis     240168 ns  ratio 0.988   vjp      65531 ns
+f64 w=4096  rows=256   strided fwd walk      694928 ns  gather   26667960 ns  walk/axis0-contig 2.858  gather/walk 38.375   vjp     536013 ns
+f64 w=4096  rows=256   strided +eps       760916 ns  eps/walk 1.095
+f64 w=4096  rows=4096  contig  fwd axis0    4788281 ns  axis    4741762 ns  ratio 0.990   vjp    6980213 ns
+f64 w=4096  rows=4096  strided fwd walk    25180046 ns  gather  457675459 ns  walk/axis0-contig 5.259  gather/walk 18.176   vjp   27138185 ns
+f64 w=4096  rows=4096  strided +eps     29050866 ns  eps/walk 1.154

@@ -25,6 +25,7 @@ mod softmax_axis;
 pub use error::{ActivationError, NormError, SoftmaxError};
 pub use softmax::{scratch_len, softmax_axis0_f32, softmax_axis0_f64};
 pub use softmax_axis::{
-    softmax_axis_f32, softmax_axis_f64, softmax_axis_scratch_len, softmax_vjp_axis_f32,
-    softmax_vjp_axis_f64, softmax_vjp_axis_scratch_len, AxisShape,
+    softmax_axis_f32, softmax_axis_f64, softmax_axis_scratch_len, softmax_plus_eps_axis_f32,
+    softmax_plus_eps_axis_f64, softmax_vjp_axis_f32, softmax_vjp_axis_f64,
+    softmax_vjp_axis_scratch_len, AxisShape,
 };

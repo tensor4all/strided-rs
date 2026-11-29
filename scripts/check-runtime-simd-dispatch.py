@@ -52,6 +52,8 @@ CHECKS = [
     ("<f64 as strided_nn::softmax_axis::lanes::Lanes>::add_into", "vaddpd"),
     ("<f32 as strided_nn::softmax_axis::lanes::Lanes>::div_into", "vdivps"),
     ("<f64 as strided_nn::softmax_axis::lanes::Lanes>::div_into", "vdivpd"),
+    ("<f32 as strided_nn::softmax_axis::lanes::Lanes>::add_scalar", "vaddps"),
+    ("<f64 as strided_nn::softmax_axis::lanes::Lanes>::add_scalar", "vaddpd"),
     ("<f32 as strided_nn::softmax_axis::lanes::Lanes>::dot_into", "vmulps"),
     ("<f64 as strided_nn::softmax_axis::lanes::Lanes>::dot_into", "vmulpd"),
     ("<f32 as strided_nn::softmax_axis::lanes::Lanes>::apply_into", "vmulps"),

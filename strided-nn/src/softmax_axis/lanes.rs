@@ -31,6 +31,8 @@ pub(crate) trait Lanes: Real {
     fn add_into(acc: &mut [Self], row: &[Self]);
     /// `row /= sum`.
     fn div_into(row: &mut [Self], sum: &[Self]);
+    /// `row += eps`.
+    fn add_scalar(row: &mut [Self], eps: Self);
     /// `acc += y * dy`.
     fn dot_into(acc: &mut [Self], y: &[Self], dy: &[Self]);
     /// `dx = y * (dy - dot)`.
@@ -140,6 +142,24 @@ macro_rules! lanes {
                     }
                 }
                 pulp::Arch::new().dispatch(Op(row, sum));
+            }
+            fn add_scalar(row: &mut [Self], eps: Self) {
+                struct Op<'a>(&'a mut [$t], $t);
+                impl pulp::WithSimd for Op<'_> {
+                    type Output = ();
+                    #[inline(always)]
+                    fn with_simd<S: pulp::Simd>(self, simd: S) {
+                        let (rh, rt) = S::$as_mut(self.0);
+                        let e = simd.$splat(self.1);
+                        for r in rh.iter_mut() {
+                            *r = simd.$add(*r, e);
+                        }
+                        for r in rt.iter_mut() {
+                            *r += self.1;
+                        }
+                    }
+                }
+                pulp::Arch::new().dispatch(Op(row, eps));
             }
             fn dot_into(acc: &mut [Self], y: &[Self], dy: &[Self]) {
                 struct Op<'a>(&'a mut [$t], &'a [$t], &'a [$t]);
