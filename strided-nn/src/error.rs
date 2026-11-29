@@ -1,7 +1,8 @@
 //! Errors a fused kernel returns for a caller-shape contract violation.
 
-/// A softmax call whose arguments do not describe a valid axis-0 reduction, or
-/// whose scratch is too small for the requested worker count.
+/// A softmax call whose arguments do not describe a valid axis-0 reduction or a valid
+/// `[inner, axis_len, outer]` middle-axis reduction, or whose scratch is too small for the
+/// requested worker count.
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SoftmaxError {
     /// `axis_len` is zero, so no column exists.
@@ -20,7 +21,8 @@ pub enum SoftmaxError {
     #[error("input and output lengths differ: {input} vs {output}")]
     LengthMismatch { input: usize, output: usize },
 
-    /// The scratch holds less than one cache-sized group of columns.
+    /// The scratch holds less than one cache-sized group of columns (axis 0) or less than one
+/// block-width row group (strided axis).
     #[error("softmax scratch holds {got} elements; {need} needed")]
     ScratchTooSmall { need: usize, got: usize },
 
