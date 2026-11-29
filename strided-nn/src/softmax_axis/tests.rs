@@ -281,7 +281,13 @@ fn vjp_matches_oracle_and_rows_sum_to_zero() {
 
 #[test]
 fn vjp_threads_do_not_change_the_result() {
-    for &(inner, a, outer) in &[(1usize, 129usize, 40usize), (300, 129, 7)] {
+    // Last two: 3 tasks above the contiguous work floor; 3 column blocks over 2 slabs in f32.
+    for &(inner, a, outer) in &[
+        (1usize, 129usize, 40usize),
+        (300, 129, 7),
+        (1, 129, 400),
+        (300, 4096, 2),
+    ] {
         let n = inner * a * outer;
         let y: Vec<f32> = oracle(&data(n, 3), inner, a, outer)
             .iter()
@@ -332,6 +338,21 @@ fn errors_and_empty() {
     assert_eq!(
         softmax_axis_f32(sh(1, 0, 0), &[], &mut [], &mut sc, e()),
         softmax_axis0_f32(0, &[], &mut [], &mut sc, e())
+    );
+    // The same empty tensor is `Ok` for every inner and for the VJP; a non-empty slice is not.
+    for inner in [1, 2] {
+        assert_eq!(
+            softmax_axis_f32(sh(inner, 0, 0), &[], &mut [], &mut sc, e()),
+            Ok(())
+        );
+        assert_eq!(
+            softmax_vjp_axis_f32(sh(inner, 0, 0), &[], &[], &mut [], &mut [], e()),
+            Ok(())
+        );
+    }
+    assert_eq!(
+        softmax_vjp_axis_f32(sh(2, 0, 6), &x, &x, &mut [0.0; 12], &mut [], e()),
+        Err(SoftmaxError::EmptyAxis)
     );
     assert_eq!(softmax_axis_scratch_len::<f32>(sh(1, 0, 0), 1), 0);
     assert_eq!(softmax_vjp_axis_scratch_len::<f32>(sh(1, 0, 0), 1), 0);

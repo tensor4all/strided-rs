@@ -78,6 +78,12 @@ fn block_width(inner: usize, axis_len: usize, size: usize) -> usize {
     by_cache.max(MIN_BLOCK).min(inner)
 }
 
+/// A zero-element tensor with a zero axis and every slice empty: `Ok` for every entry (the
+/// contiguous entry is `softmax_axis0`, which accepts it), forward and VJP alike.
+fn is_empty_tensor(axis_len: usize, lens: &[usize]) -> bool {
+    axis_len == 0 && lens.iter().all(|&n| n == 0)
+}
+
 /// Shape check; returns the element count.
 fn check_shape(
     inner: usize,
@@ -220,9 +226,8 @@ fn forward<T: Lanes>(
         outer,
     } = shape_in;
     let size = core::mem::size_of::<T>();
-    if inner == 1 && axis_len == 0 && input.is_empty() && output.is_empty() {
-        // The contiguous entry is `softmax_axis0`, which answers an empty tensor with `Ok`.
-        return T::softmax_axis0(0, input, output, scratch, exec);
+    if is_empty_tensor(axis_len, &[input.len(), output.len()]) {
+        return Ok(());
     }
     let len = check_shape(inner, axis_len, outer, size)?;
     if input.len() != len {
@@ -310,6 +315,9 @@ fn vjp<T: Lanes>(
         outer,
     } = shape_in;
     let size = core::mem::size_of::<T>();
+    if is_empty_tensor(axis_len, &[y.len(), dy.len(), dx.len()]) {
+        return Ok(());
+    }
     let len = check_shape(inner, axis_len, outer, size)?;
     for got in [y.len(), dy.len()] {
         if got != len {
