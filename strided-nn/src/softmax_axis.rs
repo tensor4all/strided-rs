@@ -68,6 +68,10 @@ const BLOCK_BYTES: usize = 2097152;
 const MIN_BLOCK: usize = 16;
 /// Smallest contiguous-VJP task, in elements (see the contiguous branch of `vjp`).
 const VJP_TASK_ELEMS: usize = 16384;
+/// Fewest bytes of a row slice per task: narrower blocks cost more serial time than a
+/// second thread buys back (strided-rs#537 sweep). A call with `inner * size` below twice
+/// this stays one block, i.e. serial.
+const PAR_BLOCK_BYTES: usize = 512;
 /// `exp` dominates the passes, as in the contiguous kernel.
 const CLASS: KernelClass = KernelClass::Transcendental;
 
@@ -105,9 +109,35 @@ fn check_shape(
         .ok_or(overflow)
 }
 
+/// Columns per block when a thread `budget` is available: the cache block, narrowed so the
+/// call has about `budget` blocks, but never below [`PAR_BLOCK_BYTES`] of a row (so a small
+/// `inner` stays one block and one task). Depends on the shape and budget only.
+fn block_for_budget(
+    inner: usize,
+    axis_len: usize,
+    outer: usize,
+    size: usize,
+    budget: usize,
+) -> usize {
+    let cache = block_width(inner, axis_len, size);
+    if budget <= 1 {
+        return cache;
+    }
+    let per_slab = budget.div_ceil(outer.max(1));
+    let even = inner.div_ceil(per_slab).div_ceil(MIN_BLOCK) * MIN_BLOCK;
+    let floor = (PAR_BLOCK_BYTES / size.max(1)).max(MIN_BLOCK);
+    cache.min(even.max(floor)).min(inner)
+}
+
 /// Units (`outer` slabs times column blocks) and block width of a strided call.
-fn units(inner: usize, axis_len: usize, outer: usize, size: usize) -> (usize, usize) {
-    let block = block_width(inner, axis_len, size);
+fn units(
+    inner: usize,
+    axis_len: usize,
+    outer: usize,
+    size: usize,
+    budget: usize,
+) -> (usize, usize) {
+    let block = block_for_budget(inner, axis_len, outer, size, budget);
     (block, inner.div_ceil(block).saturating_mul(outer))
 }
 
@@ -161,7 +191,7 @@ fn strided_scratch_len<T>(shape: AxisShape, budget: usize, rows: usize) -> usize
     if axis_len == 0 || inner == 0 || outer == 0 {
         return 0;
     }
-    let (block, units) = units(inner, axis_len, outer, size);
+    let (block, units) = units(inner, axis_len, outer, size, budget);
     rows.saturating_mul(block)
         .saturating_mul(units.min(budget.max(1)))
 }
@@ -186,15 +216,19 @@ struct Split {
 }
 
 fn split(
-    inner: usize,
-    axis_len: usize,
-    outer: usize,
+    shape: AxisShape,
     size: usize,
     scratch_len: usize,
     rows: usize,
     width: usize,
+    budget: usize,
 ) -> Result<Split, SoftmaxError> {
-    let (block, units) = units(inner, axis_len, outer, size);
+    let AxisShape {
+        inner,
+        axis_len,
+        outer,
+    } = shape;
+    let (block, units) = units(inner, axis_len, outer, size, budget);
     let capacity = scratch_len / (rows * block);
     if capacity == 0 {
         return Err(SoftmaxError::ScratchTooSmall {
@@ -249,7 +283,14 @@ fn forward<T: Lanes>(
         return T::softmax_axis0(axis_len, input, output, scratch, exec);
     }
     let width = tree_width(&exec, CLASS, len);
-    let plan = split(inner, axis_len, outer, size, scratch.len(), 3, width.get())?;
+    let plan = split(
+        shape_in,
+        size,
+        scratch.len(),
+        3,
+        width.get(),
+        exec.budget().get(),
+    )?;
     let exec = exec.limit(width);
     let out_ptr = SendPtr(output.as_mut_ptr());
     let scratch_ptr = SendPtr(scratch.as_mut_ptr());
@@ -348,7 +389,14 @@ fn vjp<T: Lanes>(
         return Ok(());
     }
     let width = tree_width(&exec, KernelClass::Map, len);
-    let plan = split(inner, axis_len, outer, size, scratch.len(), 1, width.get())?;
+    let plan = split(
+        shape_in,
+        size,
+        scratch.len(),
+        1,
+        width.get(),
+        exec.budget().get(),
+    )?;
     let exec = exec.limit(width);
     let scratch_ptr = SendPtr(scratch.as_mut_ptr());
     let body = |task: usize| {

@@ -225,6 +225,115 @@ fn threads_do_not_change_the_result() {
         .all(|(s, p)| s.to_bits() == p.to_bits()));
 }
 
+/// strided-rs#537: the block width follows the thread budget (never below a floor, so a small
+/// `inner` stays one serial block). Columns are independent, so no width changes a bit.
+#[test]
+fn budget_dependent_block_width_is_bit_identical_to_serial() {
+    let pool = threadteam::Pool::builder().threads(8).build().unwrap();
+    for &(inner, a, outer) in &[
+        (16usize, 64usize, 1usize),
+        (100, 64, 1),
+        (256, 129, 1),
+        (1024, 512, 1),
+        (300, 129, 3),
+    ] {
+        let x = data(inner * a * outer, 17);
+        let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        let s32 = fwd!(
+            softmax_axis_f32,
+            f32,
+            inner,
+            a,
+            outer,
+            &x32,
+            Exec::serial(),
+            1
+        );
+        let s64 = fwd!(
+            softmax_axis_f64,
+            f64,
+            inner,
+            a,
+            outer,
+            &x,
+            Exec::serial(),
+            1
+        );
+        for budget in [2usize, 4, 8] {
+            let e = || Exec::new(&pool, budget).unwrap();
+            let p32 = fwd!(softmax_axis_f32, f32, inner, a, outer, &x32, e(), budget);
+            let p64 = fwd!(softmax_axis_f64, f64, inner, a, outer, &x, e(), budget);
+            assert!(
+                s32.iter()
+                    .zip(&p32)
+                    .all(|(s, p)| s.to_bits() == p.to_bits()),
+                "f32 {inner},{a},{outer} T{budget}"
+            );
+            assert!(
+                s64.iter()
+                    .zip(&p64)
+                    .all(|(s, p)| s.to_bits() == p.to_bits()),
+                "f64 {inner},{a},{outer} T{budget}"
+            );
+        }
+    }
+}
+
+#[test]
+fn small_inner_stays_one_block_and_wide_inner_splits_by_budget() {
+    // f32: 512 B floor = 128 columns; inner <= 128 is one block at any budget.
+    assert_eq!(block_for_budget(128, 512, 1, 4, 8), 128);
+    assert_eq!(block_for_budget(16, 512, 1, 4, 8), 16);
+    // inner 1024 at budget 8 -> 8 blocks of 128; at budget 4 -> 4 of 256; serial -> cache block.
+    assert_eq!(block_for_budget(1024, 512, 1, 4, 8), 128);
+    assert_eq!(block_for_budget(1024, 512, 1, 4, 4), 256);
+    assert_eq!(block_for_budget(1024, 512, 1, 4, 1), 1024);
+    // Enough slabs already give `budget` units: keep the cache block.
+    assert_eq!(block_for_budget(1024, 512, 8, 4, 8), 1024);
+}
+
+/// A scratch sized for one budget still serves an `Exec` of a smaller one.
+#[test]
+fn scratch_sized_for_a_larger_budget_serves_a_smaller_exec() {
+    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let (inner, a, outer) = (1024usize, 512usize, 1usize);
+    let x32: Vec<f32> = data(inner * a * outer, 3)
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let want = fwd!(
+        softmax_axis_f32,
+        f32,
+        inner,
+        a,
+        outer,
+        &x32,
+        Exec::serial(),
+        1
+    );
+    for (exec_budget, scratch_budget) in [(1usize, 8usize), (4, 8), (2, 4)] {
+        let exec = if exec_budget == 1 {
+            Exec::serial()
+        } else {
+            Exec::new(&pool, exec_budget).unwrap()
+        };
+        let got = fwd!(
+            softmax_axis_f32,
+            f32,
+            inner,
+            a,
+            outer,
+            &x32,
+            exec,
+            scratch_budget
+        );
+        assert!(want
+            .iter()
+            .zip(&got)
+            .all(|(s, p)| s.to_bits() == p.to_bits()));
+    }
+}
+
 #[test]
 fn vjp_matches_oracle_and_rows_sum_to_zero() {
     for &(inner, a, outer) in SHAPES {
