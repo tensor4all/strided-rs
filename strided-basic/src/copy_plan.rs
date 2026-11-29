@@ -337,11 +337,7 @@ impl CopyPlan {
     /// [`Self::serial_cost`] priced for host class `host`: the class is a
     /// parameter so that the tests can pin it.
     pub(crate) fn serial_cost_on<D, S>(&self, host: HostClass) -> Duration {
-        // `compile` already rejected an overflowing element count, so the
-        // saturation is unreachable; it is the conservative direction if it ever
-        // were reached.
-        let elements = crate::kernel::total_len(&self.dims).unwrap_or(usize::MAX);
-        Duration::from_secs_f64(elements as f64 * self.ns_per_element_on::<D, S>(host) * 1e-9)
+        serial_cost_of(&self.dims, self.ns_per_element_on::<D, S>(host))
     }
 
     /// Serial rate this plan prices itself at on host class `host`: the `Copy`
@@ -605,6 +601,17 @@ fn plan_ns_per_element<D, S>(
     crate::cost::copy_ns_per_element_for_plan(host, bytes, run_len)
 }
 
+/// Serial time of one replay over `dims` at `ns_per_element`: the element count
+/// times the rate, shared by [`CopyPlan::serial_cost`] and
+/// [`UpdatePlan::serial_cost`].
+fn serial_cost_of(dims: &[usize], ns_per_element: f64) -> Duration {
+    // `compile` already rejected an overflowing element count, so the
+    // saturation is unreachable; it is the conservative direction if it ever
+    // were reached.
+    let elements = crate::kernel::total_len(dims).unwrap_or(usize::MAX);
+    Duration::from_secs_f64(elements as f64 * ns_per_element * 1e-9)
+}
+
 /// Elements one side of a compiled layout spans: `1 + sum((dim - 1) * |stride|)`,
 /// the reach of the side from its base offset. Summed over the two sides it is
 /// the plan's working set in elements, saturating rather than wrapping because a
@@ -717,6 +724,34 @@ impl UpdatePlan {
             dst_span: span_elements(dims, dst_strides),
             src_span: span_elements(dims, src_strides),
         })
+    }
+
+    /// Serial time one replay of this plan is estimated at on this host, for
+    /// operands of `T`, with the semantics of [`CopyPlan::serial_cost`].
+    ///
+    /// The rate is the one the plan's own width decision uses, which is the
+    /// rate of [`CopyPlan`] for the same layout: both replay the same fused
+    /// traversal. It does not depend on `alpha` or `beta`. The element type is
+    /// a parameter because the working set in bytes, and so the cache level
+    /// that selects the rate, needs `size_of::<T>()`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use strided_basic::UpdatePlan;
+    ///
+    /// let plan = UpdatePlan::compile(&[2, 3], &[1, 2], &[3, 1]).unwrap();
+    /// let cost: core::time::Duration = plan.serial_cost::<f64>();
+    /// assert!(cost > core::time::Duration::ZERO);
+    /// ```
+    pub fn serial_cost<T>(&self) -> Duration {
+        self.serial_cost_on::<T, T>(HostClass::detect())
+    }
+
+    /// [`Self::serial_cost`] priced for host class `host`: the class is a
+    /// parameter so that the tests can pin it.
+    pub(crate) fn serial_cost_on<D, S>(&self, host: HostClass) -> Duration {
+        serial_cost_of(&self.dims, self.ns_per_element_on::<D, S>(host))
     }
 
     /// Serial rate this plan prices itself at on host class `host`: the same

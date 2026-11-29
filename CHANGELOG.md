@@ -6,6 +6,10 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-basic`: `UpdatePlan::serial_cost`, with the semantics of `CopyPlan::serial_cost`
+
+`UpdatePlan::serial_cost::<T>()` returns the serial `Duration` one replay of the plan is priced at: the element count times the rate the update replay's own width decision uses. That rate is the one `CopyPlan` uses for the same layout, because both replay the same fused traversal. It does not depend on `alpha` or `beta`. `T` is a parameter because the working set in bytes picks the cache level. A caller that runs `UpdatePlan`s under its own outer split can price them without restating the model, as #521 allows for `CopyPlan`. Additive only.
+
 ### `strided-nn`: fused `LayerNorm/RMSNorm -> SiLU` rows, forward and VJP (#504, A3)
 
 `strided_nn::norm_silu` adds `{layer,rms}_norm_silu_forward_{f32,f64}` (one pass; optionally caches `mean`/`inv_std` or

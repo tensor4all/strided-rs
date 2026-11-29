@@ -1369,3 +1369,43 @@ fn serial_cost_is_elements_times_the_plans_own_rate() {
         )
     );
 }
+
+/// `UpdatePlan::serial_cost` has `CopyPlan::serial_cost`'s semantics: the two
+/// replay the same fused traversal, so for one layout they price one replay
+/// alike, on strided, L2-crossing and contiguous walks.
+#[test]
+fn update_plan_serial_cost_matches_the_copy_plan_of_its_layout() {
+    use threadteam::HostClass;
+    let host = HostClass::X86_64Avx512;
+    let layouts: [(&[usize], &[isize], &[isize]); 3] = [
+        (&[512, 512], &[512, 1], &[1, 512]),
+        (&[257, 257], &[257, 1], &[1, 257]),
+        (&[4096], &[1], &[1]),
+    ];
+    for (dims, dst, src) in layouts {
+        let update = UpdatePlan::compile(dims, dst, src).unwrap();
+        let copy = CopyPlan::compile(dims, dst, src).unwrap();
+        assert_eq!(
+            update.serial_cost_on::<f64, f64>(host),
+            copy.serial_cost_on::<f64, f64>(host),
+            "{dims:?}"
+        );
+        assert_eq!(
+            update.serial_cost_on::<f32, f32>(host),
+            copy.serial_cost_on::<f32, f32>(host),
+            "{dims:?}"
+        );
+        let elements: usize = dims.iter().product();
+        assert_eq!(
+            update.serial_cost_on::<f64, f64>(host),
+            core::time::Duration::from_secs_f64(
+                elements as f64 * update.ns_per_element_on::<f64, f64>(host) * 1e-9
+            )
+        );
+    }
+    let plan = UpdatePlan::compile(&[64usize, 64], &[64, 1], &[1, 64]).unwrap();
+    assert_eq!(
+        plan.serial_cost::<f64>(),
+        plan.serial_cost_on::<f64, f64>(HostClass::detect())
+    );
+}
