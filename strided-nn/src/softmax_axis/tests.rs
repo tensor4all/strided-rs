@@ -77,7 +77,24 @@ const SHAPES: &[(usize, usize, usize)] = &[
     (100, 513, 2),
     (1000, 17, 3),
     (5, 4096, 2),
+    // More than one column block (f64 block 64, f32 block 128 at axis 4096) and a narrow last
+    // block (200 = 3 * 64 + 8 in f64): exercises the unit -> (slab, block) decomposition.
+    (200, 4096, 2),
+    (1000, 4096, 1),
 ];
+
+#[test]
+fn some_shapes_span_several_column_blocks_with_a_narrow_last_one() {
+    for size in [4usize, 8] {
+        let multi = SHAPES.iter().filter(|&&(inner, a, _)| {
+            let block = block_width(inner, a, size);
+            inner.div_ceil(block) > 1
+        });
+        assert!(multi.count() >= 2, "element size {size}");
+    }
+    let block = block_width(200, 4096, 8);
+    assert_eq!((block, 200 % block), (64, 8));
+}
 
 #[test]
 fn forward_matches_oracle_and_axis0_on_the_overlap() {
@@ -491,4 +508,30 @@ fn vjp_of_plus_eps_is_the_plain_vjp_at_the_softmax_output() {
             dx[k]
         );
     }
+}
+
+#[test]
+fn plus_eps_f32_threads_do_not_change_the_result() {
+    let (inner, a, outer) = (300usize, 4096usize, 2usize); // 3 column blocks in f32
+    let x32: Vec<f32> = data(inner * a * outer, 4)
+        .iter()
+        .map(|&v| v as f32)
+        .collect();
+    let shape = sh(inner, a, outer);
+    let run = |exec: Exec<'_>, budget: usize| {
+        let mut out = vec![MaybeUninit::<f32>::uninit(); x32.len()];
+        let mut scratch = vec![0.0f32; softmax_axis_scratch_len::<f32>(shape, budget)];
+        softmax_plus_eps_axis_f32(shape, 1e-6, &x32, &mut out, &mut scratch, exec).unwrap();
+        // SAFETY: the call returned `Ok`, so every slot is written.
+        out.into_iter()
+            .map(|v| unsafe { v.assume_init() })
+            .collect::<Vec<f32>>()
+    };
+    let serial = run(Exec::serial(), 1);
+    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let par = run(Exec::new(&pool, 4).unwrap(), 4);
+    assert!(serial
+        .iter()
+        .zip(&par)
+        .all(|(s, p)| s.to_bits() == p.to_bits()));
 }
