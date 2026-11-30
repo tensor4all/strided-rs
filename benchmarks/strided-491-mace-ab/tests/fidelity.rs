@@ -456,3 +456,60 @@ fn the_fused_vjp_matches_the_split_plans_f64() {
 fn the_fused_vjp_matches_the_split_plans_f32() {
     check_fused_vjp::<f32>();
 }
+
+/// strided-rs#544 on the layer-1 plans: swap the graph under the five compiled
+/// plans with `retopologize`, and every output (forward and the one-pass VJP, 1T
+/// and 4T) is bit-identical to the same call on a `Cg` built fresh for that graph.
+fn check_retopologize<T: Scalar>() {
+    // Different sizes and orientations, largest first so the capacities suffice.
+    let topologies: Vec<Topology> = [[2, 2, 2], [2, 2, 1], [1, 2, 2], [2, 1, 1]]
+        .iter()
+        .map(|&repeats| mace_ab::topo::diamond_si(repeats, 6.0).expect("topology"))
+        .collect();
+    let max_edges = topologies.iter().map(Topology::num_edges).max().unwrap();
+    assert!(
+        topologies
+            .windows(2)
+            .any(|pair| pair[0].num_edges() != pair[1].num_edges()),
+        "the suite has to change the edge count"
+    );
+    let mut reused: Cg<T> =
+        cg::build_with_capacity(&topologies[0], max_edges).expect("plans for the first graph");
+    let pool = cg::pool(4).expect("pool");
+    for (index, topology) in topologies.iter().enumerate() {
+        reused.retopologize(topology).expect("retopologize");
+        let fresh: Cg<T> = cg::build(topology).expect("fresh plans");
+        let buffers = mace_ab::buffers(&fresh, 31 + index as u64);
+        for threads in [1usize, 4] {
+            let run = |cg: &Cg<T>| {
+                let mut m = vec![T::from_f64(0.0); cg.num_nodes * cg.out_m_total() * cg.feature_dim()];
+                let exec = mace_ab::exec_for(threads, Some(&pool));
+                cg.strided_forward(&buffers, &mut m, exec).expect("forward");
+                let mut grad_x = vec![T::from_f64(0.0); cg.num_nodes * (128 + 3 * cg.feature_dim())];
+                let mut grad_w = vec![T::from_f64(0.0); cg.num_edges * 10 * cg.feature_dim()];
+                let mut grad_y = vec![T::from_f64(0.0); cg.num_edges * 16];
+                let exec = mace_ab::exec_for(threads, Some(&pool));
+                cg.strided_vjp_fused(&buffers, &mut grad_x, &mut grad_w, &mut grad_y, exec)
+                    .expect("fused vjp");
+                (m, grad_x, grad_w, grad_y)
+            };
+            let (m0, x0, w0, y0) = run(&fresh);
+            let (m1, x1, w1, y1) = run(&reused);
+            let what = format!("{} topology {index} at {threads}T", identity::<T>());
+            assert_same_bits(&m1, &m0, &format!("{what}: forward"));
+            assert_same_bits(&x1, &x0, &format!("{what}: bar_x"));
+            assert_same_bits(&w1, &w0, &format!("{what}: bar_w"));
+            assert_same_bits(&y1, &y0, &format!("{what}: bar_y"));
+        }
+    }
+}
+
+#[test]
+fn one_set_of_plans_serves_every_graph_bit_for_bit_f64() {
+    check_retopologize::<f64>();
+}
+
+#[test]
+fn one_set_of_plans_serves_every_graph_bit_for_bit_f32() {
+    check_retopologize::<f32>();
+}

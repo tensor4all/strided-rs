@@ -90,3 +90,70 @@ fn the_executor_allocates_nothing_per_call() {
         "the fused VJP must not allocate per call, got {fused:?}"
     );
 }
+
+/// strided-rs#544 on the layer-1 plans: a new graph per call, after one warm-up
+/// pass, allocates nothing -- `retopologize` (two `rebuild_from_dest`) plus the
+/// forward and the one-pass VJP, serial and pooled.
+#[test]
+fn a_new_graph_allocates_nothing() {
+    use mace_ab::cg::Cg;
+    let topologies: Vec<_> = [[2, 2, 2], [2, 2, 1], [1, 2, 2], [2, 1, 1]]
+        .iter()
+        .map(|&repeats| mace_ab::topo::diamond_si(repeats, 6.0).expect("topology"))
+        .collect();
+    let max_edges = topologies.iter().map(|topology| topology.num_edges()).max().unwrap();
+    let mut cg: Cg<f64> =
+        cg::build_with_capacity(&topologies[0], max_edges).expect("plans for the first graph");
+    // Inputs and outputs are the caller's, built per graph before any window.
+    let prepared: Vec<_> = topologies
+        .iter()
+        .enumerate()
+        .map(|(index, topology)| {
+            let sized: Cg<f64> = cg::build(topology).expect("sized plans");
+            (mace_ab::buffers(&sized, 5 + index as u64), sized.num_nodes, sized.num_edges)
+        })
+        .collect();
+    let f = cg.feature_dim();
+    let mut m = vec![0.0f64; topologies.iter().map(|t| t.num_nodes).max().unwrap() * cg.out_m_total() * f];
+    let mut grad_x = vec![0.0f64; m.len().max(1) / cg.out_m_total() / f * (128 + 3 * f)];
+    let mut grad_w = vec![0.0f64; max_edges * 10 * f];
+    let mut grad_y = vec![0.0f64; max_edges * 16];
+    let pool = cg::pool(4).expect("pool");
+    assert_counting_allocator_live();
+    for threads in [1usize, 4] {
+        let mut run = |cg: &mut Cg<f64>, index: usize, topology: &mace_ab::topo::Topology| {
+            let (buffers, nodes, edges) = &prepared[index];
+            cg.retopologize(topology).expect("retopologize");
+            let exec = mace_ab::exec_for(threads, Some(&pool));
+            let slots = cg.out_m_total();
+            cg.strided_forward(buffers, &mut m[..nodes * slots * f], exec)
+                .expect("forward");
+            let exec = mace_ab::exec_for(threads, Some(&pool));
+            cg.strided_vjp_fused(
+                buffers,
+                &mut grad_x[..nodes * (128 + 3 * f)],
+                &mut grad_w[..edges * 10 * f],
+                &mut grad_y[..edges * 16],
+                exec,
+            )
+            .expect("fused vjp");
+        };
+        // Warm-up: every graph once, so capacities and the pool's per-worker
+        // state exist.
+        for (index, topology) in topologies.iter().enumerate() {
+            run(&mut cg, index, topology);
+        }
+        for round in 0..2 {
+            for (index, topology) in topologies.iter().enumerate() {
+                mace_ab::measure::reset_alloc();
+                run(&mut cg, index, topology);
+                let counted = mace_ab::measure::alloc_snapshot();
+                assert_eq!(
+                    (counted.bytes, counted.calls),
+                    (0, 0),
+                    "{threads}T round {round} graph {index}: a new topology allocated {counted:?}"
+                );
+            }
+        }
+    }
+}

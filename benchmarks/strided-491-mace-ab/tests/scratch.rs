@@ -31,31 +31,31 @@ fn the_vjp_y_lane_reduction_scratch_is_a_tile_per_worker() {
             "atoms {atoms}: scratch elements per call -- fwd {} (budget 1) / {} (8), \
              vjp_x {} / {}, vjp_w {} / {}, vjp_y {} / {}, fused {} / {}; \
              buffers {fwd}, {vjp_y} and {fused}",
-            cg.fwd.scratch_len(1),
-            cg.fwd.scratch_len(features),
-            cg.vjp_x.scratch_len(1),
-            cg.vjp_x.scratch_len(features),
-            cg.vjp_w.scratch_len(1),
-            cg.vjp_w.scratch_len(features),
-            cg.vjp_y.scratch_len(1),
-            cg.vjp_y.scratch_len(features),
-            cg.vjp_fused.scratch_len(1),
-            cg.vjp_fused.scratch_len(features)
+            cg.fwd.scratch_len(1, cg.num_edges),
+            cg.fwd.scratch_len(features, cg.num_edges),
+            cg.vjp_x.scratch_len(1, cg.num_edges),
+            cg.vjp_x.scratch_len(features, cg.num_edges),
+            cg.vjp_w.scratch_len(1, cg.num_edges),
+            cg.vjp_w.scratch_len(features, cg.num_edges),
+            cg.vjp_y.scratch_len(1, cg.num_edges),
+            cg.vjp_y.scratch_len(features, cg.num_edges),
+            cg.vjp_fused.scratch_len(1, cg.num_edges),
+            cg.vjp_fused.scratch_len(features, cg.num_edges)
         );
         // Both buffers are sized from `scratch_len(features)` and must cover the
         // one-worker floor.
-        assert!(fwd >= cg.fwd.scratch_len(1));
-        assert!(vjp_y >= cg.vjp_y.scratch_len(1));
+        assert!(fwd >= cg.fwd.scratch_len(1, cg.num_edges));
+        assert!(vjp_y >= cg.vjp_y.scratch_len(1, cg.num_edges));
         // The fused plan holds both scattered accumulators plus the batched row
         // tile, and only the per-worker part grows with the budget.
-        assert!(fused >= cg.vjp_fused.scratch_len(1));
+        assert!(fused >= cg.vjp_fused.scratch_len(1, cg.num_edges));
         assert_eq!(
-            cg.vjp_fused.scratch_len(features) - cg.vjp_fused.scratch_len(1),
-            (features - 1) * (cg.vjp_fused.scratch_len(2) - cg.vjp_fused.scratch_len(1))
+            cg.vjp_fused.scratch_len(features, cg.num_edges) - cg.vjp_fused.scratch_len(1, cg.num_edges),
+            (features - 1) * (cg.vjp_fused.scratch_len(2, cg.num_edges) - cg.vjp_fused.scratch_len(1, cg.num_edges))
         );
         // Growing the budget only grows the tile part, so the floor is the same
         // plan at budget 1.
-        assert!(cg.vjp_y.scratch_len(1) <= cg.vjp_y.scratch_len(features));
+        assert!(cg.vjp_y.scratch_len(1, cg.num_edges) <= cg.vjp_y.scratch_len(features, cg.num_edges));
     }
 }
 
@@ -65,7 +65,7 @@ fn the_vjp_y_lane_reduction_scratch_is_a_tile_per_worker() {
 fn the_lane_strided_operand_costs_one_pack_area() {
     for atoms in [128, 1024] {
         let cg = plans(atoms);
-        let per_worker = cg.vjp_y.scratch_len(2) - cg.vjp_y.scratch_len(1);
+        let per_worker = cg.vjp_y.scratch_len(2, cg.num_edges) - cg.vjp_y.scratch_len(1, cg.num_edges);
         let tile = cg.vjp_y.tile_elems();
         assert!(
             per_worker > tile,
