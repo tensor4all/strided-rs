@@ -1487,6 +1487,22 @@ fn scatter_outputs_group_by_their_declared_slot() {
     assert_eq!(fused.groups.len(), 1, "one slot, one traversal");
     assert_eq!(fused.num_topology_slots(), 1);
     assert_eq!(fused.acc_stride, 2 * segments * u);
+    // The largest id is a gap too, not an overflow or an allocation of 2^32 slots.
+    let slot_max: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(u32::MAX))];
+    assert!(matches!(
+        compile(&[BATCHED, slot0, slot_max]),
+        Err(SegPolyError::TopologySlotGap {
+            slot: u32::MAX,
+            missing: 1
+        })
+    ));
+    assert!(matches!(
+        compile(&[BATCHED, slot_max, slot_max]),
+        Err(SegPolyError::TopologySlotGap {
+            slot: u32::MAX,
+            missing: 0
+        })
+    ));
     // A gap in the numbering is a typed error: a call could not pass slot 0.
     let slot2: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(2))];
     assert!(matches!(

@@ -508,7 +508,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         // Slots are numbered `0..k`: a call passes one run index per position.
         // At most `outputs.len() <= MAX_OUTPUTS` distinct slots exist, so a dense
         // numbering never needs a table longer than `MAX_OUTPUTS`.
-        let num_slots = top_slot.map_or(0, |top| top as usize + 1);
+        // Saturating: a 32-bit `usize` must not wrap on `TopologySlot(u32::MAX)`, which
+        // is a gap (a typed error below), not an overflow.
+        let num_slots = top_slot.map_or(0, |top| (top as usize).saturating_add(1));
         if let Some(top) = top_slot {
             let missing = (0..num_slots.min(MAX_OUTPUTS)).find(|&slot| !used_slots[slot]);
             let missing = missing.or((num_slots > MAX_OUTPUTS).then_some(MAX_OUTPUTS));
