@@ -331,3 +331,19 @@ fn tiles_are_only_taken_for_a_small_tile_under_one_long_axis() {
         [2, 2, 100]
     );
 }
+
+#[test]
+fn is_small_tile_matches_the_tile_shape() {
+    use super::is_small_tile;
+    assert!(is_small_tile(&[2, 2, 4096]));
+    assert!(is_small_tile(&[4, 4, 16]));
+    assert!(is_small_tile(&[1, 4, 4, 1, 4096]));
+    assert!(is_small_tile(&[2, 2, 4096, 1]));
+    assert!(is_small_tile(&[4096, 4, 4]));
+    assert!(is_small_tile(&[4, 4096, 4]));
+    assert!(!is_small_tile(&[8, 8, 4096]));
+    assert!(!is_small_tile(&[4, 4, 15]));
+    assert!(!is_small_tile(&[4096]));
+    assert!(!is_small_tile(&[512, 512]));
+    assert!(!is_small_tile(&[2, 0, 4096]));
+}
