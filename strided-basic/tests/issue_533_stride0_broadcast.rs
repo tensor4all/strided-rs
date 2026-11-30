@@ -134,3 +134,30 @@ fn zip_map3_into_stride0_call_count() {
     assert_eq!(counter.load(Ordering::Relaxed), n);
     assert_eq!(out, (0..n).map(|i| i as f32 + 4.0).collect::<Vec<_>>());
 }
+
+/// The element op on a broadcast operand is applied to the single loaded value.
+#[test]
+fn stride0_conj_operand_is_applied() {
+    let n = 1031;
+    let one = [Complex64::new(1.5, -2.0)];
+    let full: Vec<Complex64> = (0..n).map(|i| Complex64::new(i as f64, 0.5)).collect();
+    let mut out = vec![Complex64::new(0.0, 0.0); n];
+    {
+        let s: StridedView<Complex64> = StridedView::new(&one, &[n], &[0], 0).unwrap();
+        let sc = s.conj();
+        let mut d = StridedViewMut::new(&mut out, &[n], &[1], 0).unwrap();
+        map_into(&mut d, &sc, |x| x, Exec::serial()).unwrap();
+    }
+    assert!(out.iter().all(|&v| v == one[0].conj()));
+    {
+        let a: StridedView<Complex64> = StridedView::new(&full, &[n], &[1], 0).unwrap();
+        let b: StridedView<Complex64> = StridedView::new(&one, &[n], &[0], 0).unwrap();
+        let bc = b.conj();
+        let mut d = StridedViewMut::new(&mut out, &[n], &[1], 0).unwrap();
+        zip_map3_into(&mut d, &a, &bc, &bc, |x, y, z| x * y + z, Exec::serial()).unwrap();
+    }
+    let w = one[0].conj();
+    for (i, v) in out.iter().enumerate() {
+        assert_eq!(*v, full[i] * w + w);
+    }
+}
