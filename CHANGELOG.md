@@ -4,6 +4,41 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-kernel`, `strided-fused`, `strided-nn`. Per-release worklogs live in
 `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-multilinear`: the graph topology is a call argument; a plan compiles once per shape class (#544) — breaking
+
+`SegPolyPlan::compile` no longer captures a graph. It fixes the descriptor, the segment and lane geometry, every stride and
+the index-mode kinds; the batch extent (`Layout::dims[0]`), a scattered output's row count, the gather lists' length and the
+scatter topologies are arguments of each call. A neighbour graph that changes on every evaluation (MLIP Monte Carlo) needs
+neither a new plan nor a heap allocation: with the capacities warm, `RunIndex::rebuild_from_dest` plus a call allocates
+0 bytes, and every result is bit-identical to a plan compiled for that topology (summation order and `BLOCK_ROWS` are
+unchanged). A scattered run longer than `BLOCK_ROWS` is now one task that sums its fixed blocks left to right inside it
+instead of being split across workers; a shared reduction keeps its parallel block partials.
+
+Breaking, `strided-multilinear` (`publish = false`, so no released crate breaks):
+
+- `IndexMode::Scatter(&RunIndex)` becomes `IndexMode::Scatter(TopologySlot)`. Slots are numbered `0..k` without gaps
+  (`SegPolyError::TopologySlotGap` otherwise). Scatters naming one slot share a traversal: fusion is declared, no longer
+  discovered by comparing `ptr`/`perm` contents at compile time. **Migration:** give each distinct run index a slot
+  (`Scatter(TopologySlot(0))`; two outputs scattered by the same `RunIndex` name the same slot) and pass the run indexes
+  to the call.
+- `execute_into` / `execute_acc` take `topologies: &[&RunIndex]`, one per slot in slot order, between `indexes` and
+  `scratch`; a plan without scattered outputs passes `&[]`.
+- `scratch_len(budget)` becomes `scratch_len(budget, max_batch)` (an upper bound on the batch of every call the buffer
+  serves; monotone in `max_batch`); `macs()` becomes `macs(batch)`; `batch()` is removed (a plan has no batch);
+  `num_topology_slots()` is added.
+- `compile` ignores `dims[0]` of every layout except that a `Shared` buffer's must be 1. Gather index lengths and
+  contents are free at compile. New call-time errors: `TopologyCount`, `TopologySlotMismatch`, `TopologyRows`,
+  `TopologyRuns`, `TopologyPerm`; a mismatched batch is `BatchExtentMismatch` at the call, not at compile.
+
+### `strided-basic`: `RunIndex::rebuild_from_dest` (#544)
+
+`rebuild_from_dest(&mut self, dest, num_runs)` regroups into an existing `RunIndex` and equals `from_dest` exactly (offsets
+and stable permutation). It reuses the `ptr` and `perm` storage (the counting sort runs in place in `ptr`), so once the
+capacities cover the graph it allocates nothing; a larger graph grows the storage once. On error the index is unchanged.
+Additive; `RunSumPlan` / `ScatterPlan` are unchanged and still compile against a row/run count.
+
 ## 0.17.0 (2026-11-30) — breaking
 
 All seven crates move to 0.17.0 together (`strided-traits` 0.7.2, `strided-view` 0.8.1 and `strided-perm` 0.15.1 are

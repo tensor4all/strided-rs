@@ -10,7 +10,7 @@ mod support;
 
 use strided_basic::execution::{tree_width, KernelClass};
 use strided_basic::{Exec, RawStridedMut, RawStridedRef};
-use support::{assert_close, Buffer, Case, Mode, Op, PathSpec};
+use support::{assert_close, Buffer, Case, Mode, Op, PathSpec, MAX_BATCH};
 
 /// Deterministic payload with mixed magnitudes, so regrouping a sum moves the
 /// bits: a plain smooth field would agree bit for bit for the wrong reason.
@@ -81,7 +81,7 @@ fn budget_split_is_bitwise_for_a_batched_and_a_shared_output() {
         };
         let plan = case.compile().expect("the case compiles");
         assert!(
-            plan.macs() > 1 << 16,
+            plan.macs(case.batch) > 1 << 16,
             "{name}: the case has to be worth splitting"
         );
 
@@ -100,13 +100,13 @@ fn budget_split_is_bitwise_for_a_batched_and_a_shared_output() {
                 };
                 if budget > 1 {
                     assert_eq!(
-                        tree_width(&exec, KernelClass::Map, plan.macs()).get(),
+                        tree_width(&exec, KernelClass::Map, plan.macs(case.batch)).get(),
                         budget,
                         "{name}: the width gate has to open for the split to exist"
                     );
                 }
                 let mut data = case.data();
-                let mut scratch = vec![0.0f64; plan.scratch_len(budget)];
+                let mut scratch = vec![0.0f64; plan.scratch_len(budget, MAX_BATCH)];
                 case.execute(&plan, &mut data, &mut scratch, exec, true)
                     .expect("the case executes");
                 match reference {
@@ -166,7 +166,7 @@ fn a_lane_reduction_is_bitwise_across_budgets_and_block_partials() {
                 Exec::new(&pool, budget).expect("a token")
             };
             let mut data = case.data();
-            let mut scratch = vec![0.0f64; plan.scratch_len(budget)];
+            let mut scratch = vec![0.0f64; plan.scratch_len(budget, MAX_BATCH)];
             case.execute(&plan, &mut data, &mut scratch, exec, true)
                 .expect("the case executes");
             match reference {
@@ -235,7 +235,7 @@ fn finite_differences_match_the_analytic_derivative() {
     let plan = case.compile().expect("the case compiles");
 
     let evaluate = |data: &mut [Vec<f64>]| -> Vec<f64> {
-        let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+        let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
         case.execute(&plan, data, &mut scratch, Exec::serial(), true)
             .expect("the case executes");
         data[case.inputs.len()].clone()
@@ -348,7 +348,7 @@ fn the_transpose_is_the_discrete_adjoint() {
 
     let mut forward_data = forward.data();
     let forward_plan = forward.compile().expect("the case compiles");
-    let mut scratch = vec![0.0f64; forward_plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; forward_plan.scratch_len(1, MAX_BATCH)];
     forward
         .execute(
             &forward_plan,
@@ -362,7 +362,7 @@ fn the_transpose_is_the_discrete_adjoint() {
 
     let mut reverse_data = reverse.data();
     let reverse_plan = reverse.compile().expect("the case compiles");
-    let mut scratch = vec![0.0f64; reverse_plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; reverse_plan.scratch_len(1, MAX_BATCH)];
     reverse
         .execute(
             &reverse_plan,
@@ -427,12 +427,13 @@ fn a_plan_rejects_an_inconsistent_call_without_panicking() {
         case.outputs[0].offset,
     )
     .unwrap()];
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     let error = plan
         .execute_into(
             &mut outputs,
             &inputs,
             &indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -449,10 +450,11 @@ fn a_plan_rejects_an_inconsistent_call_without_panicking() {
 }
 
 #[test]
-fn a_scatter_call_must_carry_the_compiled_run_order() {
+fn a_scatter_call_traverses_the_run_order_it_is_given() {
     // `[0,1,0,1]` and `[1,0,1,0]` give the same windows -- two runs of two rows --
-    // and a different row order, which is a different sum. The plan traverses the
-    // order it compiled, so the second call is rejected before it writes anything.
+    // and a different row order, which is a different sum. The order is a call
+    // argument: one plan, called with each, matches a plan compiled for each case
+    // bit for bit, and the two calls differ.
     let dest_a = [0i32, 1, 0, 1];
     let dest_b = [1i32, 0, 1, 0];
     let runs_a = strided_basic::RunIndex::from_dest(&dest_a, 2).expect("a run index");
@@ -465,83 +467,118 @@ fn a_scatter_call_must_carry_the_compiled_run_order() {
     );
 
     let (batch, segments, u) = (4usize, 2usize, 2usize);
-    let x = Buffer::dense(
-        [batch, segments, u],
-        Mode::Batched,
-        payload(batch * segments * u),
-    );
-    let m = Buffer::dense(
-        [2, segments, u],
-        Mode::Gather(dest_a.to_vec()),
-        payload(2 * segments * u),
-    );
-    let gx = Buffer::dense(
-        [2, segments, u],
-        Mode::Scatter(dest_a.to_vec()),
-        vec![0.0; 2 * segments * u],
-    );
-    let paths: Vec<PathSpec> = (0..segments)
-        .map(|segment| PathSpec {
-            segments: vec![segment as u32; 3],
-            coefficient: 0.25 + segment as f64,
-        })
-        .collect();
-    let case = Case {
-        batch,
-        inputs: vec![x, m],
-        outputs: vec![gx],
-        ops: vec![Op {
-            buffers: vec![0, 1, 2],
-            paths,
-        }],
-        expected: vec![],
+    let build = |dest: &[i32; 4]| {
+        let x = Buffer::dense(
+            [batch, segments, u],
+            // Values whose sum depends on the order they are added in.
+            Mode::Batched,
+            (0..batch * segments * u)
+                .map(|index| [1e16, 1.0, -1e16, 1.0][index / (segments * u)] + index as f64 * 1e-3)
+                .collect(),
+        );
+        let m = Buffer::dense(
+            [2, segments, u],
+            Mode::Gather(dest.to_vec()),
+            payload(2 * segments * u),
+        );
+        let gx = Buffer::dense(
+            [2, segments, u],
+            Mode::Scatter(dest.to_vec()),
+            vec![0.0; 2 * segments * u],
+        );
+        let paths: Vec<PathSpec> = (0..segments)
+            .map(|segment| PathSpec {
+                segments: vec![segment as u32; 3],
+                coefficient: 0.25 + segment as f64,
+            })
+            .collect();
+        Case {
+            batch,
+            inputs: vec![x, m],
+            outputs: vec![gx],
+            ops: vec![Op {
+                buffers: vec![0, 1, 2],
+                paths,
+            }],
+            expected: vec![],
+        }
     };
-    let plan = case.compile().expect("the case compiles");
-    let mut data = case.data();
-    let sentinel = data[case.inputs.len()..].to_vec();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
-    let modes: Vec<Vec<strided_multilinear::IndexMode<'_>>> = vec![
-        vec![strided_multilinear::IndexMode::Batched],
-        vec![strided_multilinear::IndexMode::Gather(&dest_a)],
-        vec![strided_multilinear::IndexMode::Scatter(&runs_b)],
-    ];
-    let indexes: Vec<&[strided_multilinear::IndexMode<'_>]> =
-        modes.iter().map(|mode| mode.as_slice()).collect();
-    for into in [true, false] {
-        let error = case
-            .execute_with_modes(
-                &plan,
-                &mut data,
-                &mut scratch,
-                Exec::serial(),
-                into,
-                &indexes,
-            )
-            .expect_err("a different run order is refused");
-        assert!(
-            matches!(
-                error,
-                strided_multilinear::SegPolyError::Strided(
-                    strided_basic::StridedError::PlanLayoutMismatch
+    let case_a = build(&dest_a);
+    let case_b = build(&dest_b);
+    // `m` gathers by `dest`, which differs between the cases; give both the same
+    // gather so only the scatter order differs.
+    let mut case_b = case_b;
+    case_b.inputs[1] = case_a.inputs[1].clone();
+    let plan = case_a.compile().expect("the case compiles");
+
+    let run = |case: &Case, topologies: &[&strided_basic::RunIndex]| {
+        let slots = case.slots();
+        let modes: Vec<Vec<strided_multilinear::IndexMode<'_>>> = case
+            .inputs
+            .iter()
+            .chain(case.outputs.iter())
+            .zip(slots.iter())
+            .map(|(buffer, slot)| vec![buffer.mode.of(*slot)])
+            .collect();
+        let indexes: Vec<&[strided_multilinear::IndexMode<'_>]> =
+            modes.iter().map(|mode| mode.as_slice()).collect();
+        let mut data = case.data();
+        let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
+        let (input_data, output_data) = data.split_at_mut(case.inputs.len());
+        let inputs: Vec<RawStridedRef<'_, f64>> = input_data
+            .iter()
+            .zip(case.inputs.iter())
+            .map(|(storage, buffer)| {
+                RawStridedRef::new(
+                    storage,
+                    buffer.dims.as_slice(),
+                    buffer.strides.as_slice(),
+                    buffer.offset,
                 )
-            ),
-            "into={into}: {error:?}"
+                .unwrap()
+            })
+            .collect();
+        let mut outputs = [RawStridedMut::new(
+            &mut output_data[0],
+            case.outputs[0].dims.as_slice(),
+            case.outputs[0].strides.as_slice(),
+            case.outputs[0].offset,
+        )
+        .unwrap()];
+        plan.execute_into(
+            &mut outputs,
+            &inputs,
+            &indexes,
+            topologies,
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("the call executes");
+        data.split_off(case.inputs.len())
+    };
+    let with_a = run(&case_a, &[&runs_a]);
+    let with_b = run(&case_a, &[&runs_b]);
+    assert_ne!(with_a, with_b, "the run order has to change the sum");
+    // Each call equals the plan compiled for that case.
+    for (case, got) in [(&case_a, &with_a), (&case_b, &with_b)] {
+        let fresh = case.compile().expect("compiles");
+        let mut data = case.data();
+        let mut scratch = vec![0.0f64; fresh.scratch_len(1, MAX_BATCH)];
+        case.execute(&fresh, &mut data, &mut scratch, Exec::serial(), true)
+            .expect("fresh executes");
+        let want = data.split_off(case.inputs.len());
+        assert_eq!(
+            want.iter()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            got.iter()
+                .flatten()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            "one plan with a call-time topology must equal a plan compiled for it"
         );
     }
-    assert_eq!(
-        &data[case.inputs.len()..],
-        sentinel.as_slice(),
-        "the refused calls must not have written"
-    );
-    // The same call with the compiled order still runs, so the guard is about the
-    // order and not about rejecting the topology.
-    case.execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
-        .expect("the compiled order is accepted");
-    assert_ne!(
-        &data[case.inputs.len()..],
-        sentinel.as_slice(),
-        "and it writes"
-    );
 }
 
 #[test]
@@ -550,10 +587,9 @@ fn a_zero_batch_call_is_a_no_op() {
     // slice on a zero extent or write a spurious zero.
     let case = squared_case(0, 2, 3);
     let plan = case.compile().expect("a zero batch compiles");
-    assert_eq!(plan.batch(), 0);
     let mut data = case.data();
     let sentinel: Vec<f64> = data[case.inputs.len()].clone();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
         .expect("a zero batch executes");
     assert_eq!(data[case.inputs.len()], sentinel, "nothing to write");
@@ -736,7 +772,7 @@ fn run_outputs(
     into: bool,
 ) -> Vec<Vec<f64>> {
     let mut data = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(exec.budget().get())];
+    let mut scratch = vec![0.0f64; plan.scratch_len(exec.budget().get(), case.batch)];
     case.execute(plan, &mut data, &mut scratch, exec, into)
         .expect("the case executes");
     data.split_off(case.inputs.len())

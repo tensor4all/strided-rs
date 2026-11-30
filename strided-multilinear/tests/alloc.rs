@@ -21,7 +21,14 @@ use strided_multilinear::{IndexMode, SegPolyPlan};
 #[path = "support/mod.rs"]
 mod support;
 
-use support::{Buffer, Case, Mode, Op, PathSpec};
+use support::{Buffer, Case, Mode, Op, PathSpec, MAX_BATCH};
+
+#[allow(dead_code)]
+#[path = "support/topology_run.rs"]
+mod run;
+#[allow(dead_code)] // this binary uses the graphs and the call, not the hashes
+#[path = "support/topology.rs"]
+mod topology;
 
 thread_local! {
     static THREAD_ALLOCATIONS: Cell<usize> = const { Cell::new(0) };
@@ -152,7 +159,7 @@ fn message_passing(batch: usize, segments: usize, u: usize) -> Case {
 fn exercise(name: &str, case: &Case, plan: &SegPolyPlan<f64>) {
     let num_inputs = case.inputs.len();
     let mut data = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     let (input_data, output_data) = data.split_at_mut(num_inputs);
     let inputs: Vec<RawStridedRef<'_, f64>> = input_data
         .iter()
@@ -167,11 +174,14 @@ fn exercise(name: &str, case: &Case, plan: &SegPolyPlan<f64>) {
             .unwrap()
         })
         .collect();
+    let slots = case.slots();
+    let topologies = case.topologies();
     let modes: Vec<Vec<IndexMode<'_>>> = case
         .inputs
         .iter()
         .chain(case.outputs.iter())
-        .map(|buffer| vec![buffer.mode.of(buffer.runs.as_ref())])
+        .zip(slots.iter())
+        .map(|(buffer, slot)| vec![buffer.mode.of(*slot)])
         .collect();
     let indexes: Vec<&[IndexMode<'_>]> = modes.iter().map(|mode| mode.as_slice()).collect();
 
@@ -198,6 +208,7 @@ fn exercise(name: &str, case: &Case, plan: &SegPolyPlan<f64>) {
                     &mut outputs,
                     &inputs,
                     &indexes,
+                    &topologies,
                     &mut scratch,
                     exec.reborrow(),
                 )
@@ -206,6 +217,7 @@ fn exercise(name: &str, case: &Case, plan: &SegPolyPlan<f64>) {
                     &mut outputs,
                     &inputs,
                     &indexes,
+                    &topologies,
                     &mut scratch,
                     exec.reborrow(),
                 )
@@ -237,5 +249,69 @@ fn execute_allocates_nothing() {
             &case,
             &plan,
         );
+    }
+}
+
+#[test]
+fn a_new_topology_allocates_nothing() {
+    // strided-rs#544: one plan, a new graph per call. After a warm-up that sizes
+    // the run indexes (one `rebuild_from_dest` per side at the largest graph), the
+    // counted window holds the two rebuilds and the call itself, for every graph
+    // in the suite and for both forms, and must not allocate.
+    use strided_basic::RunIndex;
+    let graphs = topology::graphs();
+    let plan = run::compile::<f64>(0).expect("the shape class compiles");
+    let max_edges = graphs
+        .iter()
+        .map(|(_, graph)| graph.senders.len())
+        .max()
+        .unwrap();
+    let max_nodes = graphs.iter().map(|(_, graph)| graph.nodes).max().unwrap();
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, max_edges)];
+    let mut runs_r = RunIndex::from_ptr(vec![0]).unwrap();
+    let mut runs_s = RunIndex::from_ptr(vec![0]).unwrap();
+    // Capacity for the largest graph on both sides, with a permutation each.
+    let (_, hub) = graphs.iter().find(|(name, _)| *name == "hub").unwrap();
+    // The gate is not vacuous: a cold index does allocate on its first build.
+    let mut cold = RunIndex::from_ptr(vec![0]).unwrap();
+    let cold_count = count_thread_allocations(|| {
+        cold.rebuild_from_dest(&hub.receivers, max_nodes).unwrap();
+    });
+    assert!(
+        cold_count > 0,
+        "a cold rebuild must register its allocations"
+    );
+    runs_r.rebuild_from_dest(&hub.receivers, max_nodes).unwrap();
+    runs_s.rebuild_from_dest(&hub.senders, max_nodes).unwrap();
+    for (name, graph) in &graphs {
+        for acc in [false, true] {
+            // The buffers are the caller's: built outside the window.
+            let mut buffers = run::data::<f64>(graph, acc);
+            let mut exec = Exec::serial();
+            let mut result = Ok(());
+            let counted = count_thread_allocations(|| {
+                runs_r
+                    .rebuild_from_dest(&graph.receivers, graph.nodes)
+                    .unwrap();
+                runs_s
+                    .rebuild_from_dest(&graph.senders, graph.nodes)
+                    .unwrap();
+                result = run::call(
+                    &plan,
+                    graph,
+                    &mut buffers,
+                    &runs_r,
+                    &runs_s,
+                    acc,
+                    &mut scratch,
+                    exec.reborrow(),
+                );
+            });
+            result.expect("the call executes");
+            assert_eq!(
+                counted, 0,
+                "graph {name} (acc {acc}): rebuild + execute allocated {counted} times"
+            );
+        }
     }
 }

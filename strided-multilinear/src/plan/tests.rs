@@ -8,7 +8,10 @@
 use strided_basic::{Exec, RawStridedMut, RawStridedRef, RunIndex};
 
 use super::*;
-use crate::spec::{IndexMode, Layout, Operation, Path, Spec};
+use crate::spec::{IndexMode, Layout, Operation, Path, Spec, TopologySlot};
+
+/// An upper bound on every batch these tests run, for sizing scratch.
+const MAX_TEST_BATCH: usize = 1 << 12;
 
 const BATCHED: &[IndexMode] = &[IndexMode::Batched];
 const SHARED: &[IndexMode] = &[IndexMode::Shared];
@@ -205,7 +208,7 @@ fn lane_reduction_case(lane_stride: isize, budget: usize, seed: f64) -> (Vec<f64
         &[layout(&out_dims, &out_strides)],
     )
     .expect("a lane-unit output is a lane reduction");
-    let mut scratch = vec![0.0f64; plan.scratch_len(budget)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(budget, MAX_TEST_BATCH)];
     let inputs = [
         RawStridedRef::new(&x, &x_dims, &x_strides, x_offset).expect("x view"),
         RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
@@ -218,6 +221,7 @@ fn lane_reduction_case(lane_stride: isize, budget: usize, seed: f64) -> (Vec<f64
                 &mut outputs,
                 &inputs,
                 descriptor.indexes,
+                &[],
                 &mut scratch,
                 Exec::serial(),
             )
@@ -227,6 +231,7 @@ fn lane_reduction_case(lane_stride: isize, budget: usize, seed: f64) -> (Vec<f64
                 &mut outputs,
                 &inputs,
                 descriptor.indexes,
+                &[],
                 &mut scratch,
                 Exec::serial(),
             )
@@ -368,7 +373,7 @@ fn a_stride_zero_lane_is_a_broadcast_not_a_pack() {
     let out_strides = [u as isize, u as isize, 1];
     let x_span = segments;
     let x: Vec<f64> = x[..x_span].to_vec();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_TEST_BATCH)];
     let inputs = [
         RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
         RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
@@ -379,6 +384,7 @@ fn a_stride_zero_lane_is_a_broadcast_not_a_pack() {
             &mut outputs,
             &inputs,
             &INDEXES_3,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -434,7 +440,7 @@ fn a_unit_lane_plan_keeps_the_buffer_strides() {
         &[layout(&out_dims, &out_strides)],
     )
     .expect("compiles");
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_TEST_BATCH)];
     let inputs = [
         RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
         RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
@@ -445,6 +451,7 @@ fn a_unit_lane_plan_keeps_the_buffer_strides() {
             &mut outputs,
             &inputs,
             &INDEXES_3,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -473,7 +480,7 @@ fn a_deep_operation_reads_the_buffer_offsets() {
     let out_strides = [u as isize, u as isize, 1];
     let x = &x[..segments * span];
     let w: Vec<f64> = (0..segments * u).map(|index| 1.0 + index as f64).collect();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_TEST_BATCH)];
     let inputs = [
         RawStridedRef::new(x, &x_dims, &x_strides, 0).expect("x view"),
         RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
@@ -484,6 +491,7 @@ fn a_deep_operation_reads_the_buffer_offsets() {
             &mut outputs,
             &inputs,
             &INDEXES_3,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -525,8 +533,7 @@ fn rejects_a_mode_count_mismatch() {
 #[test]
 fn rejects_a_mode_a_buffer_may_not_use() {
     // An input cannot be scattered into, and an output cannot be gathered from.
-    let runs = RunIndex::from_ptr(vec![0, 0]).unwrap();
-    let scatter = &[IndexMode::Scatter(&runs)];
+    let scatter = &[IndexMode::Scatter(TopologySlot(0))];
     let error = compile_error(
         &spec(&[], &[], &[scatter]),
         &[layout(&[1, 1, 1], &[1, 1, 1])],
@@ -694,11 +701,29 @@ fn rejects_disagreeing_batch_extents() {
         segments: &segments,
         coefficient: 1.0,
     }];
-    let error = compile_error(
-        &spec(&operations, &paths, &[BATCHED, BATCHED]),
-        &[layout(&[3, 1, 1], &[1, 1, 1])],
-        &[layout(&[2, 1, 1], &[1, 1, 1])],
-    );
+    // The batch extent is a call quantity: any extents compile, and a call whose
+    // batched views disagree is the typed error.
+    let descriptor = spec(&operations, &paths, &[BATCHED, BATCHED]);
+    let strides = [1isize, 1, 1];
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&[3, 1, 1], &strides)],
+        &[layout(&[2, 1, 1], &strides)],
+    )
+    .expect("the batch extent is not compiled");
+    let x = [1.0f64; 3];
+    let mut y = [0.0f64; 2];
+    let mut scratch = vec![0.0; plan.scratch_len(1, 3)];
+    let error = plan
+        .execute_into(
+            &mut [RawStridedMut::new(&mut y, &[2, 1, 1], &strides, 0).unwrap()],
+            &[RawStridedRef::new(&x, &[3, 1, 1], &strides, 0).unwrap()],
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect_err("disagreeing batched extents are rejected");
     assert!(matches!(
         error,
         SegPolyError::BatchExtentMismatch {
@@ -710,10 +735,11 @@ fn rejects_disagreeing_batch_extents() {
 }
 
 #[test]
-fn rejects_a_scatter_output_whose_rows_are_not_its_runs() {
-    let dest = [0i32, 0];
-    let runs = RunIndex::from_dest(&dest, 2).unwrap();
-    let mode: &[IndexMode] = &[IndexMode::Scatter(&runs)];
+fn rejects_a_call_whose_scatter_rows_are_not_its_runs() {
+    // The run count is a call quantity: a topology with two runs against a
+    // three-row output view is a typed error, and one with a different row count
+    // than the batch is another.
+    let mode: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
     let buffers = [0u32, 1];
     let segments = [0u32, 0];
     let operations = [Operation {
@@ -725,21 +751,70 @@ fn rejects_a_scatter_output_whose_rows_are_not_its_runs() {
         segments: &segments,
         coefficient: 1.0,
     }];
-    // Three rows in the view, two runs in the topology: the executor would write
-    // row 1 of a two-row topology past the extent it was given.
-    let error = compile_error(
-        &spec(&operations, &paths, &[BATCHED, mode]),
-        &[layout(&[2, 1, 1], &[1, 1, 1])],
-        &[layout(&[3, 1, 1], &[1, 1, 1])],
-    );
+    let modes: [&[IndexMode]; 2] = [BATCHED, mode];
+    let descriptor = spec(&operations, &paths, &modes);
+    let strides = [1isize, 1, 1];
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&[0, 1, 1], &strides)],
+        &[layout(&[0, 1, 1], &strides)],
+    )
+    .expect("a shape class compiles without a batch extent");
+    assert_eq!(plan.num_topology_slots(), 1);
+    let x = [1.0f64, 2.0];
+    let mut y = [0.0f64; 3];
+    let mut scratch = vec![0.0; plan.scratch_len(1, 2)];
+    let two_runs = RunIndex::from_dest(&[0i32, 0], 2).unwrap();
+    let mut call = |y: &mut [f64], rows: usize, runs: &[&RunIndex]| {
+        let x_dims = [2usize, 1, 1];
+        let y_dims = [rows, 1, 1];
+        plan.execute_into(
+            &mut [RawStridedMut::new(y, &y_dims, &strides, 0).unwrap()],
+            &[RawStridedRef::new(&x, &x_dims, &strides, 0).unwrap()],
+            descriptor.indexes,
+            runs,
+            &mut scratch,
+            Exec::serial(),
+        )
+    };
+    // Three rows in the view, two runs in the topology.
     assert!(matches!(
-        error,
-        SegPolyError::BatchExtentMismatch {
+        call(&mut y, 3, &[&two_runs]),
+        Err(SegPolyError::TopologyRuns {
             extent: 3,
+            runs: 2,
+            ..
+        })
+    ));
+    // Three rows covered by the topology against a batch of two.
+    let three_rows = RunIndex::from_dest(&[0i32, 0, 1], 2).unwrap();
+    assert!(matches!(
+        call(&mut y, 2, &[&three_rows]),
+        Err(SegPolyError::BatchExtentMismatch { .. })
+    ));
+    // A one-row topology is a broadcast extent to the batch resolution, and then
+    // the slot's own row count is the error.
+    let one_row = RunIndex::from_dest(&[0i32], 2).unwrap();
+    assert!(matches!(
+        call(&mut y, 2, &[&one_row]),
+        Err(SegPolyError::TopologyRows {
+            rows: 1,
             batch: 2,
             ..
-        }
+        })
     ));
+    // No topology at all, and one too many.
+    assert!(matches!(
+        call(&mut y, 2, &[]),
+        Err(SegPolyError::TopologyCount { got: 0, slots: 1 })
+    ));
+    assert!(matches!(
+        call(&mut y, 2, &[&two_runs, &two_runs]),
+        Err(SegPolyError::TopologyCount { got: 2, slots: 1 })
+    ));
+    // The matching call runs.
+    call(&mut y, 2, &[&two_runs]).expect("a fitting topology executes");
+    assert_eq!(&y[..2], &[3.0, 0.0]);
 }
 
 #[test]
@@ -804,7 +879,7 @@ fn run_shared_sum(values: &[f64], lanes: usize, block_rows: usize) -> Vec<f64> {
     )
     .expect("compiles");
     let mut out = vec![0.0; lanes];
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     let input = RawStridedRef::new(values, &input_dims, &input_strides, 0).unwrap();
     {
         let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).unwrap()];
@@ -812,12 +887,136 @@ fn run_shared_sum(values: &[f64], lanes: usize, block_rows: usize) -> Vec<f64> {
             &mut outputs,
             &[input],
             descriptor.indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
         .expect("executes");
     }
     out
+}
+
+/// One scattered output over `values` (one lane), runs given by `dest`.
+fn run_scatter_sum(
+    values: &[f64],
+    dest: &[i32],
+    runs: usize,
+    block_rows: usize,
+    budget: usize,
+    seed: f64,
+) -> Vec<f64> {
+    let rows = values.len();
+    let input_dims = [rows, 1, 1];
+    let strides = [1isize, 1, 1];
+    let out_dims = [runs, 1, 1];
+    let buffers = [0u32, 1];
+    let segments = [0u32, 0];
+    let operations = [Operation {
+        buffers: &buffers,
+        path_start: 0,
+        num_paths: 1,
+    }];
+    let paths = [Path {
+        segments: &segments,
+        coefficient: 1.0,
+    }];
+    let scatter: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
+    let modes: [&[IndexMode]; 2] = [BATCHED, scatter];
+    let descriptor = spec(&operations, &paths, &modes);
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
+        &descriptor,
+        &[layout(&input_dims, &strides)],
+        &[layout(&out_dims, &strides)],
+        block_rows,
+    )
+    .expect("compiles");
+    let topology = RunIndex::from_dest(dest, runs).unwrap();
+    let mut out = vec![seed; runs];
+    let mut scratch = vec![0.0; plan.scratch_len(budget, rows)];
+    let input = RawStridedRef::new(values, &input_dims, &strides, 0).unwrap();
+    let pool = strided_basic::Pool::builder()
+        .threads(4)
+        .dispatch_costs({
+            use threadteam::{DispatchCosts, DispatchKind, HostClass, WidthCosts};
+            let cheap = WidthCosts::flat(core::time::Duration::from_nanos(100));
+            DispatchCosts::for_class(HostClass::Generic)
+                .with(DispatchKind::Team, cheap)
+                .with(DispatchKind::InPool, cheap)
+                .with(DispatchKind::Outside, cheap)
+        })
+        .build()
+        .expect("a pool");
+    let exec = if budget == 1 {
+        Exec::serial()
+    } else {
+        Exec::new(&pool, budget).unwrap()
+    };
+    {
+        let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &strides, 0).unwrap()];
+        let call = if seed == 0.0 {
+            SegPolyPlan::execute_into
+        } else {
+            SegPolyPlan::execute_acc
+        };
+        call(
+            &plan,
+            &mut outputs,
+            &[input],
+            descriptor.indexes,
+            &[&topology],
+            &mut scratch,
+            exec,
+        )
+        .expect("executes");
+    }
+    out
+}
+
+#[test]
+fn a_long_scattered_run_sums_its_blocks_left_to_right_inside_one_task() {
+    // One run of ten rows split by a 3-row block (blocks 3, 3, 3, 1), a run of
+    // three rows, and an empty run, at several worker counts: the run is one task
+    // and its blocks combine in the documented order whatever the split. The
+    // values make 1 + 1e16 - 1e16 order-sensitive, and the destination seed is the
+    // first term of the first block.
+    let dest = [0i32, 2, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 0];
+    let mut by_run: Vec<Vec<f64>> = vec![Vec::new(); 3];
+    let values = [
+        1.0, 1e16, -1e16, 1.0, 0.5, 1.0, -1e16, 2.0, 1e16, 3.0, 0.25, 1.0, 7.0,
+    ];
+    for (&run, &value) in dest.iter().zip(values.iter()) {
+        by_run[run as usize].push(value);
+    }
+    for block_rows in [1usize, 2, 3, 4, 100] {
+        for seed in [0.0, 5.0] {
+            let expected: Vec<f64> = by_run
+                .iter()
+                .map(|run| {
+                    // The seed starts block zero; later blocks start at zero.
+                    let mut total = seed;
+                    let mut start = 0;
+                    while start < run.len() {
+                        let end = (start + block_rows).min(run.len());
+                        let mut partial = if start == 0 { total } else { 0.0 };
+                        for &value in &run[start..end] {
+                            partial += value;
+                        }
+                        total = if start == 0 { partial } else { total + partial };
+                        start = end;
+                    }
+                    total
+                })
+                .collect();
+            for budget in [1usize, 2, 4] {
+                let actual = run_scatter_sum(&values, &dest, 3, block_rows, budget, seed);
+                assert_eq!(
+                    actual.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "block_rows {block_rows}, seed {seed}, budget {budget}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -883,7 +1082,7 @@ fn run_shared_lane_reduction(values: &[f64], lanes: usize, block_rows: usize) ->
     )
     .expect("compiles");
     let mut out = vec![0.0];
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     let input = RawStridedRef::new(values, &input_dims, &input_strides, 0).unwrap();
     {
         let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).unwrap()];
@@ -891,6 +1090,7 @@ fn run_shared_lane_reduction(values: &[f64], lanes: usize, block_rows: usize) ->
             &mut outputs,
             &[input],
             descriptor.indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -925,7 +1125,7 @@ fn a_shared_lane_reduction_combines_block_partials_first() {
 fn empty_runs_write_zero_and_accumulate_nothing() {
     let dest = [0i32, 0];
     let runs = RunIndex::from_dest(&dest, 2).unwrap();
-    let out_mode: &[IndexMode] = &[IndexMode::Scatter(&runs)];
+    let out_mode: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
     let buffers = [0u32, 1];
     let segments = [0u32, 0];
     let operations = [Operation {
@@ -949,13 +1149,14 @@ fn empty_runs_write_zero_and_accumulate_nothing() {
     )
     .expect("compiles");
     let x = [2.0f64, 5.0];
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     let mut y = [7.0f64, 11.0];
     let input = RawStridedRef::new(&x, &input_dims, &strides, 0).unwrap();
     plan.execute_into(
         &mut [RawStridedMut::new(&mut y, &out_dims, &strides, 0).unwrap()],
         &[input],
         descriptor.indexes,
+        &[&runs],
         &mut scratch,
         Exec::serial(),
     )
@@ -967,6 +1168,7 @@ fn empty_runs_write_zero_and_accumulate_nothing() {
         &mut [RawStridedMut::new(&mut y, &out_dims, &strides, 0).unwrap()],
         &[input],
         descriptor.indexes,
+        &[&runs],
         &mut scratch,
         Exec::serial(),
     )
@@ -996,11 +1198,12 @@ fn zero_extent_calls_are_accepted() {
         &[layout(&dims, &strides)],
     )
     .expect("a zero batch compiles");
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     plan.execute_into(
         &mut [RawStridedMut::new(&mut [], &dims, &strides, 0).unwrap()],
         &[RawStridedRef::new(&[], &dims, &strides, 0).unwrap()],
         descriptor.indexes,
+        &[],
         &mut scratch,
         Exec::serial(),
     )
@@ -1031,7 +1234,7 @@ fn rejects_a_view_that_is_not_the_compiled_layout() {
     .expect("compiles");
     let x = [1.0f64, 2.0, 3.0, 4.0];
     let mut y = [0.0f64; 4];
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     // Same extents, a different stride: in bounds, but not the compiled layout.
     let other_dims = [2usize, 1, 1];
     let other_strides = [2isize, 2, 1];
@@ -1042,6 +1245,7 @@ fn rejects_a_view_that_is_not_the_compiled_layout() {
             &mut [output.expect("in bounds")],
             &[view.expect("in bounds")],
             descriptor.indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -1080,12 +1284,13 @@ fn rejects_gather_indices_out_of_range() {
     .expect("compiles");
     let x = [0.0f64; 4];
     let mut y = [0.0f64; 2];
-    let mut scratch = vec![0.0; plan.scratch_len(1)];
+    let mut scratch = vec![0.0; plan.scratch_len(1, MAX_TEST_BATCH)];
     let error = plan
         .execute_into(
             &mut [RawStridedMut::new(&mut y, &out_dims, &strides, 0).unwrap()],
             &[RawStridedRef::new(&x, &source_dims, &strides, 0).unwrap()],
             descriptor.indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )
@@ -1154,10 +1359,9 @@ fn scratch_reserves_a_pack_area_per_worker() {
     );
     assert_eq!(packed.row_elems, packed.tile_elems);
     for budget in 1..=4 {
-        let expected = packed.block_slots * packed.acc_stride
-            + budget * (packed.acc_stride + packed.row_elems + packed.pack_elems);
+        let expected = budget * (packed.acc_stride + packed.row_elems + packed.pack_elems);
         assert_eq!(
-            packed.scratch_len(budget),
+            packed.scratch_len(budget, MAX_TEST_BATCH),
             expected,
             "budget {budget}: scratch must cover the blocks and one pack area per worker"
         );
@@ -1166,7 +1370,10 @@ fn scratch_reserves_a_pack_area_per_worker() {
     // worker floor rather than no workers.
     let contiguous = lane_reduction_plan(1);
     assert_eq!(contiguous.pack_elems, 0);
-    assert_eq!(contiguous.scratch_len(0), contiguous.scratch_len(1));
+    assert_eq!(
+        contiguous.scratch_len(0, MAX_TEST_BATCH),
+        contiguous.scratch_len(1, MAX_TEST_BATCH)
+    );
 }
 
 #[test]
@@ -1177,8 +1384,8 @@ fn one_group_accumulator_covers_every_output_of_one_traversal() {
     let segments = 2usize;
     let u = 3usize;
     let dest = [0i32; 3];
-    let runs = RunIndex::from_dest(&dest, 1).unwrap();
-    let scatter: &[IndexMode] = &[IndexMode::Scatter(&runs)];
+    let _ = dest;
+    let scatter: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
     let strides = [segments as isize * u as isize, u as isize, 1];
     let outputs = [1usize, segments, u];
     let out_strides = [segments as isize * u as isize, u as isize, 1];
@@ -1211,41 +1418,38 @@ fn one_group_accumulator_covers_every_output_of_one_traversal() {
         1,
     )
     .expect("compiles");
-    // One run of three rows, one row per block: three block slots, each holding
-    // both outputs' `segments × u` accumulators.
-    assert_eq!(plan.block_slots, 3);
+    // One run of three rows, one row per block: the run sums its three blocks
+    // inside its task, so there are no block slots, and a child holds the group's
+    // accumulators for both outputs twice (the running block and the partial).
+    assert_eq!(plan.partial_slots(3), 0);
     assert_eq!(plan.acc_stride, 2 * segments * u);
     assert_eq!(plan.row_elems, 0, "no batched output streams a row");
     assert_eq!(plan.tile_elems, segments * u);
     for budget in 1..=4 {
         assert_eq!(
-            plan.scratch_len(budget),
-            3 * 2 * segments * u + budget * (2 * segments * u),
-            "budget {budget}: the two outputs share the block slots and the child region"
+            plan.scratch_len(budget, MAX_TEST_BATCH),
+            budget * (2 * (2 * segments * u)),
+            "budget {budget}: the two outputs share the child region"
+        );
+        assert_eq!(
+            plan.scratch_len(budget, 1),
+            budget * (2 * segments * u),
+            "a batch of one row has no later block, so no partial tile"
         );
     }
     assert_eq!(plan.groups.len(), 1);
     assert_eq!(plan.groups[0].acc.len(), 2);
-    assert!(plan.units.iter().all(|unit| unit.group == 0));
 }
 
 #[test]
-fn scatter_outputs_with_different_run_orders_get_their_own_group() {
-    // The same windows in a different order sum in a different order, so two
-    // scattered outputs are only interchangeable when their permutations match
-    // too. `[0,1,0,1]` and `[1,0,1,0]` share `ptr` and differ in `perm`.
+fn scatter_outputs_group_by_their_declared_slot() {
+    // Fusion is declared: outputs naming one slot share a traversal, outputs
+    // naming different slots get their own, whatever the run indexes passed at
+    // call time turn out to contain.
     let segments = 2usize;
     let u = 2usize;
-    let runs_a = RunIndex::from_dest(&[0i32, 1, 0, 1], 2).expect("a run index");
-    let runs_b = RunIndex::from_dest(&[1i32, 0, 1, 0], 2).expect("a run index");
-    assert_eq!(runs_a.ptr(), runs_b.ptr(), "the windows have to agree");
-    assert_ne!(
-        runs_a.perm(),
-        runs_b.perm(),
-        "and the orders have to differ"
-    );
-    let scatter_a: &[IndexMode] = &[IndexMode::Scatter(&runs_a)];
-    let scatter_b: &[IndexMode] = &[IndexMode::Scatter(&runs_b)];
+    let slot0: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
+    let slot1: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(1))];
     let strides = [segments as isize * u as isize, u as isize, 1];
     let x_dims = [4usize, segments, u];
     let outputs = [2usize, segments, u];
@@ -1266,30 +1470,42 @@ fn scatter_outputs_with_different_run_orders_get_their_own_group() {
         segments: &first,
         coefficient: 1.0,
     }];
-    let indexes: [&[IndexMode]; 3] = [BATCHED, scatter_a, scatter_b];
-    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
-        &spec(&operations, &paths, &indexes),
-        &[layout(&x_dims, &strides)],
-        &[layout(&outputs, &strides), layout(&outputs, &strides)],
-        4,
-    )
-    .expect("compiles");
-    assert_eq!(plan.groups.len(), 2, "one traversal each, not one shared");
-    assert_eq!(plan.acc_stride, segments * u, "one output per group");
-    assert_eq!(plan.block_slots, 0, "two rows per run fit one block");
-    assert_eq!(plan.units.len(), 4, "two runs per group");
-    assert_ne!(plan.out_group[0], plan.out_group[1]);
-    assert_eq!(plan.tasks.len(), 4, "one task per unit");
+    let compile = |indexes: &[&[IndexMode]]| {
+        SegPolyPlan::<f64>::compile_with_block_rows(
+            &spec(&operations, &paths, indexes),
+            &[layout(&x_dims, &strides)],
+            &[layout(&outputs, &strides), layout(&outputs, &strides)],
+            4,
+        )
+    };
+    let split = compile(&[BATCHED, slot0, slot1]).expect("compiles");
+    assert_eq!(split.groups.len(), 2, "one traversal each, not one shared");
+    assert_eq!(split.num_topology_slots(), 2);
+    assert_eq!(split.acc_stride, segments * u, "one output per group");
+    assert_ne!(split.out_group[0], split.out_group[1]);
+    let fused = compile(&[BATCHED, slot0, slot0]).expect("compiles");
+    assert_eq!(fused.groups.len(), 1, "one slot, one traversal");
+    assert_eq!(fused.num_topology_slots(), 1);
+    assert_eq!(fused.acc_stride, 2 * segments * u);
+    // A gap in the numbering is a typed error: a call could not pass slot 0.
+    let slot2: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(2))];
+    assert!(matches!(
+        compile(&[BATCHED, slot0, slot2]),
+        Err(SegPolyError::TopologySlotGap {
+            slot: 2,
+            missing: 1
+        })
+    ));
 }
 
 #[test]
 fn rejects_scratch_below_the_block_floor() {
-    // Two runs of three rows each, a 1-element block: every block partial must
-    // be able to exist at once, so the scratch floor is the unit's block count
-    // plus one running tile.
+    // One run of eight rows and one empty run, a 1-row block: the long run sums
+    // its blocks inside its task, so the floor is a running tile plus the tile
+    // its later blocks accumulate into.
     let dest = [0i32; 8];
     let runs = RunIndex::from_dest(&dest, 2).unwrap();
-    let mode: &[IndexMode] = &[IndexMode::Scatter(&runs)];
+    let mode: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
     let buffers = [0u32, 1];
     let segments = [0u32, 0];
     let operations = [Operation {
@@ -1314,11 +1530,8 @@ fn rejects_scratch_below_the_block_floor() {
     )
     .expect("compiles");
     assert_eq!(plan.tile_elems(), 1);
-    let need = plan.scratch_len(1);
-    assert!(
-        need >= 5,
-        "two units of four blocks need their partials: {need}"
-    );
+    let need = plan.scratch_len(1, 8);
+    assert_eq!(need, 2, "a running tile and a later-block tile");
     let x = [1.0f64; 8];
     let mut y = [0.0f64; 2];
     let mut scratch = vec![0.0; need - 1];
@@ -1327,6 +1540,7 @@ fn rejects_scratch_below_the_block_floor() {
             &mut [RawStridedMut::new(&mut y, &out_dims, &strides, 0).unwrap()],
             &[RawStridedRef::new(&x, &input_dims, &strides, 0).unwrap()],
             descriptor.indexes,
+            &[&runs],
             &mut scratch,
             Exec::serial(),
         )

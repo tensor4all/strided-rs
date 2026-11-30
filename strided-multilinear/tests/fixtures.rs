@@ -19,6 +19,7 @@ mod support;
 
 use strided_basic::{Exec, RawStridedMut, RawStridedRef};
 use strided_multilinear::{IndexMode, SegPolyError};
+use support::MAX_BATCH;
 
 include!("fixtures/cases.rs");
 
@@ -74,7 +75,7 @@ fn fixtures_are_budget_invariant() {
                 Exec::new(&pool, budget).expect("a token")
             };
             let mut data = case.data();
-            let mut scratch = vec![0.0f64; plan.scratch_len(budget)];
+            let mut scratch = vec![0.0f64; plan.scratch_len(budget, MAX_BATCH)];
             case.execute(&plan, &mut data, &mut scratch, exec, true)
                 .expect("the case executes");
             match reference {
@@ -97,7 +98,7 @@ fn fixtures_accumulate_on_top_of_their_seed() {
         let plan = case.compile().expect("the case compiles");
         let seeds = case.data();
         let mut data = seeds.clone();
-        let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+        let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
         case.execute(&plan, &mut data, &mut scratch, Exec::serial(), false)
             .expect("the case executes");
         let num_inputs = case.inputs.len();
@@ -118,10 +119,10 @@ fn fixtures_accumulate_on_top_of_their_seed() {
 }
 
 #[test]
-fn fixtures_reject_a_foreign_scatter_topology() {
-    // A `Scatter` output must not accept a run index with different row windows:
-    // the plan owns the windows, so a mismatch is a typed error rather than a
-    // silently different sum.
+fn fixtures_reject_a_topology_that_does_not_fit_the_views() {
+    // The topology is a call argument now: a run index with a different run count
+    // than the output view's rows is a typed error rather than a silently
+    // different sum, and so is a missing one.
     for case in cases() {
         let Some(dense) = case
             .outputs
@@ -130,21 +131,20 @@ fn fixtures_reject_a_foreign_scatter_topology() {
         else {
             continue;
         };
+        if case.outputs[dense].dims[0] == 1 {
+            continue;
+        }
         let plan = case.compile().expect("the case compiles");
-        // One run holding every row, where the compiled topology has several.
-        let other = Buffer::strided(
-            case.outputs[dense].dims,
-            case.outputs[dense].strides,
-            case.outputs[dense].offset,
-            Mode::Scatter(vec![0; case.batch]),
-            case.outputs[dense].data.clone(),
-        );
-        let mut buffers: Vec<&Buffer> = case.inputs.iter().collect();
-        buffers.extend(case.outputs.iter());
-        buffers[case.inputs.len() + dense] = &other;
-        let modes: Vec<Vec<IndexMode<'_>>> = buffers
+        // One run holding every row, where the views have several rows.
+        let other = strided_basic::RunIndex::from_dest(&vec![0i32; case.batch], 1)
+            .expect("a one-run index");
+        let slots = case.slots();
+        let modes: Vec<Vec<IndexMode<'_>>> = case
+            .inputs
             .iter()
-            .map(|buffer| vec![buffer.mode.of(buffer.runs.as_ref())])
+            .chain(case.outputs.iter())
+            .zip(slots.iter())
+            .map(|(buffer, slot)| vec![buffer.mode.of(*slot)])
             .collect();
         let indexes: Vec<&[IndexMode<'_>]> = modes.iter().map(|mode| mode.as_slice()).collect();
 
@@ -177,21 +177,37 @@ fn fixtures_reject_a_foreign_scatter_topology() {
                 .expect("in bounds")
             })
             .collect();
-        let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+        let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
+        let own = case.topologies();
+        let mut foreign = own.clone();
+        foreign[0] = &other;
         let error = plan
             .execute_into(
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &foreign,
                 &mut scratch,
                 Exec::serial(),
             )
-            .expect_err("a different run topology is rejected");
+            .expect_err("a run count that does not match the view is rejected");
         assert!(
-            matches!(
-                error,
-                SegPolyError::Strided(strided_basic::StridedError::ShapeMismatch(..))
-            ),
+            matches!(error, SegPolyError::TopologyRuns { .. }),
+            "{}: {error:?}",
+            describe(&case)
+        );
+        let error = plan
+            .execute_into(
+                &mut outputs,
+                &inputs,
+                &indexes,
+                &[],
+                &mut scratch,
+                Exec::serial(),
+            )
+            .expect_err("a missing run index is rejected");
+        assert!(
+            matches!(error, SegPolyError::TopologyCount { .. }),
             "{}: {error:?}",
             describe(&case)
         );

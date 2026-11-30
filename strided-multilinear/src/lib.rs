@@ -32,10 +32,13 @@
 //! - **No atomics, no locks, no scratch allocation.** Output rows are owned by one
 //!   task each, and the caller supplies the scratch.
 //! - **One pass per plan.** A plan with several outputs evaluates the compatible
-//!   ones in one traversal of the batch points (scattered outputs with the same
-//!   compiled run topology share it, batched outputs ride along, a shared output
+//!   ones in one traversal of the batch points (scattered outputs naming the same
+//!   [`TopologySlot`] share it, batched outputs ride along, a shared output
 //!   keeps its own batch reduction). Each output keeps the summation order below;
 //!   no `edges × segments × u` intermediate is materialised.
+//! - **One plan per shape class.** The batch extent, a scattered output's row
+//!   count and the scatter topologies are call arguments, so a graph that changes
+//!   on every evaluation costs no recompile and no allocation.
 //! - **Typed errors, no panics** on any caller-reachable path: indices, extents,
 //!   segment ids, path ranges, layouts and scratch are all checked.
 //! - **Aliasing.** Inputs may alias one another. An output may not alias any other
@@ -71,4 +74,4 @@ mod spec;
 
 pub use error::SegPolyError;
 pub use plan::{lane_width, SegPolyElem, SegPolyPlan, BLOCK_ROWS, MAX_INPUTS, MAX_OUTPUTS};
-pub use spec::{IndexMode, Layout, Operation, Path, Spec};
+pub use spec::{IndexMode, Layout, Operation, Path, Spec, TopologySlot};

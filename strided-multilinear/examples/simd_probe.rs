@@ -121,7 +121,7 @@ fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) 
         }],
     )
     .expect("the probe plan compiles");
-    let mut scratch = vec![T::zero(); plan.scratch_len(1)];
+    let mut scratch = vec![T::zero(); plan.scratch_len(1, BATCH)];
     let inputs = [
         RawStridedRef::new(x, &x_dims, &x_strides, 0).expect("x view"),
         RawStridedRef::new(w, &w_dims, &w_strides, 0).expect("w view"),
@@ -131,6 +131,7 @@ fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) 
         &mut outputs,
         &inputs,
         descriptor.indexes,
+        &[],
         &mut scratch,
         Exec::serial(),
     )

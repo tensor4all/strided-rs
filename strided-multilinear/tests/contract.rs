@@ -15,7 +15,7 @@ mod support;
 
 use strided_basic::{Exec, RawStridedMut, RawStridedRef};
 use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyError, SegPolyPlan, Spec};
-use support::{assert_close, Buffer, Case, Mode, Op, PathSpec};
+use support::{assert_close, Buffer, Case, Mode, Op, PathSpec, MAX_BATCH};
 
 /// Deterministic payload with mixed magnitudes, so regrouping a sum moves the
 /// bits.
@@ -61,22 +61,23 @@ fn weight_times_input(batch: usize, segments: usize, u: usize, mode: Mode, rows:
 fn a_gather_must_cover_the_batch() {
     // A gather is read once per batch point without a bound, so a shorter list
     // would be read past its end.
-    let short = weight_times_input(4, 2, 2, Mode::Gather(vec![0, 1]), 2);
-    let error = short.compile().expect_err("a short gather is rejected");
-    assert!(
-        matches!(error, SegPolyError::BatchExtentMismatch { .. }),
-        "{error:?}"
-    );
+    // The gather's length is a call quantity, so the plan compiles and the call is
+    // the one that fails.
+    for mode in [Mode::Gather(vec![0, 1]), Mode::Gather(vec![0, 1, 0, 1, 0])] {
+        let case = weight_times_input(4, 2, 2, mode, 2);
+        let plan = case.compile().expect("the gather length is not compiled");
+        let mut data = case.data();
+        let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
+        let error = case
+            .execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
+            .expect_err("a gather that does not cover the batch is rejected");
+        assert!(
+            matches!(error, SegPolyError::BatchExtentMismatch { .. }),
+            "{error:?}"
+        );
+    }
 
-    let long = weight_times_input(4, 2, 2, Mode::Gather64(vec![0, 1, 0, 1, 0]), 2);
-    let error = long.compile().expect_err("a long gather is rejected");
-    assert!(
-        matches!(error, SegPolyError::BatchExtentMismatch { .. }),
-        "{error:?}"
-    );
-
-    // The same length rule at call time: the plan was compiled for four points
-    // and the call hands it two.
+    // The call hands a plan built from a four-point case a two-point gather.
     let full = weight_times_input(4, 2, 2, Mode::Gather64(vec![0, 0, 1, 1]), 2);
     let plan = full.compile().expect("a full gather compiles");
     let index = [0i64, 1];
@@ -85,7 +86,7 @@ fn a_gather_must_cover_the_batch() {
     let batched = [IndexMode::Batched];
     let indexes: [&[IndexMode<'_>]; 3] = [&shared, &gather, &batched];
     let mut data = full.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     let error = full
         .execute_with_modes(
             &plan,
@@ -138,7 +139,7 @@ fn an_input_reads_its_lanes_at_the_compiled_stride() {
     let mut reference: Option<Vec<f64>> = None;
     for budget in [1usize, 2] {
         let mut dense_data = dense.data();
-        let mut scratch = vec![0.0f64; dense_plan.scratch_len(budget)];
+        let mut scratch = vec![0.0f64; dense_plan.scratch_len(budget, MAX_BATCH)];
         dense
             .execute(
                 &dense_plan,
@@ -149,7 +150,7 @@ fn an_input_reads_its_lanes_at_the_compiled_stride() {
             )
             .expect("the dense case executes");
         let mut padded_data = padded.data();
-        let mut scratch = vec![0.0f64; padded_plan.scratch_len(budget)];
+        let mut scratch = vec![0.0f64; padded_plan.scratch_len(budget, MAX_BATCH)];
         padded
             .execute(
                 &padded_plan,
@@ -194,7 +195,7 @@ fn execute_acc_adds_the_destination_once_per_unit() {
     );
 
     let mut zeroed = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut zeroed, &mut scratch, Exec::serial(), true)
         .expect("into executes");
     let sum = &zeroed[case.inputs.len()];
@@ -202,7 +203,7 @@ fn execute_acc_adds_the_destination_once_per_unit() {
     let seed: Vec<f64> = sum.iter().map(|value| value * 0.5 + 5.0).collect();
     let mut seeded = case.data();
     seeded[case.inputs.len()] = seed.clone();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut seeded, &mut scratch, Exec::serial(), false)
         .expect("acc executes");
     let expected: Vec<f64> = seed.iter().zip(sum.iter()).map(|(s, v)| s + v).collect();
@@ -245,7 +246,7 @@ fn an_empty_output_beside_a_full_one_executes() {
     });
     let plan = case.compile().expect("an empty output compiles");
     let mut data = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
         .expect("an empty output executes");
     assert!(data[case.inputs.len()].iter().all(|value| *value != 0.0));
@@ -298,7 +299,7 @@ fn an_output_written_by_two_operations_runs_both_in_descriptor_order() {
     };
     let plan = case.compile().expect("the case compiles");
     let mut data = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
         .expect("the case executes");
     assert_eq!(
@@ -341,7 +342,7 @@ fn a_reversed_batch_stride_is_a_representable_layout() {
     case.inputs[1] = Buffer::strided([2, 1, 1], [-1, 2, 1], 1, Mode::Batched, vec![4.0, 9.0]);
     let plan = case.compile().expect("a reversed batch stride compiles");
     let mut data = case.data();
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     case.execute(&plan, &mut data, &mut scratch, Exec::serial(), true)
         .expect("the case executes");
     // Row 0 is storage[1] and row 1 is storage[0]; the path's coefficient is 0.5.
@@ -425,13 +426,14 @@ fn an_f32_plan_rounds_the_coefficient_at_compile_time() {
     }; 2];
     let (inputs, outputs) = layouts.split_at(1);
     let plan = SegPolyPlan::<f32>::compile(&spec, inputs, outputs).expect("an f32 plan compiles");
-    let mut scratch = vec![0.0f32; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f32; plan.scratch_len(1, MAX_BATCH)];
     let mut out_view =
         RawStridedMut::new(&mut output, &dims, &strides, 0).expect("the output view");
     plan.execute_into(
         std::slice::from_mut(&mut out_view),
         &[RawStridedRef::new(&input, &dims, &strides, 0).expect("the input view")],
         &indexes,
+        &[],
         &mut scratch,
         Exec::serial(),
     )
@@ -490,7 +492,7 @@ fn a_unit_lane_input_broadcasts_whatever_its_lane_stride() {
     let input_view =
         RawStridedRef::new(&input, &input_dims, &input_strides, 0).expect("input view");
     let mut out = vec![-1.0f64; 4];
-    let mut scratch = vec![0.0f64; plan.scratch_len(1)];
+    let mut scratch = vec![0.0f64; plan.scratch_len(1, MAX_BATCH)];
     {
         let mut out_view =
             RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("output view");
@@ -498,6 +500,7 @@ fn a_unit_lane_input_broadcasts_whatever_its_lane_stride() {
             std::slice::from_mut(&mut out_view),
             &[input_view],
             &indexes,
+            &[],
             &mut scratch,
             Exec::serial(),
         )

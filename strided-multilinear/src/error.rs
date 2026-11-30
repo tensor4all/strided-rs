@@ -128,6 +128,48 @@ pub enum SegPolyError {
         max: usize,
     },
 
+    /// The plan's scatter slots are not numbered `0..k` without gaps, so a call
+    /// could not pass one run index per position.
+    #[error("scatter slot {slot} is used but slot {missing} is not: slots must be 0..k")]
+    TopologySlotGap { slot: u32, missing: u32 },
+
+    /// A call's index mode names a different scatter slot than the plan was
+    /// compiled with for that output.
+    #[error("buffer {buffer}: called with scatter slot {got}, compiled with slot {compiled}")]
+    TopologySlotMismatch {
+        buffer: usize,
+        got: u32,
+        compiled: u32,
+    },
+
+    /// The call passed a different number of run indexes than the plan has
+    /// scatter slots.
+    #[error("{got} run indexes passed; the plan has {slots} scatter slots")]
+    TopologyCount { got: usize, slots: usize },
+
+    /// A slot's run index covers a different number of rows than the call's
+    /// batch.
+    #[error("slot {slot}: run index covers {rows} rows but the call's batch is {batch}")]
+    TopologyRows {
+        slot: u32,
+        rows: usize,
+        batch: usize,
+    },
+
+    /// A scattered output's row extent is not the run count of its slot's run
+    /// index.
+    #[error("buffer {buffer}: {extent} output rows but slot {slot} has {runs} runs")]
+    TopologyRuns {
+        buffer: usize,
+        slot: u32,
+        extent: usize,
+        runs: usize,
+    },
+
+    /// A slot's run permutation does not have one entry per row.
+    #[error("slot {slot}: run permutation has {len} entries for {rows} rows")]
+    TopologyPerm { slot: u32, len: usize, rows: usize },
+
     /// The caller's scratch cannot hold the plan's block partials.
     #[error("scratch holds {got} elements; {need} needed")]
     ScratchTooSmall { need: usize, got: usize },

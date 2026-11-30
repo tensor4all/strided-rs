@@ -8,8 +8,6 @@
 //! coefficient)`. Building this form from a polynomial is the descriptor crate's
 //! job; this crate only executes it.
 
-use strided_basic::RunIndex;
-
 /// A lowered segmented polynomial.
 ///
 /// Buffers are numbered in one list: `indexes.len()` entries, the inputs first
@@ -52,6 +50,18 @@ pub struct Path<'a> {
     pub coefficient: f64,
 }
 
+/// A named scatter topology: which of the call's [`RunIndex`](strided_basic::RunIndex)
+/// values a scattered output groups its batch points by.
+///
+/// The slot is part of the descriptor; the run index behind it is a *call*
+/// argument. Scattered outputs that name the same slot are evaluated in one
+/// traversal of that slot's runs, so fusing two scatters is declared in the
+/// descriptor rather than discovered by comparing index contents at compile
+/// time. Slots are numbered `0..k` without gaps, and a call passes `k` run
+/// indexes, slot `n` at position `n`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TopologySlot(pub u32);
+
 /// How one buffer's batch axis is indexed.
 ///
 /// The variants are the lowerings of `cuEquivariance`'s index modes, plus the
@@ -70,16 +80,19 @@ pub enum IndexMode<'a> {
     /// [`IndexMode::Gather`] over 64-bit indices.
     Gather64(&'a [i64]),
     /// Output row `run(n)` is the sum of every batch point in its run: the
-    /// normalised form of a scatter-add output. Build the `RunIndex` once per
-    /// topology with [`RunIndex::from_dest`] (`strided-basic`).
-    Scatter(&'a RunIndex),
+    /// normalised form of a scatter-add output. The runs come from the call's
+    /// run index for this [`TopologySlot`]; build one per topology with
+    /// [`RunIndex::from_dest`](strided_basic::RunIndex::from_dest) and reuse its
+    /// storage with
+    /// [`RunIndex::rebuild_from_dest`](strided_basic::RunIndex::rebuild_from_dest).
+    Scatter(TopologySlot),
 }
 
 /// How a buffer is indexed, without the index data itself.
 ///
 /// A plan compiles against one of these per buffer and a call must supply the
-/// same one: the row mapping decides the result, so a call that silently changed
-/// it would change the bits.
+/// same one (a scatter also the same slot): the row mapping decides the result,
+/// so a call that silently changed it would change the bits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModeKind {
     Batched,
@@ -112,6 +125,12 @@ impl IndexMode<'_> {
 
 /// A buffer's compiled layout: the extents and strides of its
 /// `[batch, num_segments, u]` view.
+///
+/// The batch **stride** is compiled; the batch **extent** (`dims[0]`) is not. A
+/// call supplies views of any row count that its index modes and topologies
+/// agree on, so `compile` ignores `dims[0]` except that a
+/// [`Shared`](IndexMode::Shared) buffer must have `1`. Segments and lanes
+/// (`dims[1]`, `dims[2]`) and all three strides are fixed by the plan.
 ///
 /// Borrowed so a plan compiled from it owns nothing of the caller's metadata.
 #[derive(Clone, Copy, Debug)]
