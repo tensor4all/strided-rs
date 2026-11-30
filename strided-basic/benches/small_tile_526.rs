@@ -229,6 +229,11 @@ fn main() {
         tile_row::<f64>(n, batch);
         tile_row::<Complex64>(n, batch);
     }
+    println!("-- 2-D thin transposes (extent 16 = TILE_MAX)");
+    for dims in [[16usize, 4096], [4096, 16]] {
+        perm_row::<f64>(&dims, &[1, 0]);
+        perm_row::<Complex64>(&dims, &[1, 0]);
+    }
     println!("-- [512, 512] transpose");
     perm_row::<f64>(&[512, 512], &[1, 0]);
     perm_row::<Complex64>(&[512, 512], &[1, 0]);

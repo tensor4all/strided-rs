@@ -83,14 +83,18 @@ fn tile_shape(dims: &[usize]) -> Option<(usize, usize)> {
     (levels == rank - 1 && dims[levels] >= MIN_RUN).then_some((levels, elements))
 }
 
-/// Whether `dims` is, before any fusion, a small tile under one long axis
+/// Whether `dims`, taken in any axis order, is a small tile under one long axis
 /// (see [`tile_shape`]); size-1 axes are ignored.
 ///
-/// The map's pointwise walk takes such a copy as tile passes. A caller that
-/// would otherwise hand the copy to an engine whose per-call cost is paid per
-/// tile uses this to keep the map (strided-rs#526).
+/// The plan orders and fuses the axes before the tile walk looks at them, so
+/// `[n, n, batch]` and `[batch, n, n]` are the same copy; the test sorts the
+/// extents instead of trusting the caller's axis order. The map's pointwise
+/// walk takes such a copy as tile passes. A caller that would otherwise hand
+/// the copy to an engine whose per-call cost is paid per tile uses this to
+/// keep the map (strided-rs#526).
 pub(crate) fn is_small_tile(dims: &[usize]) -> bool {
-    let kept: InlineVec<usize> = dims.iter().copied().filter(|&d| d != 1).collect();
+    let mut kept: InlineVec<usize> = dims.iter().copied().filter(|&d| d != 1).collect();
+    kept.sort_unstable();
     tile_shape(&kept).is_some()
 }
 
