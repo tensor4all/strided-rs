@@ -260,8 +260,9 @@ pub fn copy_into<T: Copy + Send + Sync, Op: ElementOp<T>>(
 ///
 /// On success every logical destination element is initialized; holes are
 /// untouched. Accepts identity views; use `map_into` for element operations
-/// such as conjugation. Equal contiguous f32/f64 layouts and every other type
-/// keep the element map; a non-contiguous f32/f64 copy uses the permutation
+/// such as conjugation. Equal contiguous f32/f64 layouts, a small tile under a
+/// long axis (e.g. `[n, n, batch]`, `n <= 4`) and every other type keep the
+/// element map; any other non-contiguous f32/f64 copy uses the permutation
 /// engine, split within the budget of `exec`.
 ///
 /// # Errors
@@ -308,7 +309,11 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
     // parallelizes a large copy; the permutation engine has only a serial
     // contiguous shortcut. Non-contiguous native-float copies use the
     // permutation engine, serial or parallel.
+    // A small tile under a long axis (the per-block transpose of
+    // strided-rs#526) also keeps the map: its tile walk moves a block per
+    // callback, while the engine plans and runs a tiny kernel per block.
     if !native_float
+        || crate::kernel::is_small_tile(dest.dims())
         || same_contiguous_layout(dest.dims(), &[dest.strides(), src.strides()]).is_some()
     {
         return copy_map_into(dest, src, MaybeUninit::new, exec);

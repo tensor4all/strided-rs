@@ -83,6 +83,17 @@ fn tile_shape(dims: &[usize]) -> Option<(usize, usize)> {
     (levels == rank - 1 && dims[levels] >= MIN_RUN).then_some((levels, elements))
 }
 
+/// Whether `dims` is, before any fusion, a small tile under one long axis
+/// (see [`tile_shape`]); size-1 axes are ignored.
+///
+/// The map's pointwise walk takes such a copy as tile passes. A caller that
+/// would otherwise hand the copy to an engine whose per-call cost is paid per
+/// tile uses this to keep the map (strided-rs#526).
+pub(crate) fn is_small_tile(dims: &[usize]) -> bool {
+    let kept: InlineVec<usize> = dims.iter().copied().filter(|&d| d != 1).collect();
+    tile_shape(&kept).is_some()
+}
+
 /// Blocks for a compressed, ordered destination plan that is exactly a small
 /// tile under one long axis, or `None` for any other plan.
 ///
