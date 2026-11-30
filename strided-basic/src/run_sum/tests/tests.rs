@@ -556,6 +556,84 @@ fn from_ptr_accepts_grouped_rows_and_rejects_bad_offsets() {
 }
 
 #[test]
+fn rebuild_from_dest_equals_from_dest_and_reuses_capacity() {
+    // Random destinations of varying length and run count, rebuilt into one
+    // index: every rebuild matches a fresh `from_dest` exactly (offsets and the
+    // stable permutation, or the identity), and once the capacities cover a build
+    // the storage does not move.
+    let mut rng = StdRng::seed_from_u64(544);
+    let mut reused = RunIndex::from_ptr(vec![0]).unwrap();
+    let mut seen_identity = false;
+    let mut seen_permuted = false;
+    for round in 0..iterations() {
+        let runs = rng.gen_range(0..9usize);
+        let rows = if runs == 0 {
+            0
+        } else {
+            rng.gen_range(0..40usize)
+        };
+        let mut dest: Vec<i32> = (0..rows)
+            .map(|_| rng.gen_range(0..runs.max(1)) as i32)
+            .collect();
+        if round % 3 == 0 {
+            dest.sort_unstable();
+        }
+        let fresh = RunIndex::from_dest(&dest, runs).unwrap();
+        reused.rebuild_from_dest(&dest, runs).unwrap();
+        assert_eq!(reused.ptr(), fresh.ptr(), "round {round}: ptr");
+        assert_eq!(reused.perm(), fresh.perm(), "round {round}: perm");
+        seen_identity |= fresh.perm().is_none() && rows > 1;
+        seen_permuted |= fresh.perm().is_some();
+    }
+    assert!(
+        seen_identity && seen_permuted,
+        "both branches were exercised"
+    );
+
+    // Capacity: after a large build, smaller and equal builds keep both buffers.
+    let big: Vec<i64> = (0..64).map(|row| (row * 7 % 5) as i64).collect();
+    reused.rebuild_from_dest(&big, 5).unwrap();
+    let (ptr_at, perm_at) = (reused.ptr().as_ptr(), reused.perm().unwrap().as_ptr());
+    for runs in [5usize, 3, 1] {
+        let dest: Vec<i64> = (0..40).map(|row| (row * 3 % runs) as i64).collect();
+        reused.rebuild_from_dest(&dest, runs).unwrap();
+        assert_eq!(
+            reused.ptr().as_ptr(),
+            ptr_at,
+            "ptr storage moved at {runs} runs"
+        );
+        if let Some(perm) = reused.perm() {
+            assert_eq!(perm.as_ptr(), perm_at, "perm storage moved at {runs} runs");
+        }
+    }
+    // A grouped build in between drops the permutation view but keeps its storage.
+    reused.rebuild_from_dest(&[0i64, 0, 1, 1], 2).unwrap();
+    assert!(reused.perm().is_none());
+    reused.rebuild_from_dest(&big, 5).unwrap();
+    assert_eq!(reused.perm().unwrap().as_ptr(), perm_at);
+}
+
+#[test]
+fn rebuild_from_dest_leaves_the_index_unchanged_on_error() {
+    let mut runs = RunIndex::from_dest(&[1i32, 0, 1, 0], 2).unwrap();
+    let (ptr, perm) = (runs.ptr().to_vec(), runs.perm().map(<[usize]>::to_vec));
+    assert!(matches!(
+        runs.rebuild_from_dest(&[0i32, 2], 2),
+        Err(StridedError::IndexOutOfRange { index: 2, runs: 2 })
+    ));
+    assert!(matches!(
+        runs.rebuild_from_dest(&[-1i32], 2),
+        Err(StridedError::IndexOutOfRange { .. })
+    ));
+    assert!(matches!(
+        runs.rebuild_from_dest(&[0i32], 0),
+        Err(StridedError::IndexOutOfRange { .. })
+    ));
+    assert_eq!(runs.ptr(), ptr.as_slice());
+    assert_eq!(runs.perm().map(<[usize]>::to_vec), perm);
+}
+
+#[test]
 fn empty_source_rows_zero_the_destination_without_walking_it() {
     // A zero row extent makes the source empty, so `RawStridedRef` validates no
     // bound for its payload strides: the storage is empty whatever they say.

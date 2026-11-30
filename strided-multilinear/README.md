@@ -39,12 +39,18 @@ hundreds of MiB at production sizes).
 - **No atomics, no locks, no allocation.** One task owns each destination row
   family, and the caller supplies the scratch.
 - **One pass per plan.** A plan with several outputs evaluates the compatible ones
-  in one traversal of the batch points: scattered outputs with the same compiled
-  run topology share it, batched outputs ride along (their row is one batch
+  in one traversal of the batch points: scattered outputs that name the same
+  topology slot share it, batched outputs ride along (their row is one batch
   point), and a shared output keeps its own batch reduction. Each output keeps
   its documented order, and no edge × segments × u intermediate is materialised.
+- **One plan per shape class.** `compile` fixes the descriptor, the segment and
+  lane geometry and the strides. The batch extent, a scattered output's row count
+  and every scatter topology (a `RunIndex` per `TopologySlot`) are arguments of
+  the call, so a neighbour graph that changes on every evaluation needs neither a
+  new plan nor an allocation: `RunIndex::rebuild_from_dest` reuses its storage and
+  the schedule is derived from `ptr` on the stack.
 - **Typed errors, no panics** on caller-reachable paths: indices, extents, segment
-  ids, path ranges, layouts and scratch are all checked.
+  ids, path ranges, layouts, topologies and scratch are all checked.
 - **Aliasing.** Inputs may alias one another. An output may not alias any other
   buffer: `compile` rejects an output whose own elements repeat, and two buffers
   over one allocation stay the caller's obligation, as for every plan taking
@@ -106,8 +112,9 @@ let inputs = [
     RawStridedRef::new(&w, &w_dims, &w_strides, 0)?,
 ];
 let mut outputs = [RawStridedMut::new(&mut y, &y_dims, &y_strides, 0)?];
-let mut scratch = vec![0.0f64; plan.scratch_len(1)];
-plan.execute_into(&mut outputs, &inputs, spec.indexes, &mut scratch, Exec::serial())?;
+// No scatter in this plan, so no run indexes; `batch` bounds the scratch.
+let mut scratch = vec![0.0f64; plan.scratch_len(1, batch)];
+plan.execute_into(&mut outputs, &inputs, spec.indexes, &[], &mut scratch, Exec::serial())?;
 
 // Index [1, 0, 2] of a [2, 2, 3] lane-unit-stride buffer: 1.0 * x * w = 8 * 3.
 assert_eq!(outputs[0].data()[1 * segments * u + 2], 24.0);
@@ -115,11 +122,27 @@ assert_eq!(outputs[0].data()[1 * segments * u + 2], 24.0);
 ```
 
 `execute_into` zeroes each destination block and accumulates ([`D2`]); every
-output can also be seeded by the caller and updated with `execute_acc`. A plan
-whose scattered outputs were compiled from the same run topology evaluates them
-in one pass; the call must supply each output's `RunIndex` with that compiled
-row order, and a different row order is a typed error rather than a silently
-different sum.
+output can also be seeded by the caller and updated with `execute_acc`.
+
+## Topologies
+
+A scattered output names a `TopologySlot` in the descriptor
+(`IndexMode::Scatter(TopologySlot(0))`); the call passes one `RunIndex` per slot,
+slot `n` at position `n`:
+
+```text
+plan.execute_into(outputs, inputs, indexes, &[&runs_by_receiver, &runs_by_sender], scratch, exec)
+```
+
+Outputs naming the same slot are evaluated in one traversal of that slot's runs;
+outputs naming different slots get one traversal each, whatever the run indexes
+contain. A call may change the batch, every run window and every permutation
+without recompiling, and each result equals the one a plan compiled for that
+topology gives, bit for bit. Rows keep the order the `RunIndex` gives (stable for
+`from_dest`), so emit edges in a canonical order if the bits must survive a
+rebuild of the same graph in a different edge order. The slot numbers must be
+`0..k` without gaps. A run longer than `BLOCK_ROWS` is one task: its blocks are
+summed left to right inside it, so a hub node is not split across workers.
 
 ## Indexing
 
@@ -130,7 +153,7 @@ Per buffer, per batch axis (one axis in this increment):
 | `Batched` | row `b` | row `b` |
 | `Shared` | row 0, broadcast | row 0, **summed over the batch** |
 | `Gather(&[i32])` / `Gather64` | row `idx[b]` | — |
-| `Scatter(&RunIndex)` | — | sorted-run accumulation into row `run(b)` |
+| `Scatter(TopologySlot)` | — | sorted-run accumulation into row `run(b)` of the call's `RunIndex` for the slot |
 
 Lane extents are uniform across a plan's buffers, except that an output may have a
 lane extent of 1, which sums the row's lanes (a lane reduction). An input with lane

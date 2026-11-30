@@ -40,16 +40,29 @@
 //! # Several outputs in one plan
 //!
 //! A plan may lower several outputs, and it evaluates them in one pass over the
-//! batch points when their row orders are compatible: scattered outputs with the
-//! same compiled run topology form one group and keep that topology's
-//! permutation order, batched outputs join that group (each of their rows is one
-//! batch point, so the visit order does not enter its sum), and a shared output
-//! keeps its own natural-order `0..batch` reduction. Nothing in the per-output
-//! order above changes: the traversal interleaves outputs, and outputs write
-//! disjoint destinations. The only cross-output requirement is that a group's
-//! scattered outputs were compiled from the same run topology; a call whose
-//! `RunIndex` describes the same windows in a different order is rejected
-//! ([`StridedError::PlanLayoutMismatch`]).
+//! batch points when their row orders are compatible: scattered outputs naming
+//! the same [`TopologySlot`](crate::TopologySlot) form one group and keep that
+//! slot's permutation order, batched outputs join the first group (each of their
+//! rows is one batch point, so the visit order does not enter its sum), and a
+//! shared output keeps its own natural-order `0..batch` reduction. Nothing in the
+//! per-output order above changes: the traversal interleaves outputs, and outputs
+//! write disjoint destinations. Which scatters fuse is declared by the slots, not
+//! discovered from index contents, and the `RunIndex` behind a slot is a call
+//! argument.
+//!
+//! # One plan per shape class
+//!
+//! `compile` keeps what the descriptor and the `[*, segments, u]` geometry
+//! decide: the path tables, `u`, segment extents, every stride and the mode
+//! kinds. The batch extent, a scattered output's row count and the topologies
+//! are arguments of each call. The schedule is derived per call on the stack: a
+//! scattered group has one task per run whose row range is `ptr[run]..ptr[run +
+//! 1]` (the prefix sums a balanced split needs are `ptr` itself, searched with a
+//! binary search), a shared reduction has one task per block, and a batched-only
+//! group has one task per row. A scattered run longer than [`BLOCK_ROWS`] stays
+//! one task and sums its fixed blocks left to right inside it, which is the
+//! association the split run had, so the bits do not change; only the
+//! cross-worker split of a single hub run is gone.
 //!
 //! # Lane access
 //!
@@ -247,14 +260,17 @@ struct Group {
     /// Batched outputs written once per batch point; they never accumulate
     /// across rows, so they need no block partials or unit slot.
     stream: Vec<usize>,
-    /// Compiled row order of a scattered group: traversal step to batch point.
-    /// `None` for natural row order (a batched-only or shared group).
-    perm: Option<Vec<usize>>,
+    /// The topology slot of a scattered group; its run index is a call argument
+    /// and fixes the row order. `None` for natural row order (a batched-only or
+    /// shared group).
+    slot: Option<u32>,
     /// Multiply-adds one row of this group performs over all of its outputs.
     macs_per_row: usize,
 }
 
 /// A destination block and the batch points that contribute to it.
+///
+/// Derived per call from the group and the call's topology; nothing stores it.
 #[derive(Clone, Debug)]
 struct Unit {
     /// The group this unit belongs to.
@@ -263,11 +279,11 @@ struct Unit {
     /// output this is the run index; for a shared one it is row 0.
     dest_row: usize,
     /// Rows of the unit's row space, in order. For a scattered output these are
-    /// the run's row window, so the plan is tied to the run topology.
+    /// the run's row window.
     rows: Range<usize>,
     /// Number of fixed blocks the rows split into.
     blocks: usize,
-    /// First block slot when `blocks > 1`.
+    /// First block slot when the unit is a shared reduction with `blocks > 1`.
     slot_base: u32,
 }
 
@@ -282,22 +298,20 @@ enum TaskSlot {
     Child,
 }
 
-/// One schedulable piece of work: a block of one unit's rows.
-#[derive(Clone, Debug)]
-struct Task {
-    unit: u32,
-    /// Rows of the unit's row space this task sums, relative to the unit.
-    rows: Range<usize>,
-    slot: TaskSlot,
-}
-
 /// A compiled segmented-polynomial plan.
+///
+/// A plan is compiled for a **shape class**: the descriptor, the segment and
+/// lane geometry of every buffer, all strides and the index-mode kinds. The
+/// batch extent, a scattered output's row count and the scatter topologies are
+/// arguments of each call, so one plan serves every graph of that class.
 #[derive(Clone, Debug)]
 pub struct SegPolyPlan<T> {
     u: usize,
-    batch: usize,
     num_inputs: usize,
-    /// Per buffer (inputs then outputs): compiled extents and strides.
+    /// Rows per fixed reduction block ([`BLOCK_ROWS`] outside tests).
+    block_rows: usize,
+    /// Per buffer (inputs then outputs): compiled extents and strides. The batch
+    /// extent (`dims[0]`) is not compiled and never read.
     dims: Vec<[usize; 3]>,
     strides: Vec<[isize; 3]>,
     /// Per input: lane step of the pointer walk (0 for a unit-lane buffer).
@@ -310,8 +324,10 @@ pub struct SegPolyPlan<T> {
     out_group: Vec<usize>,
     /// The output groups, in descriptor order.
     groups: Vec<Group>,
-    /// Per output: number of destination rows.
-    out_rows: Vec<usize>,
+    /// Scatter slots the plan names (`0..num_slots`).
+    num_slots: usize,
+    /// Groups that reduce over the whole batch (one per shared output).
+    num_shared: usize,
     /// Per output: whether its `[segments, u]` block is contiguous.
     out_direct: Vec<bool>,
     /// Per output: whether its lane extent is 1 while `u > 1`, i.e. the block is
@@ -322,11 +338,6 @@ pub struct SegPolyPlan<T> {
     ops: Vec<OpPlan>,
     path_coeffs: Vec<T>,
     path_offsets: Vec<isize>,
-    units: Vec<Unit>,
-    tasks: Vec<Task>,
-    /// Prefix sums of task row counts, for the row-balanced split.
-    cum_rows: Vec<usize>,
-    block_slots: usize,
     /// Elements per block slot: the largest sum of the accumulating outputs'
     /// `segments × u` over the groups.
     acc_stride: usize,
@@ -336,7 +347,8 @@ pub struct SegPolyPlan<T> {
     tile_elems: usize,
     /// Per-child scratch elements for packed lane tiles; 0 when nothing packs.
     pack_elems: usize,
-    macs: usize,
+    /// Multiply-adds per batch point over every group.
+    macs_per_batch: usize,
 }
 
 impl<T: SegPolyElem> SegPolyPlan<T> {
@@ -344,9 +356,13 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
     ///
     /// The layouts are the `[batch, num_segments, u]` geometry of every buffer,
     /// inputs first and outputs last. `compile` validates them against the
-    /// descriptor and stores them: [`execute_into`](Self::execute_into) rejects a
-    /// view whose extents or strides differ
-    /// ([`StridedError::PlanLayoutMismatch`]), so nothing is planned per call.
+    /// descriptor and stores the segment and lane extents and all strides:
+    /// [`execute_into`](Self::execute_into) rejects a view whose segment extent,
+    /// lane extent or strides differ ([`StridedError::PlanLayoutMismatch`]). The
+    /// batch extent `dims[0]` is a call quantity and is ignored here (a
+    /// [`Shared`](IndexMode::Shared) buffer's must be 1), and the `IndexMode`s
+    /// only fix each buffer's *kind* (and a scatter's slot), so a gather's index
+    /// contents and length are free. Nothing about a graph topology is compiled.
     ///
     /// # Errors
     ///
@@ -354,7 +370,8 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
     /// document: more than one batch axis, a lane extent that is neither one nor
     /// the plan's uniform extent, an unused buffer, an operation whose last
     /// operand is not an output, a path range outside the descriptor, a segment
-    /// id outside its buffer, disagreeing batch extents, more buffers than
+    /// id outside its buffer, a shared buffer whose batch extent is not 1,
+    /// scatter slots that are not numbered `0..k`, more buffers than
     /// [`MAX_INPUTS`] / [`MAX_OUTPUTS`], and the layout, collation and overflow
     /// errors of `strided-basic`.
     pub fn compile(
@@ -456,9 +473,12 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             }
         }
 
-        // Index modes: role, and the batch extent they imply.
-        let mut batch = 1usize;
+        // Index modes: role, and the scatter slots. The batch extent, a
+        // scatter's row count and the topologies are call-time quantities; only
+        // the mode *kind* and the slot are part of the plan.
         let mut mode_kinds: Vec<ModeKind> = Vec::with_capacity(num_buffers);
+        let mut used_slots = [false; MAX_OUTPUTS];
+        let mut top_slot: Option<u32> = None;
         for (buffer, modes) in spec.indexes.iter().enumerate() {
             mode_kinds.push(modes[0].kind());
             let mode = &modes[0];
@@ -468,39 +488,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             if (is_output && mode.is_gather()) || (!is_output && mode.is_output_mode()) {
                 return Err(SegPolyError::IndexModeNotAllowed { buffer });
             }
-            let extent = match mode {
-                IndexMode::Batched => dims[buffer][0],
-                IndexMode::Shared => {
-                    if dims[buffer][0] != 1 {
-                        return Err(SegPolyError::BatchExtentMismatch {
-                            buffer,
-                            extent: dims[buffer][0],
-                            batch: 1,
-                        });
-                    }
-                    1
-                }
-                IndexMode::Gather(index) => index.len(),
-                IndexMode::Gather64(index) => index.len(),
-                // A scatter's batch extent is its row count; its *run* count is
-                // the output's row axis, checked below.
-                IndexMode::Scatter(runs) => *runs.ptr().last().unwrap_or(&0),
-            };
-            if extent != 1 && extent != batch {
-                if batch != 1 {
-                    return Err(SegPolyError::BatchExtentMismatch {
-                        buffer,
-                        extent,
-                        batch,
-                    });
-                }
-                batch = extent;
-            }
-        }
-        // A `Batched` buffer holds one row per batch point; a scattered output's
-        // runs hold one row per batch point between them (D7).
-        for (buffer, modes) in spec.indexes.iter().enumerate() {
-            match &modes[0] {
+            match mode {
                 IndexMode::Shared if dims[buffer][0] != 1 => {
                     return Err(SegPolyError::BatchExtentMismatch {
                         buffer,
@@ -508,50 +496,29 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                         batch: 1,
                     });
                 }
-                IndexMode::Batched if dims[buffer][0] != batch => {
-                    return Err(SegPolyError::BatchExtentMismatch {
-                        buffer,
-                        extent: dims[buffer][0],
-                        batch,
-                    });
-                }
-                IndexMode::Scatter(runs) => {
-                    // The view's rows axis *is* the run axis, so it must match the
-                    // topology: the executor writes row `run` of the view.
-                    let runs_count = runs.ptr().len() - 1;
-                    if dims[buffer][0] != runs_count {
-                        return Err(SegPolyError::BatchExtentMismatch {
-                            buffer,
-                            extent: dims[buffer][0],
-                            batch: runs_count,
-                        });
+                IndexMode::Scatter(slot) => {
+                    if let Some(used) = used_slots.get_mut(slot.0 as usize) {
+                        *used = true;
                     }
-                    let rows = runs.ptr()[runs_count];
-                    if rows != batch {
-                        return Err(SegPolyError::BatchExtentMismatch {
-                            buffer,
-                            extent: rows,
-                            batch,
-                        });
-                    }
-                }
-                // A gather maps one batch point to one row, so its length is the
-                // batch extent. Allowing a shorter list would read past it.
-                IndexMode::Gather(index) if index.len() != batch => {
-                    return Err(SegPolyError::BatchExtentMismatch {
-                        buffer,
-                        extent: index.len(),
-                        batch,
-                    });
-                }
-                IndexMode::Gather64(index) if index.len() != batch => {
-                    return Err(SegPolyError::BatchExtentMismatch {
-                        buffer,
-                        extent: index.len(),
-                        batch,
-                    });
+                    top_slot = Some(top_slot.map_or(slot.0, |top| top.max(slot.0)));
                 }
                 _ => {}
+            }
+        }
+        // Slots are numbered `0..k`: a call passes one run index per position.
+        // At most `outputs.len() <= MAX_OUTPUTS` distinct slots exist, so a dense
+        // numbering never needs a table longer than `MAX_OUTPUTS`.
+        // Saturating: a 32-bit `usize` must not wrap on `TopologySlot(u32::MAX)`, which
+        // is a gap (a typed error below), not an overflow.
+        let num_slots = top_slot.map_or(0, |top| (top as usize).saturating_add(1));
+        if let Some(top) = top_slot {
+            let missing = (0..num_slots.min(MAX_OUTPUTS)).find(|&slot| !used_slots[slot]);
+            let missing = missing.or((num_slots > MAX_OUTPUTS).then_some(MAX_OUTPUTS));
+            if let Some(missing) = missing {
+                return Err(SegPolyError::TopologySlotGap {
+                    slot: top,
+                    missing: missing as u32,
+                });
             }
         }
 
@@ -719,21 +686,8 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             }
         }
 
-        // Destination rows and the multiply-adds one row costs.
-        let mut out_rows = vec![0usize; outputs.len()];
+        // The multiply-adds one row costs.
         let mut macs_per_row = vec![0usize; outputs.len()];
-        // Local: the executor re-derives nothing from it.
-        for (dense, modes) in spec.indexes.iter().enumerate().skip(num_inputs) {
-            let dense = dense - num_inputs;
-            out_rows[dense] = match &modes[0] {
-                IndexMode::Batched => batch,
-                IndexMode::Shared => 1,
-                IndexMode::Scatter(runs) => runs.ptr().len().saturating_sub(1),
-                IndexMode::Gather(_) | IndexMode::Gather64(_) => {
-                    unreachable!("role checked above")
-                }
-            };
-        }
         for op in &ops {
             let paths = op.seg_ends.last().copied().unwrap_or(0) as usize;
             macs_per_row[op.out] = macs_per_row[op.out].saturating_add(paths.saturating_mul(u));
@@ -758,40 +712,30 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             .collect();
 
         // Groups: outputs evaluated in one pass over the batch points. Scattered
-        // outputs group by their compiled run topology and pin the traversal
-        // order; batched outputs join a scattered group because each of their
-        // rows is one batch point and independent of the visit order; a shared
-        // output keeps its own natural-order batch reduction.
+        // outputs group by their declared topology slot and pin the traversal
+        // order (the slot's run index, supplied per call); batched outputs join
+        // the first group because each of their rows is one batch point and
+        // independent of the visit order; a shared output keeps its own
+        // natural-order batch reduction.
         let mut groups: Vec<Group> = Vec::new();
         let mut out_group = vec![usize::MAX; outputs.len()];
-        // Compile-time run offsets of each group, used only while grouping; the
-        // group itself already owns the permutation.
-        let mut topologies: Vec<Option<Vec<usize>>> = Vec::new();
-        fn scatter_group(
-            groups: &mut Vec<Group>,
-            topologies: &mut Vec<Option<Vec<usize>>>,
-            runs: &strided_basic::RunIndex,
-        ) -> usize {
-            // The two vectors are pushed together, so their indices agree.
-            if let Some((group, _)) = topologies.iter().enumerate().find(|(group, offsets)| {
-                offsets.as_deref() == Some(runs.ptr())
-                    && groups[*group].perm.as_deref() == runs.perm()
-            }) {
-                return group;
-            }
-            groups.push(Group {
-                acc: Vec::new(),
-                stream: Vec::new(),
-                perm: runs.perm().map(|perm| perm.to_vec()),
-                macs_per_row: 0,
-            });
-            topologies.push(Some(runs.ptr().to_vec()));
-            groups.len() - 1
-        }
+        let mut slot_group: Vec<Option<usize>> = vec![None; num_slots];
         for (dense, modes) in spec.indexes.iter().enumerate().skip(num_inputs) {
             let dense = dense - num_inputs;
-            if let IndexMode::Scatter(runs) = &modes[0] {
-                let group = scatter_group(&mut groups, &mut topologies, runs);
+            if let IndexMode::Scatter(slot) = &modes[0] {
+                let group = match slot_group[slot.0 as usize] {
+                    Some(group) => group,
+                    None => {
+                        groups.push(Group {
+                            acc: Vec::new(),
+                            stream: Vec::new(),
+                            slot: Some(slot.0),
+                            macs_per_row: 0,
+                        });
+                        slot_group[slot.0 as usize] = Some(groups.len() - 1);
+                        groups.len() - 1
+                    }
+                };
                 let offset = groups[group]
                     .acc
                     .iter()
@@ -810,10 +754,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                         groups.push(Group {
                             acc: Vec::new(),
                             stream: Vec::new(),
-                            perm: None,
+                            slot: None,
                             macs_per_row: 0,
                         });
-                        topologies.push(None);
                     }
                     groups[0].stream.push(dense);
                     out_group[dense] = 0;
@@ -825,10 +768,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                             offset: 0,
                         }],
                         stream: Vec::new(),
-                        perm: None,
+                        slot: None,
                         macs_per_row: 0,
                     });
-                    topologies.push(None);
                     out_group[dense] = groups.len() - 1;
                 }
                 IndexMode::Gather(_) | IndexMode::Gather64(_) => {
@@ -845,96 +787,14 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 .map(|dense| macs_per_row[dense])
                 .fold(0usize, usize::saturating_add);
         }
-
-        // Units: one destination block per unit, with the rows that feed it. A
-        // scattered group takes its run windows from the compiled topology;
-        // batched outputs inside it have no per-row unit.
-        let mut units: Vec<Unit> = Vec::new();
-        for (group_index, group) in groups.iter().enumerate() {
-            if let Some(ptr) = &topologies[group_index] {
-                for (run, window) in ptr.windows(2).enumerate() {
-                    units.push(Unit {
-                        group: group_index,
-                        dest_row: run,
-                        rows: window[0]..window[1],
-                        blocks: block_count(window[1] - window[0], block_rows),
-                        slot_base: 0,
-                    });
-                }
-            } else if group.acc.is_empty() {
-                for row in 0..batch {
-                    units.push(Unit {
-                        group: group_index,
-                        dest_row: row,
-                        rows: row..row + 1,
-                        blocks: 1,
-                        slot_base: 0,
-                    });
-                }
-            } else {
-                units.push(Unit {
-                    group: group_index,
-                    dest_row: 0,
-                    rows: 0..batch,
-                    blocks: block_count(batch, block_rows),
-                    slot_base: 0,
-                });
-            }
-        }
-        // Slots: only a multi-block unit's partials need one, and they must all
-        // coexist until the combine runs after the fork.
-        let mut block_slots = 0usize;
-        for unit in units.iter_mut() {
-            if unit.blocks > 1 {
-                unit.slot_base =
-                    u32::try_from(block_slots).map_err(|_| StridedError::OffsetOverflow)?;
-                block_slots = block_slots
-                    .checked_add(unit.blocks)
-                    .ok_or(StridedError::OffsetOverflow)?;
-            }
-        }
-        let block_slots = u32::try_from(block_slots).map_err(|_| StridedError::OffsetOverflow)?;
-
-        // Tasks: one per block, in unit order.
-        let mut tasks: Vec<Task> = Vec::new();
-        let mut cum_rows: Vec<usize> = vec![0];
-        let mut macs = 0usize;
-        for (index, unit) in units.iter().enumerate() {
-            let unit_id = u32::try_from(index).map_err(|_| StridedError::OffsetOverflow)?;
-            let rows = unit.rows.len();
-            let group = &groups[unit.group];
-            let unit_macs = group.macs_per_row;
-            if unit.blocks == 1 {
-                let slot = if group.acc.iter().all(|acc| out_direct[acc.out]) {
-                    TaskSlot::Direct
-                } else {
-                    TaskSlot::Child
-                };
-                tasks.push(Task {
-                    unit: unit_id,
-                    rows: 0..rows,
-                    slot,
-                });
-                macs = macs.saturating_add(rows.saturating_mul(unit_macs));
-                cum_rows.push(cum_rows[cum_rows.len() - 1].saturating_add(rows));
-                continue;
-            }
-            for block in 0..unit.blocks {
-                let start = block * block_rows;
-                let end = (start + block_rows).min(rows);
-                let slot = TaskSlot::Block(
-                    unit.slot_base
-                        + u32::try_from(block).map_err(|_| StridedError::OffsetOverflow)?,
-                );
-                tasks.push(Task {
-                    unit: unit_id,
-                    rows: start..end,
-                    slot,
-                });
-                macs = macs.saturating_add((end - start).saturating_mul(unit_macs));
-                cum_rows.push(cum_rows[cum_rows.len() - 1].saturating_add(end - start));
-            }
-        }
+        let macs_per_batch = groups
+            .iter()
+            .map(|group| group.macs_per_row)
+            .fold(0usize, usize::saturating_add);
+        let num_shared = groups
+            .iter()
+            .filter(|group| group.slot.is_none() && !group.acc.is_empty())
+            .count();
 
         let tile_elems = (0..outputs.len())
             .map(|dense| dims[num_inputs + dense][1].saturating_mul(u))
@@ -979,30 +839,27 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
 
         Ok(Self {
             u,
-            batch,
             num_inputs,
+            block_rows,
             dims,
             strides,
             in_lane,
             out_ops,
             out_group,
             groups,
-            out_rows,
+            num_slots,
+            num_shared,
             out_direct,
             mode_kinds,
             ops,
             path_coeffs,
             path_offsets,
             reduce_lane,
-            units,
-            tasks,
-            cum_rows,
-            block_slots: block_slots as usize,
             acc_stride,
             row_elems,
             tile_elems,
             pack_elems,
-            macs,
+            macs_per_batch,
         })
     }
 
@@ -1011,9 +868,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         self.u
     }
 
-    /// The batch extent the plan was compiled for.
-    pub fn batch(&self) -> usize {
-        self.batch
+    /// Scatter slots the plan names: a call passes this many run indexes.
+    pub fn num_topology_slots(&self) -> usize {
+        self.num_slots
     }
 
     /// Elements in one scratch slot: the largest `num_segments × u` over the
@@ -1024,38 +881,65 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
 
     /// Elements of `T` that [`execute_into`](Self::execute_into) /
     /// [`execute_acc`](Self::execute_acc) need for a call whose
-    /// [`Exec`](strided_basic::Exec) has the given budget.
+    /// [`Exec`](strided_basic::Exec) has the given budget and whose batch is at
+    /// most `max_batch`.
     ///
-    /// Two parts. The block partials of every unit with more rows than
-    /// [`BLOCK_ROWS`] are compile-time constants and must all exist at once,
-    /// because the combine runs after the fork joins; a slot holds the
-    /// accumulators of every output the unit's group accumulates (a scattered
-    /// group may write several outputs in one pass). The child regions are one
-    /// per concurrently running child, so this part grows with the budget: each
-    /// holds the group's accumulators, one streamed batched row and one pack
-    /// area. Pass the budget of the token the call will use. A narrower token
-    /// simply runs fewer children, and a call whose scratch cannot hold the
+    /// Two parts. The block partials of every *shared* reduction (one per
+    /// [`Shared`](IndexMode::Shared) output) over more than [`BLOCK_ROWS`] rows
+    /// must all exist at once, because the combine runs after the fork joins;
+    /// there are `ceil(batch / BLOCK_ROWS)` of them per shared output, and a slot
+    /// holds that output's accumulators. The child regions are one per
+    /// concurrently running child, so this part grows with the budget: each holds
+    /// the group's accumulators, one streamed batched row, one pack area and,
+    /// when a scattered run can exceed [`BLOCK_ROWS`] rows (`max_batch >
+    /// BLOCK_ROWS`), a second accumulator set for the run's later blocks. A
+    /// scattered run is one task and sums its blocks left to right inside it, so
+    /// it needs no slot of its own. The figure is monotone in `max_batch`; pass an
+    /// upper bound on the batch of every call the buffer will serve. A narrower
+    /// token simply runs fewer children, and a call whose scratch cannot hold the
     /// block partials fails with [`SegPolyError::ScratchTooSmall`] rather than
     /// truncating the sum.
-    pub fn scratch_len(&self, budget: usize) -> usize {
-        // `[ block partials ][ child 0: acc | row | pack ][ child 1: ... ]`; the
-        // block partials stay first because `combine` indexes them by slot.
-        self.block_slots
+    pub fn scratch_len(&self, budget: usize, max_batch: usize) -> usize {
+        // `[ block partials ][ child 0: acc | part | row | pack ][ child 1: ... ]`;
+        // the block partials stay first because `combine` indexes them by slot.
+        self.partial_slots(max_batch)
             .saturating_mul(self.acc_stride)
-            .saturating_add(budget.max(1).saturating_mul(self.child_elems()))
+            .saturating_add(budget.max(1).saturating_mul(self.child_elems(max_batch)))
     }
 
-    /// Scratch elements one child region holds: the group's accumulators, the
-    /// streamed row tile, and the pack area of the widest operation.
-    fn child_elems(&self) -> usize {
+    /// Block-partial slots of the shared reductions over `batch` rows.
+    fn partial_slots(&self, batch: usize) -> usize {
+        if batch > self.block_rows {
+            self.num_shared
+                .saturating_mul(block_count(batch, self.block_rows))
+        } else {
+            0
+        }
+    }
+
+    /// Elements of the second accumulator set a long scattered run needs.
+    fn part_elems(&self, batch: usize) -> usize {
+        if self.num_slots > 0 && batch > self.block_rows {
+            self.acc_stride
+        } else {
+            0
+        }
+    }
+
+    /// Scratch elements one child region holds for a call of this batch: the
+    /// group's accumulators, the later-block accumulators, the streamed row tile,
+    /// and the pack area of the widest operation.
+    fn child_elems(&self, batch: usize) -> usize {
         self.acc_stride
+            .saturating_add(self.part_elems(batch))
             .saturating_add(self.row_elems)
             .saturating_add(self.pack_elems)
     }
 
-    /// Multiply-adds one call performs: the plan's cost for the token's gate.
-    pub fn macs(&self) -> usize {
-        self.macs
+    /// Multiply-adds a call over `batch` batch points performs: the plan's cost
+    /// for the token's gate.
+    pub fn macs(&self, batch: usize) -> usize {
+        self.macs_per_batch.saturating_mul(batch)
     }
 }
 

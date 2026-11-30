@@ -9,7 +9,12 @@
 pub mod npy;
 
 use strided_basic::{Exec, RawStridedMut, RawStridedRef, RunIndex};
-use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyError, SegPolyPlan, Spec};
+use strided_multilinear::{
+    IndexMode, Layout, Operation, Path, SegPolyError, SegPolyPlan, Spec, TopologySlot,
+};
+
+/// An upper bound on every test batch, for sizing scratch with `scratch_len`.
+pub const MAX_BATCH: usize = 1 << 14;
 
 /// A buffer's batch-axis mode, carrying the index data it needs.
 #[derive(Clone, Debug)]
@@ -22,14 +27,16 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The executor's index mode for this buffer.
-    pub fn of<'a>(&'a self, runs: Option<&'a RunIndex>) -> IndexMode<'a> {
+    /// The executor's index mode for this buffer; a scatter names `slot`.
+    pub fn of(&self, slot: Option<TopologySlot>) -> IndexMode<'_> {
         match self {
             Self::Batched => IndexMode::Batched,
             Self::Shared => IndexMode::Shared,
             Self::Gather(index) => IndexMode::Gather(index),
             Self::Gather64(index) => IndexMode::Gather64(index),
-            Self::Scatter(_) => IndexMode::Scatter(runs.expect("scatter mode builds a run index")),
+            Self::Scatter(_) => {
+                IndexMode::Scatter(slot.expect("a scatter output has a topology slot"))
+            }
         }
     }
 }
@@ -136,6 +143,43 @@ impl Case {
         self.inputs.iter().chain(self.outputs.iter())
     }
 
+    /// The topology slot of every buffer (`None` unless it is a scatter).
+    ///
+    /// Scatter outputs whose destination lists are equal share a slot, which is
+    /// the fusion the plan used to discover by comparing run indexes.
+    pub fn slots(&self) -> Vec<Option<TopologySlot>> {
+        let mut seen: Vec<&Vec<i32>> = Vec::new();
+        self.buffers()
+            .map(|buffer| match &buffer.mode {
+                Mode::Scatter(dest) => {
+                    let slot = seen
+                        .iter()
+                        .position(|known| *known == dest)
+                        .unwrap_or_else(|| {
+                            seen.push(dest);
+                            seen.len() - 1
+                        });
+                    Some(TopologySlot(slot as u32))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// One run index per slot, in slot order, borrowed from the scatter outputs.
+    pub fn topologies(&self) -> Vec<&RunIndex> {
+        let slots = self.slots();
+        let mut topologies: Vec<&RunIndex> = Vec::new();
+        for (buffer, slot) in self.buffers().zip(slots.iter()) {
+            if let Some(slot) = slot {
+                if slot.0 as usize == topologies.len() {
+                    topologies.push(buffer.runs.as_ref().expect("scatter builds a run index"));
+                }
+            }
+        }
+        topologies
+    }
+
     /// Build the descriptor over this case's metadata and hand it to `f`.
     pub fn with_spec<R>(&self, f: impl FnOnce(&Spec<'_>, &[Layout<'_>], &[Layout<'_>]) -> R) -> R {
         let mut operations: Vec<Operation<'_>> = Vec::with_capacity(self.ops.len());
@@ -162,9 +206,11 @@ impl Case {
                 coefficient,
             })
             .collect();
+        let slots = self.slots();
         let modes: Vec<Vec<IndexMode<'_>>> = self
             .buffers()
-            .map(|buffer| vec![buffer.mode.of(buffer.runs.as_ref())])
+            .zip(slots.iter())
+            .map(|(buffer, slot)| vec![buffer.mode.of(*slot)])
             .collect();
         let indexes: Vec<&[IndexMode<'_>]> = modes.iter().map(|mode| mode.as_slice()).collect();
         let layouts: Vec<Layout<'_>> = self
@@ -197,7 +243,7 @@ impl Case {
     pub fn check(&self, exec: Exec<'_>, tolerance: f64) {
         let plan = self.compile().expect("the case compiles");
         let mut data = self.data();
-        let mut scratch = vec![0.0f64; plan.scratch_len(exec.budget().get())];
+        let mut scratch = vec![0.0f64; plan.scratch_len(exec.budget().get(), self.batch)];
         self.execute(&plan, &mut data, &mut scratch, exec, true)
             .expect("the case executes");
         let num_inputs = self.inputs.len();
@@ -220,9 +266,11 @@ impl Case {
         exec: Exec<'_>,
         into: bool,
     ) -> Result<(), SegPolyError> {
+        let slots = self.slots();
         let modes: Vec<Vec<IndexMode<'_>>> = self
             .buffers()
-            .map(|buffer| vec![buffer.mode.of(buffer.runs.as_ref())])
+            .zip(slots.iter())
+            .map(|(buffer, slot)| vec![buffer.mode.of(*slot)])
             .collect();
         let indexes: Vec<&[IndexMode<'_>]> = modes.iter().map(|mode| mode.as_slice()).collect();
         self.execute_with_modes(plan, data, scratch, exec, into, &indexes)
@@ -269,10 +317,11 @@ impl Case {
                 .expect("output view in bounds")
             })
             .collect();
+        let topologies = self.topologies();
         if into {
-            plan.execute_into(&mut outputs, &inputs, indexes, scratch, exec)
+            plan.execute_into(&mut outputs, &inputs, indexes, &topologies, scratch, exec)
         } else {
-            plan.execute_acc(&mut outputs, &inputs, indexes, scratch, exec)
+            plan.execute_acc(&mut outputs, &inputs, indexes, &topologies, scratch, exec)
         }
     }
 }

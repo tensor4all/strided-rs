@@ -22,7 +22,9 @@ use std::cell::RefCell;
 
 use llmlip::mace_lite::bench_api::{self, Layer1Descriptor, Layer1Plan};
 use strided_basic::{Exec, Pool, RawStridedMut, RawStridedRef, RunIndex};
-use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyElem, SegPolyPlan, Spec};
+use strided_multilinear::{
+    IndexMode, Layout, Operation, Path, SegPolyElem, SegPolyPlan, Spec, TopologySlot,
+};
 
 use crate::topo::Topology;
 
@@ -254,13 +256,14 @@ impl<T: Scalar> Cg<T> {
         let mut outputs = [RawStridedMut::new(m, &m_dims, &m_strides, 0).map_err(err)?];
         let gather = [IndexMode::Gather(&self.senders)];
         let batched = [IndexMode::Batched];
-        let scatter = [IndexMode::Scatter(&self.runs_receiver)];
+        let scatter = [IndexMode::Scatter(TopologySlot(0))];
         let indexes: [&[IndexMode<'_>]; 5] = [&gather, &gather, &batched, &batched, &scatter];
         self.fwd
             .execute_into(
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &[&self.runs_receiver],
                 &mut self.fwd_scratch.borrow_mut(),
                 exec,
             )
@@ -300,13 +303,14 @@ impl<T: Scalar> Cg<T> {
         ];
         let batched = [IndexMode::Batched];
         let gather_r = [IndexMode::Gather(&self.receivers)];
-        let scatter = [IndexMode::Scatter(&self.runs_source)];
+        let scatter = [IndexMode::Scatter(TopologySlot(0))];
         let indexes: [&[IndexMode<'_>]; 5] = [&batched, &batched, &gather_r, &scatter, &scatter];
         self.vjp_x
             .execute_into(
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &[&self.runs_source],
                 &mut self.vjp_x_scratch.borrow_mut(),
                 exec,
             )
@@ -351,6 +355,7 @@ impl<T: Scalar> Cg<T> {
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &[],
                 &mut self.vjp_w_scratch.borrow_mut(),
                 exec,
             )
@@ -395,6 +400,7 @@ impl<T: Scalar> Cg<T> {
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &[],
                 &mut self.vjp_y_scratch.borrow_mut(),
                 exec,
             )
@@ -451,7 +457,7 @@ impl<T: Scalar> Cg<T> {
         let gather_s = [IndexMode::Gather(&self.senders)];
         let batched = [IndexMode::Batched];
         let gather_r = [IndexMode::Gather(&self.receivers)];
-        let scatter_source = [IndexMode::Scatter(&self.runs_source)];
+        let scatter_source = [IndexMode::Scatter(TopologySlot(0))];
         let indexes: [&[IndexMode<'_>]; 9] = [
             &gather_s,
             &gather_s,
@@ -468,10 +474,57 @@ impl<T: Scalar> Cg<T> {
                 &mut outputs,
                 &inputs,
                 &indexes,
+                &[&self.runs_source],
                 &mut self.vjp_fused_scratch.borrow_mut(),
                 exec,
             )
             .map_err(|error| format!("multilinear vjp fused: {error}"))
+    }
+}
+
+impl<T: Scalar> Cg<T> {
+    /// Swap the graph under the same five plans (strided-rs#544): the edge lists
+    /// are overwritten in place and both run indexes are rebuilt with
+    /// `rebuild_from_dest`, so once the capacities cover the graph this allocates
+    /// nothing. Nothing is compiled; the plans are the ones built for the first
+    /// graph. The scratch was sized for `max_edges` at build time and is checked,
+    /// not grown.
+    ///
+    /// # Errors
+    ///
+    /// A run-index error, or a graph with more edges than the scratch was sized
+    /// for.
+    pub fn retopologize(&mut self, topo: &Topology) -> Result<(), String> {
+        let e = topo.num_edges();
+        let features = 8usize;
+        for (plan_scratch, need) in [
+            (self.fwd_scratch.borrow().len(), self.fwd.scratch_len(features, e)),
+            (self.vjp_x_scratch.borrow().len(), self.vjp_x.scratch_len(features, e)),
+            (self.vjp_w_scratch.borrow().len(), self.vjp_w.scratch_len(features, e)),
+            (self.vjp_y_scratch.borrow().len(), self.vjp_y.scratch_len(features, e)),
+            (self.vjp_fused_scratch.borrow().len(), self.vjp_fused.scratch_len(features, e)),
+        ] {
+            if plan_scratch < need {
+                return Err(format!("scratch holds {plan_scratch} elements, {need} needed"));
+            }
+        }
+        self.senders.clear();
+        self.senders.extend(topo.senders.iter().map(|&s| s as i32));
+        self.receivers.clear();
+        self.receivers.extend(topo.receivers.iter().map(|&r| r as i32));
+        self.senders_usize.clear();
+        self.senders_usize.extend_from_slice(&topo.senders);
+        self.receivers_usize.clear();
+        self.receivers_usize.extend_from_slice(&topo.receivers);
+        self.runs_source
+            .rebuild_from_dest(&self.senders, topo.num_nodes)
+            .map_err(|error| format!("source runs: {error}"))?;
+        self.runs_receiver
+            .rebuild_from_dest(&self.receivers, topo.num_nodes)
+            .map_err(|error| format!("receiver runs: {error}"))?;
+        self.num_nodes = topo.num_nodes;
+        self.num_edges = e;
+        Ok(())
     }
 }
 
@@ -521,6 +574,13 @@ pub fn layer1_descriptor_for_test() -> Layer1Descriptor {
 }
 
 pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
+    build_with_capacity(topo, topo.num_edges())
+}
+
+/// [`build`] with scratch (and nothing else) sized for graphs of up to `max_edges`
+/// edges, so [`Cg::retopologize`] can swap the graph without a reallocation.
+pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Result<Cg<T>, String> {
+    let max_edges = max_edges.max(topo.num_edges());
     let desc = bench_api::layer1_descriptor();
     let plan = bench_api::layer1_plan().map_err(|error| format!("llmlip plan: {error}"))?;
     let n = topo.num_nodes;
@@ -529,10 +589,10 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
     let slots = out_m_total(&desc);
     let senders: Vec<i32> = topo.senders.iter().map(|&s| s as i32).collect();
     let receivers: Vec<i32> = topo.receivers.iter().map(|&r| r as i32).collect();
-    let runs_source =
-        RunIndex::from_dest(&senders, n).map_err(|error| format!("source runs: {error}"))?;
-    let runs_receiver =
-        RunIndex::from_dest(&receivers, n).map_err(|error| format!("receiver runs: {error}"))?;
+    let runs_source = phase("from_dest_source", || RunIndex::from_dest(&senders, n))
+        .map_err(|error| format!("source runs: {error}"))?;
+    let runs_receiver = phase("from_dest_receiver", || RunIndex::from_dest(&receivers, n))
+        .map_err(|error| format!("receiver runs: {error}"))?;
 
     let x0e_dims = [n, 1, f];
     let x0e_strides = [4 * f as isize, 1, 1];
@@ -574,7 +634,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
         [IndexMode::Gather(&senders)],
         [IndexMode::Batched],
         [IndexMode::Batched],
-        [IndexMode::Scatter(&runs_receiver)],
+        [IndexMode::Scatter(TopologySlot(0))],
     ];
     let fwd_spec = Spec {
         num_batch_axes: 1,
@@ -588,7 +648,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             &fwd_indexes[4],
         ],
     };
-    let fwd = SegPolyPlan::compile(
+    let fwd = phase("compile_fwd", || SegPolyPlan::compile(
         &fwd_spec,
         &[
             Layout {
@@ -612,7 +672,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             dims: &m_dims,
             strides: &m_strides,
         }],
-    )
+    ))
     .map_err(|error| format!("fwd compile: {error}"))?;
 
     // ---- VJP wrt in1 -------------------------------------------------------
@@ -636,8 +696,8 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
         [IndexMode::Batched],
         [IndexMode::Batched],
         [IndexMode::Gather(&receivers)],
-        [IndexMode::Scatter(&runs_source)],
-        [IndexMode::Scatter(&runs_source)],
+        [IndexMode::Scatter(TopologySlot(0))],
+        [IndexMode::Scatter(TopologySlot(0))],
     ];
     let vx_spec = Spec {
         num_batch_axes: 1,
@@ -651,7 +711,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             &vx_indexes[4],
         ],
     };
-    let vjp_x = SegPolyPlan::compile(
+    let vjp_x = phase("compile_vjp_x", || SegPolyPlan::compile(
         &vx_spec,
         &[
             Layout {
@@ -677,7 +737,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
                 strides: &x1o_out_strides,
             },
         ],
-    )
+    ))
     .map_err(|error| format!("vjp-x compile: {error}"))?;
 
     // ---- VJP wrt the per-edge CG weights -----------------------------------
@@ -716,7 +776,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             &vw_indexes[4],
         ],
     };
-    let vjp_w = SegPolyPlan::compile(
+    let vjp_w = phase("compile_vjp_w", || SegPolyPlan::compile(
         &vw_spec,
         &[
             Layout {
@@ -740,7 +800,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             dims: &gw_dims,
             strides: &w_strides,
         }],
-    )
+    ))
     .map_err(|error| format!("vjp-w compile: {error}"))?;
 
     // ---- VJP wrt the spherical harmonics (a lane reduction, u = 128) -------
@@ -790,7 +850,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             &vy_indexes[4],
         ],
     };
-    let vjp_y = SegPolyPlan::compile(
+    let vjp_y = phase("compile_vjp_y", || SegPolyPlan::compile(
         &vy_spec,
         &[
             Layout {
@@ -814,7 +874,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
             dims: &gy_dims,
             strides: &gy_strides,
         }],
-    )
+    ))
     .map_err(|error| format!("vjp-y compile: {error}"))?;
 
     // ---- the fused VJP: the same six operations in one plan -----------------
@@ -856,8 +916,8 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
         &[IndexMode::Batched][..],
         &[IndexMode::Batched][..],
         &[IndexMode::Gather(&receivers)][..],
-        &[IndexMode::Scatter(&runs_source)][..],
-        &[IndexMode::Scatter(&runs_source)][..],
+        &[IndexMode::Scatter(TopologySlot(0))][..],
+        &[IndexMode::Scatter(TopologySlot(0))][..],
         &[IndexMode::Batched][..],
         &[IndexMode::Batched][..],
     ];
@@ -867,7 +927,7 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
         paths: &fused_path_list,
         indexes: &fused_indexes,
     };
-    let vjp_fused = SegPolyPlan::compile(
+    let vjp_fused = phase("compile_vjp_fused", || SegPolyPlan::compile(
         &fused_spec,
         &[
             Layout {
@@ -909,16 +969,16 @@ pub fn build<T: Scalar>(topo: &Topology) -> Result<Cg<T>, String> {
                 strides: &gy_strides,
             },
         ],
-    )
+    ))
     .map_err(|error| format!("vjp fused compile: {error}"))?;
 
     let features = 8usize;
     Ok(Cg {
-        fwd_scratch: RefCell::new(vec![T::from_f64(0.0); fwd.scratch_len(features)]),
-        vjp_x_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_x.scratch_len(features)]),
-        vjp_w_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_w.scratch_len(features)]),
-        vjp_y_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_y.scratch_len(features)]),
-        vjp_fused_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_fused.scratch_len(features)]),
+        fwd_scratch: RefCell::new(vec![T::from_f64(0.0); fwd.scratch_len(features, max_edges)]),
+        vjp_x_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_x.scratch_len(features, max_edges)]),
+        vjp_w_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_w.scratch_len(features, max_edges)]),
+        vjp_y_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_y.scratch_len(features, max_edges)]),
+        vjp_fused_scratch: RefCell::new(vec![T::from_f64(0.0); vjp_fused.scratch_len(features, max_edges)]),
         desc,
         num_nodes: n,
         num_edges: e,
@@ -1051,4 +1111,40 @@ pub fn pool(threads: usize) -> Result<Pool, String> {
         .threads(threads)
         .build()
         .map_err(|error| format!("pool: {error}"))
+}
+
+/// One timed phase of [`build`]: what the per-topology work costs (strided-rs#544).
+#[derive(Clone, Debug)]
+pub struct Phase {
+    pub name: &'static str,
+    pub ns: f64,
+    pub bytes: u64,
+    pub calls: u64,
+}
+
+thread_local! {
+    static PHASES: std::cell::RefCell<Vec<Phase>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Run `body`, record its wall time and allocations under `name`.
+fn phase<R>(name: &'static str, body: impl FnOnce() -> R) -> R {
+    crate::measure::reset_alloc();
+    let start = std::time::Instant::now();
+    let result = body();
+    let ns = start.elapsed().as_secs_f64() * 1e9;
+    let alloc = crate::measure::alloc_snapshot();
+    PHASES.with(|phases| {
+        phases.borrow_mut().push(Phase {
+            name,
+            ns,
+            bytes: alloc.bytes,
+            calls: alloc.calls,
+        })
+    });
+    result
+}
+
+/// The phases the calling thread's [`build`] calls recorded since the last take.
+pub fn take_phases() -> Vec<Phase> {
+    PHASES.with(|phases| std::mem::take(&mut *phases.borrow_mut()))
 }

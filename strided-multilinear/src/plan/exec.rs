@@ -1,25 +1,29 @@
-//! Replay of a compiled plan: the two entry points, the task kernel and the
-//! block combine.
+//! Replay of a compiled plan: the two entry points, the per-call schedule, the
+//! task kernel and the block combine.
 //!
-//! One fork level, one task list. A task owns a contiguous range of the row
-//! space of one unit, and the children partition the task list by row count, so
-//! a run holding every row spreads over the workers instead of pinning one. A
-//! unit carries one destination row per accumulating output of its group (a
-//! scattered group may write several in the one pass; a batched output is
-//! streamed row by row), and units keep destination rows disjoint, so no task
-//! writes another's slots and nothing is atomic.
+//! One fork level, one task list, derived per call from the call's topology and
+//! stored nowhere. A task owns a contiguous range of the row space of one unit,
+//! and the children partition the task list by row count. A scattered group has
+//! one task per run (its rows are `ptr[run]..ptr[run + 1]`, so the row prefix sum
+//! a split needs *is* `ptr`); a run longer than [`BLOCK_ROWS`] sums its fixed
+//! blocks left to right inside its task. A shared reduction has one task per
+//! block and combines the partials after the fork. A unit carries one destination
+//! row per accumulating output of its group (a scattered group may write several
+//! in the one pass; a batched output is streamed row by row), and units keep
+//! destination rows disjoint, so no task writes another's slots and nothing is
+//! atomic.
 
 use core::ops::Range;
 
 use strided_basic::execution::{tree_width, KernelClass, SendPtr};
-use strided_basic::{Exec, RawStridedMut, RawStridedRef, StridedError};
+use strided_basic::{Exec, RawStridedMut, RawStridedRef, RunIndex, StridedError};
 
 use crate::error::SegPolyError;
 use crate::spec::IndexMode;
 
 use super::{
-    check_gather, check_gather_length, AccOut, SegPolyElem, SegPolyPlan, TaskSlot, Unit,
-    MAX_INPUTS, MAX_OUTPUTS,
+    block_count, check_gather, check_gather_length, AccOut, SegPolyElem, SegPolyPlan, TaskSlot,
+    Unit, MAX_INPUTS, MAX_OUTPUTS,
 };
 
 /// How one input buffer finds its row for a batch point.
@@ -42,22 +46,61 @@ struct Call<'a, T> {
     out_batch: [isize; MAX_OUTPUTS],
 }
 
+/// The part of the schedule a call fixes: its batch, each group's run index and
+/// where each group's tasks start in the one task list. Plain stack arrays, so
+/// deriving it allocates nothing.
+struct Schedule<'t> {
+    batch: usize,
+    groups: usize,
+    /// Per group: the call's run index when the group is scattered.
+    runs: [Option<&'t RunIndex>; MAX_OUTPUTS],
+    /// Per group: index of its first task; `task_off[groups]` is the task count.
+    task_off: [usize; MAX_OUTPUTS + 1],
+    /// Per shared group with more than one block: its first block slot.
+    shared_base: [u32; MAX_OUTPUTS],
+    /// Block-partial slots every shared reduction of this call needs.
+    partial_slots: usize,
+}
+
+impl Schedule<'_> {
+    fn tasks(&self) -> usize {
+        self.task_off[self.groups]
+    }
+
+    /// The group owning task `index`.
+    fn group_of(&self, index: usize) -> usize {
+        let mut group = 0;
+        while group + 1 < self.groups && index >= self.task_off[group + 1] {
+            group += 1;
+        }
+        group
+    }
+}
+
 impl<T: SegPolyElem> SegPolyPlan<T> {
     /// Execute the overwriting form: every destination block is zeroed, then the
     /// contributions are added in the plan's fixed order (D2). A run with no
     /// rows writes zeros (D7).
     ///
+    /// `topologies` holds one [`RunIndex`] per scatter slot, slot `n` at position
+    /// `n`; a plan without scattered outputs takes an empty slice. The batch is
+    /// the row count the index modes and topologies agree on, and a call may
+    /// change it, every run window and every permutation without recompiling.
+    ///
     /// # Errors
     ///
     /// [`SegPolyError::Strided`] carrying
     /// [`StridedError::PlanLayoutMismatch`] when a view does not carry its
-    /// compiled extents and strides, or a scatter output's `RunIndex` does not
-    /// carry the compiled run order, [`SegPolyError::IndexOutOfRange`] when a
-    /// gather index is negative or past its buffer's batch extent (D3),
-    /// [`SegPolyError::Strided`] carrying [`StridedError::ShapeMismatch`] when a
-    /// run index describes a different topology, and
-    /// [`SegPolyError::ScratchTooSmall`] when the scratch cannot hold the block
-    /// partials plus one child's accumulators, streamed row tile and pack area.
+    /// compiled segment and lane extents and strides,
+    /// [`SegPolyError::BatchExtentMismatch`] when the batch extents of the views,
+    /// gather lists and topologies disagree, [`SegPolyError::IndexOutOfRange`]
+    /// when a gather index is negative or past its buffer's row count (D3),
+    /// [`SegPolyError::TopologyCount`], [`SegPolyError::TopologySlotMismatch`],
+    /// [`SegPolyError::TopologyRows`], [`SegPolyError::TopologyRuns`] and
+    /// [`SegPolyError::TopologyPerm`] when the topologies do not fit the plan or
+    /// the views, and [`SegPolyError::ScratchTooSmall`] when the scratch cannot
+    /// hold the block partials plus one child's accumulators, streamed row tile
+    /// and pack area.
     ///
     /// Inputs may alias one another; an output must not overlap any input or
     /// another output, which is the caller's obligation as for every plan taking
@@ -67,10 +110,11 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         outputs: &mut [RawStridedMut<'_, T>],
         inputs: &[RawStridedRef<'_, T>],
         indexes: &[&[IndexMode<'_>]],
+        topologies: &[&RunIndex],
         scratch: &mut [T],
         exec: Exec<'_>,
     ) -> Result<(), SegPolyError> {
-        self.execute(outputs, inputs, indexes, scratch, exec, true)
+        self.execute(outputs, inputs, indexes, topologies, scratch, exec, true)
     }
 
     /// Execute the accumulating form: every destination block keeps its value,
@@ -85,29 +129,33 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         outputs: &mut [RawStridedMut<'_, T>],
         inputs: &[RawStridedRef<'_, T>],
         indexes: &[&[IndexMode<'_>]],
+        topologies: &[&RunIndex],
         scratch: &mut [T],
         exec: Exec<'_>,
     ) -> Result<(), SegPolyError> {
-        self.execute(outputs, inputs, indexes, scratch, exec, false)
+        self.execute(outputs, inputs, indexes, topologies, scratch, exec, false)
     }
 
+    // The arguments are the call's own; a struct would only move the list.
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         outputs: &mut [RawStridedMut<'_, T>],
         inputs: &[RawStridedRef<'_, T>],
         indexes: &[&[IndexMode<'_>]],
+        topologies: &[&RunIndex],
         scratch: &mut [T],
         exec: Exec<'_>,
         into: bool,
     ) -> Result<(), SegPolyError> {
-        self.check_call(outputs, inputs, indexes)?;
-        if self.tasks.is_empty() || self.tile_elems == 0 {
+        let sched = self.check_call(outputs, inputs, indexes, topologies)?;
+        if sched.tasks() == 0 || self.tile_elems == 0 {
             return Ok(());
         }
         // The block partials must all exist at once; the child regions can be
         // capped by what the caller supplied.
-        let partials = self.block_slots.saturating_mul(self.acc_stride);
-        let child_elems = self.child_elems();
+        let partials = sched.partial_slots.saturating_mul(self.acc_stride);
+        let child_elems = self.child_elems(sched.batch);
         let floor = partials.saturating_add(child_elems);
         if scratch.len() < floor {
             return Err(SegPolyError::ScratchTooSmall {
@@ -117,21 +165,21 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         }
         let call = self.call(outputs, inputs, indexes);
         let child_tiles = (scratch.len() - partials) / child_elems;
-        let width = tree_width(&exec, KernelClass::Map, self.macs)
+        let width = tree_width(&exec, KernelClass::Map, self.macs(sched.batch))
             .get()
             .min(child_tiles)
-            .min(self.tasks.len())
+            .min(sched.tasks())
             .max(1);
         let scratch_ptr = SendPtr(scratch.as_mut_ptr());
         if width <= 1 || exec.is_serial() {
-            self.run_range(&call, 0..self.tasks.len(), 0, scratch_ptr, into);
+            self.run_range(&call, &sched, 0..sched.tasks(), 0, scratch_ptr, into);
         } else {
             exec.fork(width, |child, _token| {
-                let range = self.task_range(child, width);
-                self.run_range(&call, range, child, scratch_ptr, into);
+                let range = self.task_range(&sched, child, width);
+                self.run_range(&call, &sched, range, child, scratch_ptr, into);
             });
         }
-        self.combine(&call, scratch);
+        self.combine(&call, &sched, scratch);
         Ok(())
     }
 
@@ -171,37 +219,70 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         call
     }
 
-    /// Validate the call's views and topology against the compiled plan.
-    fn check_call(
+    /// Validate the call's views and topologies against the compiled plan and
+    /// derive its schedule. O(buffers + slots) plus the O(batch) gather range
+    /// check; nothing is allocated.
+    fn check_call<'t>(
         &self,
         outputs: &[RawStridedMut<'_, T>],
         inputs: &[RawStridedRef<'_, T>],
         indexes: &[&[IndexMode<'_>]],
-    ) -> Result<(), SegPolyError> {
-        if inputs.len() != self.num_inputs || outputs.len() + inputs.len() != self.dims.len() {
+        topologies: &[&'t RunIndex],
+    ) -> Result<Schedule<'t>, SegPolyError> {
+        let buffers = self.dims.len();
+        if inputs.len() != self.num_inputs || outputs.len() + inputs.len() != buffers {
             return Err(SegPolyError::BufferModeCount {
                 buffer: inputs.len() + outputs.len(),
-                modes: self.dims.len(),
+                modes: buffers,
                 axes: 1,
             });
         }
+        // Segment and lane extents and every stride are compiled; the batch
+        // extent is checked against the modes below.
         for (buffer, (dims, strides)) in inputs
             .iter()
             .map(|view| (view.dims(), view.strides()))
             .chain(outputs.iter().map(|view| (view.dims(), view.strides())))
             .enumerate()
         {
-            if dims != self.dims[buffer].as_slice() || strides != self.strides[buffer].as_slice() {
+            if dims.len() != 3
+                || dims[1..] != self.dims[buffer][1..]
+                || strides != self.strides[buffer].as_slice()
+            {
                 return Err(StridedError::PlanLayoutMismatch.into());
             }
         }
-        if indexes.len() != self.dims.len() {
+        // Destination rows are owned by one task each, so an aliasing output
+        // layout is a data race. The batch extent changed since compile, and
+        // injectivity depends on it.
+        for view in outputs {
+            if !strided_basic::execution::is_injective_layout(view.dims(), view.strides()) {
+                return Err(StridedError::NonInjectiveOutputLayout.into());
+            }
+        }
+        if indexes.len() != buffers {
             return Err(SegPolyError::BufferModeCount {
                 buffer: indexes.len(),
-                modes: self.dims.len(),
+                modes: buffers,
                 axes: 1,
             });
         }
+        if topologies.len() != self.num_slots {
+            return Err(SegPolyError::TopologyCount {
+                got: topologies.len(),
+                slots: self.num_slots,
+            });
+        }
+        let view_rows = |buffer: usize| {
+            if buffer < self.num_inputs {
+                inputs[buffer].dims()[0]
+            } else {
+                outputs[buffer - self.num_inputs].dims()[0]
+            }
+        };
+        // The batch the modes imply: `Shared` and a length of one broadcast, every
+        // other extent must agree.
+        let mut batch = 1usize;
         for (buffer, modes) in indexes.iter().enumerate() {
             if modes.len() != 1 {
                 return Err(SegPolyError::BufferModeCount {
@@ -215,81 +296,277 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             if modes[0].kind() != self.mode_kinds[buffer] {
                 return Err(SegPolyError::IndexModeNotAllowed { buffer });
             }
+            let extent = match &modes[0] {
+                IndexMode::Batched => view_rows(buffer),
+                IndexMode::Shared => 1,
+                IndexMode::Gather(index) => index.len(),
+                IndexMode::Gather64(index) => index.len(),
+                IndexMode::Scatter(slot) => {
+                    let compiled = self.groups[self.out_group[buffer - self.num_inputs]]
+                        .slot
+                        .unwrap_or(u32::MAX);
+                    if slot.0 != compiled {
+                        return Err(SegPolyError::TopologySlotMismatch {
+                            buffer,
+                            got: slot.0,
+                            compiled,
+                        });
+                    }
+                    topologies[slot.0 as usize]
+                        .ptr()
+                        .last()
+                        .copied()
+                        .unwrap_or(0)
+                }
+            };
+            if extent != 1 && extent != batch {
+                if batch != 1 {
+                    return Err(SegPolyError::BatchExtentMismatch {
+                        buffer,
+                        extent,
+                        batch,
+                    });
+                }
+                batch = extent;
+            }
+        }
+        for (buffer, modes) in indexes.iter().enumerate() {
             match &modes[0] {
-                IndexMode::Batched | IndexMode::Shared => {}
+                IndexMode::Shared => {
+                    if view_rows(buffer) != 1 {
+                        return Err(SegPolyError::BatchExtentMismatch {
+                            buffer,
+                            extent: view_rows(buffer),
+                            batch: 1,
+                        });
+                    }
+                }
+                IndexMode::Batched => {
+                    if view_rows(buffer) != batch {
+                        return Err(SegPolyError::BatchExtentMismatch {
+                            buffer,
+                            extent: view_rows(buffer),
+                            batch,
+                        });
+                    }
+                }
+                // A gather maps one batch point to one row, so its length is the
+                // batch; its indices are bounded by the view's own row count.
                 IndexMode::Gather(index) => {
-                    check_gather_length(buffer, index.len(), self.batch)?;
-                    check_gather(buffer, index, self.dims[buffer][0])?;
+                    check_gather_length(buffer, index.len(), batch)?;
+                    check_gather(buffer, index, view_rows(buffer))?;
                 }
                 IndexMode::Gather64(index) => {
-                    check_gather_length(buffer, index.len(), self.batch)?;
-                    check_gather(buffer, index, self.dims[buffer][0])?;
+                    check_gather_length(buffer, index.len(), batch)?;
+                    check_gather(buffer, index, view_rows(buffer))?;
                 }
-                IndexMode::Scatter(runs) => {
-                    let dense = buffer - self.num_inputs;
-                    if runs.ptr().len().saturating_sub(1) != self.out_rows[dense] {
-                        return Err(StridedError::ShapeMismatch(
-                            vec![runs.ptr().len() - 1],
-                            vec![self.out_rows[dense]],
-                        )
-                        .into());
+                IndexMode::Scatter(slot) => {
+                    let runs = topologies[slot.0 as usize];
+                    let rows = runs.ptr().last().copied().unwrap_or(0);
+                    if rows != batch {
+                        return Err(SegPolyError::TopologyRows {
+                            slot: slot.0,
+                            rows,
+                            batch,
+                        });
                     }
-                    for (run, unit) in self
-                        .units
-                        .iter()
-                        .filter(|unit| unit.group == self.out_group[dense])
-                        .enumerate()
-                    {
-                        if runs.ptr()[run] != unit.rows.start
-                            || runs.ptr()[run + 1] != unit.rows.end
-                        {
-                            return Err(StridedError::ShapeMismatch(
-                                vec![runs.ptr()[run], runs.ptr()[run + 1]],
-                                vec![unit.rows.start, unit.rows.end],
-                            )
-                            .into());
+                    if let Some(perm) = runs.perm() {
+                        if perm.len() != rows {
+                            return Err(SegPolyError::TopologyPerm {
+                                slot: slot.0,
+                                len: perm.len(),
+                                rows,
+                            });
                         }
                     }
-                    // The plan's traversal follows the compiled run order: a call
-                    // with the same windows in a different order is not the
-                    // topology the plan was compiled against.
-                    let group = &self.groups[self.out_group[dense]];
-                    if group.perm.as_deref() != runs.perm() {
-                        return Err(StridedError::PlanLayoutMismatch.into());
+                    // The view's rows axis *is* the run axis: the executor writes
+                    // row `run` of the view.
+                    let count = runs.ptr().len().saturating_sub(1);
+                    if view_rows(buffer) != count {
+                        return Err(SegPolyError::TopologyRuns {
+                            buffer,
+                            slot: slot.0,
+                            extent: view_rows(buffer),
+                            runs: count,
+                        });
                     }
                 }
             }
         }
-        Ok(())
+
+        // The schedule: where each group's tasks start, and which block slots the
+        // shared reductions use.
+        let mut sched = Schedule {
+            batch,
+            groups: self.groups.len(),
+            runs: [None; MAX_OUTPUTS],
+            task_off: [0; MAX_OUTPUTS + 1],
+            shared_base: [0; MAX_OUTPUTS],
+            partial_slots: 0,
+        };
+        let mut cursor = 0usize;
+        for (index, group) in self.groups.iter().enumerate() {
+            let tasks = match group.slot {
+                Some(slot) => {
+                    let runs = topologies[slot as usize];
+                    sched.runs[index] = Some(runs);
+                    runs.ptr().len().saturating_sub(1)
+                }
+                None if group.acc.is_empty() => batch,
+                None => {
+                    let blocks = block_count(batch, self.block_rows);
+                    if blocks > 1 {
+                        sched.shared_base[index] =
+                            u32::try_from(cursor).map_err(|_| StridedError::OffsetOverflow)?;
+                        cursor = cursor
+                            .checked_add(blocks)
+                            .ok_or(StridedError::OffsetOverflow)?;
+                    }
+                    blocks
+                }
+            };
+            sched.task_off[index + 1] = sched.task_off[index]
+                .checked_add(tasks)
+                .ok_or(StridedError::OffsetOverflow)?;
+        }
+        u32::try_from(cursor).map_err(|_| StridedError::OffsetOverflow)?;
+        sched.partial_slots = cursor;
+        Ok(sched)
+    }
+
+    /// Rows before the start of task `local` of `group`, within the group: the
+    /// run offsets for a scattered group (the row prefix sum is `ptr` itself), the
+    /// task index for a batched-only group, the block start for a shared one.
+    fn rows_before(&self, sched: &Schedule<'_>, group: usize, local: usize) -> usize {
+        match (self.groups[group].slot, self.groups[group].acc.is_empty()) {
+            (Some(_), _) => sched.runs[group].map_or(0, |runs| runs.ptr()[local]),
+            (None, true) => local,
+            (None, false) => local.saturating_mul(self.block_rows).min(sched.batch),
+        }
+    }
+
+    /// Row prefix sum over the whole task list at virtual index `index` in
+    /// `0..=tasks`: every group walks the same `batch` rows, so group `g`
+    /// contributes `g * batch` before its own offsets.
+    fn rows_at(&self, sched: &Schedule<'_>, index: usize) -> usize {
+        let group = sched.group_of(index);
+        group
+            .saturating_mul(sched.batch)
+            .saturating_add(self.rows_before(sched, group, index - sched.task_off[group]))
     }
 
     /// The tasks of one child: a contiguous range, balanced by row count.
-    fn task_range(&self, child: usize, width: usize) -> Range<usize> {
-        let total = self.tasks.len();
-        let start = self.task_boundary(child, width, total);
-        let end = self.task_boundary(child + 1, width, total);
+    fn task_range(&self, sched: &Schedule<'_>, child: usize, width: usize) -> Range<usize> {
+        let total = sched.tasks();
+        let start = self.task_boundary(sched, child, width, total);
+        let end = self.task_boundary(sched, child + 1, width, total);
         start..end
     }
 
-    fn task_boundary(&self, index: usize, width: usize, total: usize) -> usize {
+    fn task_boundary(
+        &self,
+        sched: &Schedule<'_>,
+        index: usize,
+        width: usize,
+        total: usize,
+    ) -> usize {
         if index == 0 {
             return 0;
         }
         if index >= width {
             return total;
         }
-        let rows = self.cum_rows[total];
+        let rows = sched.groups.saturating_mul(sched.batch);
         let target = (rows as u128 * index as u128 / width as u128) as usize;
-        // Strictly below: a task that starts exactly at the target belongs to
-        // the next child, or a balanced split would hand every task to the first.
-        self.cum_rows
-            .partition_point(|&before| before < target)
-            .min(total)
+        // The first task starting at or after the target, strictly below: a task
+        // that starts exactly at the target belongs to the next child, or a
+        // balanced split would hand every task to the first. A binary search over
+        // the virtual prefix sums (`partition_point` on `ptr` within a group), so
+        // nothing is stored.
+        let (mut low, mut high) = (0usize, total + 1);
+        while low < high {
+            let middle = low + (high - low) / 2;
+            if self.rows_at(sched, middle) < target {
+                low = middle + 1;
+            } else {
+                high = middle;
+            }
+        }
+        low.min(total)
+    }
+
+    /// Task `index` of the call: its unit, the rows of the unit it sums, and where
+    /// it accumulates.
+    fn task(&self, sched: &Schedule<'_>, index: usize) -> (Unit, Range<usize>, TaskSlot) {
+        let group_index = sched.group_of(index);
+        let local = index - sched.task_off[group_index];
+        let group = &self.groups[group_index];
+        let all_direct = group.acc.iter().all(|acc| self.out_direct[acc.out]);
+        let single_slot = if all_direct {
+            TaskSlot::Direct
+        } else {
+            TaskSlot::Child
+        };
+        match (group.slot, group.acc.is_empty()) {
+            // One run: one task. A run longer than a block sums its blocks inside
+            // the task (`run_task`), so the combine order is the one a split
+            // across workers used to produce.
+            (Some(_), _) => {
+                let ptr = sched.runs[group_index].map_or(&[][..], |runs| runs.ptr());
+                let rows = ptr[local]..ptr[local + 1];
+                let count = rows.len();
+                let blocks = block_count(count, self.block_rows);
+                let slot = if blocks == 1 {
+                    single_slot
+                } else {
+                    TaskSlot::Child
+                };
+                let unit = Unit {
+                    group: group_index,
+                    dest_row: local,
+                    rows,
+                    blocks,
+                    slot_base: 0,
+                };
+                (unit, 0..count, slot)
+            }
+            // Batched outputs only: one row per task.
+            (None, true) => {
+                let unit = Unit {
+                    group: group_index,
+                    dest_row: local,
+                    rows: local..local + 1,
+                    blocks: 1,
+                    slot_base: 0,
+                };
+                (unit, 0..1, single_slot)
+            }
+            // A shared reduction: one task per block, partials combined later.
+            (None, false) => {
+                let blocks = block_count(sched.batch, self.block_rows);
+                let slot_base = sched.shared_base[group_index];
+                let unit = Unit {
+                    group: group_index,
+                    dest_row: 0,
+                    rows: 0..sched.batch,
+                    blocks,
+                    slot_base,
+                };
+                if blocks == 1 {
+                    return (unit, 0..sched.batch, single_slot);
+                }
+                let start = local * self.block_rows;
+                let end = (start + self.block_rows).min(sched.batch);
+                // `local < blocks <= u32` was checked with the schedule.
+                (unit, start..end, TaskSlot::Block(slot_base + local as u32))
+            }
+        }
     }
 
     fn run_range(
         &self,
         call: &Call<'_, T>,
+        sched: &Schedule<'_>,
         tasks: Range<usize>,
         child: usize,
         scratch: SendPtr<T>,
@@ -297,7 +574,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
     ) {
         for index in tasks {
             // SAFETY: the child owns its own tile, and the task carries its slot.
-            unsafe { self.run_task(call, index, child, scratch, into) };
+            unsafe { self.run_task(call, sched, index, child, scratch, into) };
         }
     }
 
@@ -305,29 +582,31 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
     ///
     /// # Safety
     ///
-    /// `check_call` matched every view to the compiled layouts; the scratch holds
-    /// `block_slots * acc_stride` block partials followed by at least one child
-    /// region of `child_elems()` elements -- the floor `execute` checks and
-    /// returns [`SegPolyError::ScratchTooSmall`] below -- and `child` is below
-    /// the number of children; every destination row this task writes belongs to
-    /// this task alone.
+    /// `check_call` matched every view and topology to the plan and derived
+    /// `sched`; the scratch holds `partial_slots * acc_stride` block partials
+    /// followed by at least one child region of `child_elems(batch)` elements --
+    /// the floor `execute` checks and returns [`SegPolyError::ScratchTooSmall`]
+    /// below -- and `child` is below the number of children; every destination row
+    /// this task writes belongs to this task alone.
     unsafe fn run_task(
         &self,
         call: &Call<'_, T>,
+        sched: &Schedule<'_>,
         index: usize,
         child: usize,
         scratch: SendPtr<T>,
         into: bool,
     ) {
-        let task = &self.tasks[index];
-        let unit = &self.units[task.unit as usize];
+        let (unit, rows, slot) = self.task(sched, index);
         let group = &self.groups[unit.group];
+        let part_elems = self.part_elems(sched.batch);
         let child_base = unsafe {
             scratch
                 .as_ptr()
-                .add(self.block_slots * self.acc_stride + child * self.child_elems())
+                .add(sched.partial_slots * self.acc_stride + child * self.child_elems(sched.batch))
         };
-        let row_base = unsafe { child_base.add(self.acc_stride) };
+        let part_base = unsafe { child_base.add(self.acc_stride) };
+        let row_base = unsafe { part_base.add(part_elems) };
         let pack_base = unsafe { row_base.add(self.row_elems) };
         // Seed the accumulating outputs once per task: `into` starts every block
         // at zero, `acc` continues from the destination. Only block zero of a
@@ -335,7 +614,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         // partials are contributions and start at zero.
         for acc_out in &group.acc {
             let Some((ptr, len)) =
-                (unsafe { self.acc_slot(call, unit, task.slot, acc_out, child_base, scratch) })
+                (unsafe { self.acc_slot(call, &unit, slot, acc_out, child_base, scratch) })
             else {
                 continue;
             };
@@ -347,96 +626,90 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                     acc,
                     acc_out.out,
                     unit.dest_row,
-                    task.slot,
+                    slot,
                     unit.slot_base,
                     into,
                 )
             };
         }
 
-        let mut rows = [0isize; MAX_INPUTS];
-        for row in task.rows.clone() {
-            let space = unit.rows.start + row;
-            // SAFETY: `check_call` matched the run topology, so `space` is a row
-            // of the group's compiled run permutation when there is one.
-            let point = match &group.perm {
-                Some(perm) => unsafe { *perm.get_unchecked(space) },
-                None => space,
-            };
-            for (slot, (mode, stride)) in rows
-                .iter_mut()
-                .zip(call.in_idx.iter().zip(call.in_batch.iter()))
-                .take(call.nin)
-            {
-                let row = match *mode {
-                    RowIdx::Batched => point as isize,
-                    RowIdx::Shared => 0,
-                    // SAFETY: index ranges are validated before the fork, so
-                    // every read below the index length is in bounds.
-                    RowIdx::I32(index) => (unsafe { *index.get_unchecked(point) }) as isize,
-                    RowIdx::I64(index) => (unsafe { *index.get_unchecked(point) }) as isize,
-                };
-                *slot = row * *stride;
-            }
-            for acc_out in &group.acc {
-                let Some((ptr, len)) =
-                    (unsafe { self.acc_slot(call, unit, task.slot, acc_out, child_base, scratch) })
-                else {
-                    continue;
-                };
-                // SAFETY: the slot belongs to this task; `rows` was resolved for
-                // this batch point above.
-                let acc = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
-                unsafe { self.accumulate_output(call, acc_out.out, acc, &rows, pack_base) };
-            }
-            for &dense in &group.stream {
-                let buffer = self.num_inputs + dense;
-                let len = self.dims[buffer][1].saturating_mul(self.u);
-                // An empty output has nothing to write, and its base pointer is a
-                // dangling empty view's, so it must not be offset at all.
-                if len == 0 {
-                    continue;
-                }
-                let dest_base = unsafe {
-                    call.out_base[dense]
-                        .as_ptr()
-                        .offset(point as isize * call.out_batch[dense])
-                };
-                // A contiguous row is its own accumulator; otherwise the child's
-                // row tile carries it for this batch point and is written back.
-                let direct = self.out_direct[dense];
-                let acc_ptr = if direct { dest_base } else { row_base };
-                // SAFETY: a direct row is `len` elements of the destination; the
-                // row tile holds `row_elems >= len` and belongs to this child.
-                let acc = unsafe { core::slice::from_raw_parts_mut(acc_ptr, len) };
-                let slot = if direct {
-                    TaskSlot::Direct
-                } else {
-                    TaskSlot::Child
-                };
-                unsafe { self.seed_block(call, acc, dense, point, slot, 0, into) };
-                unsafe { self.accumulate_output(call, dense, acc, &rows, pack_base) };
-                if !direct {
-                    // SAFETY: the destination row is disjoint from every other
-                    // task's; the accumulator was written above.
+        // A scattered run longer than a block: the same fixed blocks and the same
+        // left-to-right combine the block partials of a split run had. Block zero
+        // accumulates into the seeded tile; each later block accumulates into a
+        // zeroed partial tile that is added afterwards.
+        if group.slot.is_some() && unit.blocks > 1 {
+            for block in 0..unit.blocks {
+                let start = block * self.block_rows;
+                let end = (start + self.block_rows).min(rows.end);
+                if block == 0 {
                     unsafe {
-                        write_block(
-                            dest_base,
-                            self.strides[buffer][1],
-                            self.strides[buffer][2],
-                            self.dims[buffer][1],
-                            self.u,
-                            self.block_layout(dense),
-                            acc,
+                        self.sum_rows(
+                            call,
+                            sched,
+                            &unit,
+                            start..end,
+                            slot,
+                            child_base,
+                            scratch,
+                            row_base,
+                            pack_base,
+                            into,
                         )
                     };
+                    continue;
+                }
+                for acc_out in &group.acc {
+                    let Some((ptr, len)) = (unsafe {
+                        self.acc_slot(call, &unit, TaskSlot::Child, acc_out, part_base, scratch)
+                    }) else {
+                        continue;
+                    };
+                    // SAFETY: the partial tile holds `len` elements for this output.
+                    unsafe { core::slice::from_raw_parts_mut(ptr, len) }.fill(T::zero());
+                }
+                unsafe {
+                    self.sum_rows(
+                        call,
+                        sched,
+                        &unit,
+                        start..end,
+                        TaskSlot::Child,
+                        part_base,
+                        scratch,
+                        row_base,
+                        pack_base,
+                        into,
+                    )
+                };
+                for acc_out in &group.acc {
+                    let (Some((acc_ptr, len)), Some((part_ptr, _))) = (
+                        unsafe { self.acc_slot(call, &unit, slot, acc_out, child_base, scratch) },
+                        unsafe {
+                            self.acc_slot(call, &unit, TaskSlot::Child, acc_out, part_base, scratch)
+                        },
+                    ) else {
+                        continue;
+                    };
+                    // SAFETY: two disjoint tiles of this child, `len` elements each.
+                    let acc = unsafe { core::slice::from_raw_parts_mut(acc_ptr, len) };
+                    let part = unsafe { core::slice::from_raw_parts(part_ptr, len) };
+                    for (dst, &value) in acc.iter_mut().zip(part.iter()) {
+                        *dst = *dst + value;
+                    }
                 }
             }
+        } else {
+            unsafe {
+                self.sum_rows(
+                    call, sched, &unit, rows, slot, child_base, scratch, row_base, pack_base, into,
+                )
+            };
         }
-        if task.slot == TaskSlot::Child {
+
+        if slot == TaskSlot::Child {
             for acc_out in &group.acc {
                 let Some((ptr, len)) =
-                    (unsafe { self.acc_slot(call, unit, task.slot, acc_out, child_base, scratch) })
+                    (unsafe { self.acc_slot(call, &unit, slot, acc_out, child_base, scratch) })
                 else {
                     continue;
                 };
@@ -459,6 +732,115 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                         core::slice::from_raw_parts(ptr, len),
                     )
                 };
+            }
+        }
+    }
+
+    /// Add `rows` of the unit's row space into the accumulators at `base` (the
+    /// slot `slot` names), and stream the group's batched outputs.
+    ///
+    /// # Safety
+    ///
+    /// As [`run_task`](Self::run_task); `base` is a tile of this child (or the
+    /// call's block-partial region when `slot` is a block slot).
+    // The parameters are the task's own live values; a struct would only move the
+    // same list one line up the call.
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn sum_rows(
+        &self,
+        call: &Call<'_, T>,
+        sched: &Schedule<'_>,
+        unit: &Unit,
+        rows: Range<usize>,
+        slot: TaskSlot,
+        base: *mut T,
+        scratch: SendPtr<T>,
+        row_base: *mut T,
+        pack_base: *mut T,
+        into: bool,
+    ) {
+        let group = &self.groups[unit.group];
+        // The group's run permutation for this call: a scattered group's traversal
+        // order. `RunIndex` guarantees it is a permutation of `0..rows`, and
+        // `check_call` matched its length to the batch.
+        let perm = sched.runs[unit.group].and_then(|runs| runs.perm());
+        let mut input_rows = [0isize; MAX_INPUTS];
+        for row in rows {
+            let space = unit.rows.start + row;
+            // SAFETY: `check_call` matched the run topology, so `space` is a row
+            // of the group's run permutation when there is one.
+            let point = match perm {
+                Some(perm) => unsafe { *perm.get_unchecked(space) },
+                None => space,
+            };
+            for (slot_row, (mode, stride)) in input_rows
+                .iter_mut()
+                .zip(call.in_idx.iter().zip(call.in_batch.iter()))
+                .take(call.nin)
+            {
+                let row = match *mode {
+                    RowIdx::Batched => point as isize,
+                    RowIdx::Shared => 0,
+                    // SAFETY: index ranges are validated before the fork, so
+                    // every read below the index length is in bounds.
+                    RowIdx::I32(index) => (unsafe { *index.get_unchecked(point) }) as isize,
+                    RowIdx::I64(index) => (unsafe { *index.get_unchecked(point) }) as isize,
+                };
+                *slot_row = row * *stride;
+            }
+            for acc_out in &group.acc {
+                let Some((ptr, len)) =
+                    (unsafe { self.acc_slot(call, unit, slot, acc_out, base, scratch) })
+                else {
+                    continue;
+                };
+                // SAFETY: the slot belongs to this task; `input_rows` was resolved
+                // for this batch point above.
+                let acc = unsafe { core::slice::from_raw_parts_mut(ptr, len) };
+                unsafe { self.accumulate_output(call, acc_out.out, acc, &input_rows, pack_base) };
+            }
+            for &dense in &group.stream {
+                let buffer = self.num_inputs + dense;
+                let len = self.dims[buffer][1].saturating_mul(self.u);
+                // An empty output has nothing to write, and its base pointer is a
+                // dangling empty view's, so it must not be offset at all.
+                if len == 0 {
+                    continue;
+                }
+                let dest_base = unsafe {
+                    call.out_base[dense]
+                        .as_ptr()
+                        .offset(point as isize * call.out_batch[dense])
+                };
+                // A contiguous row is its own accumulator; otherwise the child's
+                // row tile carries it for this batch point and is written back.
+                let direct = self.out_direct[dense];
+                let acc_ptr = if direct { dest_base } else { row_base };
+                // SAFETY: a direct row is `len` elements of the destination; the
+                // row tile holds `row_elems >= len` and belongs to this child.
+                let acc = unsafe { core::slice::from_raw_parts_mut(acc_ptr, len) };
+                let stream_slot = if direct {
+                    TaskSlot::Direct
+                } else {
+                    TaskSlot::Child
+                };
+                unsafe { self.seed_block(call, acc, dense, point, stream_slot, 0, into) };
+                unsafe { self.accumulate_output(call, dense, acc, &input_rows, pack_base) };
+                if !direct {
+                    // SAFETY: the destination row is disjoint from every other
+                    // task's; the accumulator was written above.
+                    unsafe {
+                        write_block(
+                            dest_base,
+                            self.strides[buffer][1],
+                            self.strides[buffer][2],
+                            self.dims[buffer][1],
+                            self.u,
+                            self.block_layout(dense),
+                            acc,
+                        )
+                    };
+                }
             }
         }
     }
@@ -697,17 +1079,21 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         }
     }
 
-    /// Combine the block partials of every multi-block unit, left to right, and
-    /// write each accumulating output out.
+    /// Combine the block partials of every shared reduction over more than one
+    /// block, left to right, and write each accumulating output out.
     ///
     /// Sequential on the calling thread: it runs after the fork joins, and the
-    /// work is one add per partial element, which no pool primitive indexes.
-    fn combine(&self, call: &Call<'_, T>, scratch: &mut [T]) {
-        for unit in &self.units {
-            if unit.blocks <= 1 {
+    /// work is one add per partial element, which no pool primitive indexes. A
+    /// scattered run sums its own blocks inside its task and needs no combine.
+    fn combine(&self, call: &Call<'_, T>, sched: &Schedule<'_>, scratch: &mut [T]) {
+        for (group_index, group) in self.groups.iter().enumerate() {
+            if group.slot.is_some() || group.acc.is_empty() {
                 continue;
             }
-            let group = &self.groups[unit.group];
+            let blocks = block_count(sched.batch, self.block_rows);
+            if blocks <= 1 {
+                continue;
+            }
             for acc_out in &group.acc {
                 let dense = acc_out.out;
                 let buffer = self.num_inputs + dense;
@@ -716,21 +1102,18 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 if len == 0 {
                     continue;
                 }
-                let slot_base = unit.slot_base as usize * self.acc_stride;
+                let slot_base = sched.shared_base[group_index] as usize * self.acc_stride;
                 let (head, tail) = scratch.split_at_mut(slot_base + self.acc_stride);
                 let acc = &mut head[slot_base + acc_out.offset..slot_base + acc_out.offset + len];
-                for block in 1..unit.blocks {
+                for block in 1..blocks {
                     let other = (block - 1) * self.acc_stride + acc_out.offset;
                     for (slot, &value) in acc.iter_mut().zip(tail[other..other + len].iter()) {
                         *slot = *slot + value;
                     }
                 }
-                let dest_base = unsafe {
-                    call.out_base[dense]
-                        .as_ptr()
-                        .offset(unit.dest_row as isize * call.out_batch[dense])
-                };
-                // SAFETY: the destination block belongs to this unit alone.
+                let dest_base = call.out_base[dense].as_ptr();
+                // SAFETY: the destination block (row 0 of a shared output) belongs
+                // to this reduction alone.
                 unsafe {
                     write_block(
                         dest_base,

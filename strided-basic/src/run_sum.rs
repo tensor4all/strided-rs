@@ -73,7 +73,11 @@ use crate::{Exec, RawStridedMut, RawStridedRef, Result, StridedError};
 #[derive(Debug, Clone)]
 pub struct RunIndex {
     ptr: Vec<usize>,
-    perm: Option<Vec<usize>>,
+    /// The row permutation's storage. Meaningful only while `permuted`; kept
+    /// (cleared, not freed) when the rows are grouped so that
+    /// [`rebuild_from_dest`](Self::rebuild_from_dest) can reuse its capacity.
+    perm: Vec<usize>,
+    permuted: bool,
 }
 
 impl RunIndex {
@@ -110,7 +114,11 @@ impl RunIndex {
             ptr.push(grouped);
         }
         if is_grouped(dest) {
-            return Ok(Self { ptr, perm: None });
+            return Ok(Self {
+                ptr,
+                perm: Vec::new(),
+                permuted: false,
+            });
         }
 
         let mut cursor = counts;
@@ -129,8 +137,60 @@ impl RunIndex {
         }
         Ok(Self {
             ptr,
-            perm: Some(perm),
+            perm,
+            permuted: true,
         })
+    }
+
+    /// Regroup `dest` into this index, reusing its `ptr` and `perm` storage.
+    ///
+    /// The result is exactly [`from_dest`](Self::from_dest)`(dest, num_runs)`:
+    /// the same offsets and the same stable permutation (or the identity when
+    /// `dest` is non-decreasing). Once the capacities of a previous build cover
+    /// `num_runs + 1` offsets and `dest.len()` permutation entries this
+    /// allocates nothing, so a caller whose graph changes on every evaluation
+    /// pays no heap traffic per topology. A larger graph grows the storage once.
+    ///
+    /// # Errors
+    ///
+    /// As [`from_dest`](Self::from_dest). On error `self` is unchanged.
+    pub fn rebuild_from_dest<I: GatherIndex>(&mut self, dest: &[I], num_runs: usize) -> Result<()> {
+        if num_runs > isize::MAX as usize / core::mem::size_of::<usize>() {
+            return Err(StridedError::OffsetOverflow);
+        }
+        // Validate before touching `self`, so an error leaves it usable.
+        for &index in dest {
+            run_of(index, num_runs)?;
+        }
+        // The counts live in `ptr[1..]`; the prefix sum then turns `ptr` into the
+        // offsets in place.
+        self.ptr.clear();
+        self.ptr.resize(num_runs + 1, 0);
+        for &index in dest {
+            self.ptr[run_of(index, num_runs)? + 1] += 1;
+        }
+        for run in 0..num_runs {
+            self.ptr[run + 1] += self.ptr[run];
+        }
+        self.perm.clear();
+        if is_grouped(dest) {
+            self.permuted = false;
+            return Ok(());
+        }
+        // `ptr[run]` is the placement cursor of `run`; afterwards it holds the end
+        // of `run`, i.e. the next run's start, and one shift restores the offsets.
+        self.perm.resize(dest.len(), 0);
+        for (row, &index) in dest.iter().enumerate() {
+            let run = run_of(index, num_runs)?;
+            self.perm[self.ptr[run]] = row;
+            self.ptr[run] += 1;
+        }
+        for run in (1..=num_runs).rev() {
+            self.ptr[run] = self.ptr[run - 1];
+        }
+        self.ptr[0] = 0;
+        self.permuted = true;
+        Ok(())
     }
 
     /// Take rows a caller has already grouped.
@@ -148,7 +208,11 @@ impl RunIndex {
         if ptr.first() != Some(&0) || ptr.windows(2).any(|pair| pair[0] > pair[1]) {
             return Err(StridedError::InvalidRunIndex);
         }
-        Ok(Self { ptr, perm: None })
+        Ok(Self {
+            ptr,
+            perm: Vec::new(),
+            permuted: false,
+        })
     }
 
     /// The CSR offsets: `runs + 1` non-decreasing entries starting at zero.
@@ -158,7 +222,7 @@ impl RunIndex {
 
     /// The row permutation, or `None` when the rows are already in run order.
     pub fn perm(&self) -> Option<&[usize]> {
-        self.perm.as_deref()
+        self.permuted.then_some(self.perm.as_slice())
     }
 
     fn rows(&self) -> usize {

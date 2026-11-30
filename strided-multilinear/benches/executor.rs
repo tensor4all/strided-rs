@@ -24,7 +24,7 @@ use std::hint::black_box;
 use std::time::{Duration, Instant};
 
 use strided_basic::{Exec, Pool, RawStridedMut, RawStridedRef, RunIndex, RunSumPlan};
-use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyPlan, Spec};
+use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyPlan, Spec, TopologySlot};
 
 /// Wall time one sample aims for, so every row is measured over the same span.
 const SAMPLE_TARGET: Duration = Duration::from_millis(20);
@@ -128,7 +128,7 @@ fn row(shape: Shape, pool: &Pool) {
     }];
     let gather_mode = [IndexMode::Gather(&gathers)];
     let batched_mode = [IndexMode::Batched];
-    let scatter_mode = [IndexMode::Scatter(&runs)];
+    let scatter_mode = [IndexMode::Scatter(TopologySlot(0))];
     let indexes: [&[IndexMode<'_>]; 3] = [&gather_mode, &batched_mode, &scatter_mode];
     let spec = Spec {
         num_batch_axes: 1,
@@ -151,8 +151,8 @@ fn row(shape: Shape, pool: &Pool) {
         strides: &strides,
     }];
     let plan = SegPolyPlan::<f64>::compile(&spec, &input_layouts, &out_layouts).expect("compiles");
-    let mut scratch = vec![0.0f64; plan.scratch_len(POOL_SLOTS)];
-    let macs = plan.macs() as f64;
+    let mut scratch = vec![0.0f64; plan.scratch_len(POOL_SLOTS, shape.batch)];
+    let macs = plan.macs(shape.batch) as f64;
 
     let source_ref = RawStridedRef::new(&source, &source_dims, &strides, 0).expect("view");
     let weight_ref = RawStridedRef::new(&weight, &batch_dims, &strides, 0).expect("view");
@@ -169,6 +169,7 @@ fn row(shape: Shape, pool: &Pool) {
                     std::slice::from_mut(&mut out_view),
                     &[source_ref, weight_ref],
                     &indexes,
+                    &[&runs],
                     &mut scratch,
                     black_box(exec.reborrow()),
                 )
@@ -255,6 +256,7 @@ fn row(shape: Shape, pool: &Pool) {
             std::slice::from_mut(&mut out_view),
             &[source_ref, weight_ref],
             &indexes,
+            &[&runs],
             &mut scratch,
             Exec::serial(),
         )
