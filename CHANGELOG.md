@@ -4,7 +4,11 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-kernel`, `strided-fused`, `strided-nn`. Per-release worklogs live in
 `docs/worklogs/`.
 
-## Unreleased
+## 0.17.0 (2026-11-30) — breaking
+
+All seven crates move to 0.17.0 together (`strided-traits` 0.7.2, `strided-view` 0.8.1 and `strided-perm` 0.15.1 are
+byte-identical to their published archives and change only their version); the intra-family pins are `0.17.0`. The
+breaking change is `strided-fused` (#528, below).
 
 ### `strided-basic`: a stride-0 operand is loaded once in `map_into` / `zip_map3_into` (#533)
 
@@ -52,8 +56,7 @@ two-pass time, see the PR.
   is bit-identical to the per-element interpreter and to `strided-kernel`'s `ErasedZipOp::Subtract`. It is not lowered
   to `Negate` + `Add`, so a NaN operand keeps its sign. `bool` rejects it.
 - Breaking: `FusedOp` gains a variant (exhaustive matches must add an arm), and `FusedScalar` gains the required
-  method `fused_subtract` (external implementors must add it). The version row for `strided-fused` (proposed:
-  0.16.0 → 0.17.0) is left to the maintainer's decision on this PR.
+  method `fused_subtract` (external implementors must add it). `strided-fused` goes 0.16.0 → 0.17.0 with this release.
 - `has_vectorized_replay::<T>()` reports whether `T` has the chunked replay. Complex32/Complex64 (and integer and
   bool) plans that reach the interpreter (multi-instruction or multi-output, no static specialization) run element by
   element and are not expected to beat separate `zip_map2_into` passes. Single-instruction plans keep the ordinary
@@ -69,7 +72,7 @@ two-pass time, see the PR.
 - A vectorized complex replay is out of scope. It needs its own issue, with the acceptance criteria from #528: bitwise
   parity, `robust_complex_divide_*` kept, and fused ≤ 1.05 × unfused at 64 KiB and 16 Mi elements.
 
-## 0.16.0 / `strided-perm` 0.15.1 (unreleased) — breaking
+## 0.16.0 / `strided-perm` 0.15.1 (2026-11-24) — breaking
 
 `0.15.0` shipped on crates.io on 2026-11-17 from `e9e6abe` (the per-crate `*-v0.15.0` tags). Since then `main` has
 changed shipped files in `strided-basic`, `strided-kernel`, `strided-nn` and `strided-perm` without moving their
