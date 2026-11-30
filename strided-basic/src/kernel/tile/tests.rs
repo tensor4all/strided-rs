@@ -338,6 +338,7 @@ fn is_small_tile_matches_the_tile_shape() {
     assert!(is_small_tile(&[2, 2, 4096]));
     assert!(is_small_tile(&[4, 4, 16]));
     assert!(is_small_tile(&[1, 4, 4, 1, 4096]));
+    assert!(is_small_tile(&[2, 2, 4096, 1]));
     assert!(!is_small_tile(&[8, 8, 4096]));
     assert!(!is_small_tile(&[4, 4, 15]));
     assert!(!is_small_tile(&[4096]));

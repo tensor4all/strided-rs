@@ -307,11 +307,14 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
         || std::any::TypeId::of::<T>() == std::any::TypeId::of::<f64>();
     // Equal contiguous layouts go to the element map, whose contiguous path
     // parallelizes a large copy; the permutation engine has only a serial
-    // contiguous shortcut. Non-contiguous native-float copies use the
-    // permutation engine, serial or parallel.
+    // contiguous shortcut. Other non-contiguous native-float copies use the
+    // permutation engine, serial or parallel, except the small tile below.
     // A small tile under a long axis (the per-block transpose of
-    // strided-rs#526) also keeps the map: its tile walk moves a block per
-    // callback, while the engine plans and runs a tiny kernel per block.
+    // strided-rs#526) also keeps the map. The test is on the extents only:
+    // the tile walk applies when the ordered plan keeps the long axis
+    // outermost (the common column-major case), and where it does not, the
+    // map's generic walk still measured faster than the engine's per-block
+    // plan for these extents.
     if !native_float
         || crate::kernel::is_small_tile(dest.dims())
         || same_contiguous_layout(dest.dims(), &[dest.strides(), src.strides()]).is_some()
