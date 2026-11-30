@@ -6,6 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-basic`: a stride-0 operand is loaded once in `map_into` / `zip_map3_into` (#533)
+
+`inner_loop_map1` and `inner_loop_map3` read a broadcast (stride-0) operand on every element through a runtime-stride
+pointer walk, which could not vectorize. With a unit-stride destination they now load each stride-0 operand once, as
+`inner_loop_map2` already did; the element function still runs once per element. No API change, no planner change.
+Serial, 16,384 `f32`: `map_into` from stride 0 6.45 -> 1.63 us, `zip_map3_into` with one stride-0 operand 14.9 -> 3.3 us
+(all-compact 3.5 us). Bench: `strided-basic/benches/stride0_533.rs`.
+
 ### `strided-nn`: strided softmax block width follows the thread budget (#537)
 
 The strided walk's column block was capped by cache only, so an `outer == 1` call with `inner` below the cache block was one
