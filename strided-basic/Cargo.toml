@@ -90,3 +90,7 @@ harness = false
 [[bench]]
 name = "small_tile_526"
 harness = false
+
+[[bench]]
+name = "stride0_533"
+harness = false

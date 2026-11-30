@@ -235,6 +235,16 @@ unsafe fn inner_loop_map1<D: Copy, A: Copy, Op: ElementOp<A>, K: MapKernel<A, D>
                 *d = f(Op::apply(*s));
             }
         });
+    } else if ds == 1 && ss == 0 {
+        // Broadcast source: the address is loop-invariant, so load it once. `f` still runs
+        // once per element (it need not be pure).
+        let a = Op::apply(*sp);
+        let dst = std::slice::from_raw_parts_mut(dp, len);
+        simd::dispatch_if_large(len, || {
+            for d in dst.iter_mut() {
+                *d = f(a);
+            }
+        });
     } else {
         simd::dispatch_if_large(len, move || {
             let mut dp = dp;
@@ -1056,6 +1066,12 @@ fn run_contiguous_range_mul_single_thread<
     true
 }
 
+/// An operand of the ternary inner loop: a unit-stride slice or a broadcast (stride-0) value.
+enum Src<'a, T> {
+    Slice(&'a [T]),
+    Scalar(T),
+}
+
 /// Ternary inner loop: `dest[i] = f(a[i], b[i], c[i])`.
 // Three operand pointers with their strides, the destination, the length and the
 // element op: the call's inputs, not a block's.
@@ -1091,6 +1107,68 @@ unsafe fn inner_loop_map3<
                 *d = f(OpA::apply(a), OpB::apply(b), OpC::apply(c));
             }
         });
+    } else if ds == 1 && (0..=1).contains(&a_s) && (0..=1).contains(&b_s) && (0..=1).contains(&c_s)
+    {
+        // Each operand is a unit-stride slice (stride 1) or a broadcast scalar (stride 0),
+        // loaded once. `f` still runs once per element.
+        let dst = std::slice::from_raw_parts_mut(dp, len);
+        let sa = if a_s == 1 {
+            Src::Slice(std::slice::from_raw_parts(ap, len))
+        } else {
+            Src::Scalar(OpA::apply(*ap))
+        };
+        let sb = if b_s == 1 {
+            Src::Slice(std::slice::from_raw_parts(bp, len))
+        } else {
+            Src::Scalar(OpB::apply(*bp))
+        };
+        let sc = if c_s == 1 {
+            Src::Slice(std::slice::from_raw_parts(cp, len))
+        } else {
+            Src::Scalar(OpC::apply(*cp))
+        };
+        // The shape of each operand is matched outside the loop; the loop body has no branch.
+        match (sa, sb, sc) {
+            (Src::Slice(a), Src::Slice(b), Src::Scalar(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(OpA::apply(a[i]), OpB::apply(b[i]), c);
+                }
+            }),
+            (Src::Slice(a), Src::Scalar(b), Src::Slice(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(OpA::apply(a[i]), b, OpC::apply(c[i]));
+                }
+            }),
+            (Src::Scalar(a), Src::Slice(b), Src::Slice(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(a, OpB::apply(b[i]), OpC::apply(c[i]));
+                }
+            }),
+            (Src::Slice(a), Src::Scalar(b), Src::Scalar(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(OpA::apply(a[i]), b, c);
+                }
+            }),
+            (Src::Scalar(a), Src::Slice(b), Src::Scalar(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(a, OpB::apply(b[i]), c);
+                }
+            }),
+            (Src::Scalar(a), Src::Scalar(b), Src::Slice(c)) => simd::dispatch_if_large(len, || {
+                for i in 0..len {
+                    dst[i] = f(a, b, OpC::apply(c[i]));
+                }
+            }),
+            (Src::Scalar(a), Src::Scalar(b), Src::Scalar(c)) => {
+                simd::dispatch_if_large(len, || {
+                    for d in dst.iter_mut() {
+                        *d = f(a, b, c);
+                    }
+                })
+            }
+            // All three unit-stride is the first branch.
+            (Src::Slice(_), Src::Slice(_), Src::Slice(_)) => unreachable!(),
+        }
     } else {
         simd::dispatch_if_large(len, move || {
             let mut dp = dp;
