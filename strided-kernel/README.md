@@ -42,8 +42,8 @@ depend on one another.
 line. The calls are not source compatible: 0.4 took three arguments, and the
 current release line requires a `threadteam::Exec` placement token as the fourth
 (`strided-fused/src/fused.rs:1855`), so a 0.4 call site fails to compile. New
-code imports them from `strided-fused`; the re-exports survive in 0.14 and may
-be removed in a future breaking release.
+code imports them from `strided-fused`; the re-exports survive for the 0.4
+compatibility line (issue #261) and may be removed in a future breaking release.
 
 ## Quick Example
 
