@@ -6,6 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+`strided-basic` moves to **0.17.1** (patch): #545 added `RunIndex::rebuild_from_dest` after 0.17.0 was published
+from `d5864af`, so 0.17.0 no longer identified the published archive. At `6863129`,
+`python3 scripts/published_identity.py . --ref 6863129` reports `MISMATCH strided-basic 0.17.0`
+(`src/run_sum.rs`, `src/run_sum/tests/tests.rs`). The other published crates are byte-identical to their 0.17.0
+archives and keep that version; `strided-multilinear` is `publish = false`, so its #544 entry needs no version.
+`[workspace.dependencies]` keeps the `^0.17.0` requirement: 0.17.1 is additive, and dependents do not need it, so
+their `.crate` jobs still resolve the published 0.17.0 before 0.17.1 is released.
+
 ### `strided-multilinear`: the graph topology is a call argument; a plan compiles once per shape class (#544) — breaking
 
 `SegPolyPlan::compile` no longer captures a graph. It fixes the descriptor, the segment and lane geometry, every stride and
