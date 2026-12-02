@@ -44,7 +44,7 @@ feature every token runs inline.
 
 ```toml
 [dependencies]
-strided-perm = { version = "0.15", features = ["parallel"] }
+strided-perm = { version = "0.17", features = ["parallel"] }
 ```
 
 ```rust
