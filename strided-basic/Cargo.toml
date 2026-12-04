@@ -22,9 +22,18 @@ tinyvec.workspace = true
 pulp = { workspace = true, optional = true }
 
 [features]
-default = ["simd"]
+default = ["simd", "dtype-f64", "dtype-f32", "dtype-c64", "dtype-c32", "dtype-i32", "dtype-i64", "dtype-bool"]
 parallel = ["threadteam/parallel", "strided-perm/parallel"]
 simd = ["dep:pulp"]
+# Per-dtype kernel arms of the erased executors (tensor4all/strided-rs#553).
+# A compiled-out dtype is rejected with `StridedError::UnsupportedDType`.
+dtype-f64 = []
+dtype-f32 = []
+dtype-c64 = ["dtype-f64"]
+dtype-c32 = ["dtype-f32"]
+dtype-i32 = []
+dtype-i64 = []
+dtype-bool = []
 # Measurement hooks for `benches/view_decline_428.rs` (tensor4all/strided-rs#428).
 bench-hooks = []
 

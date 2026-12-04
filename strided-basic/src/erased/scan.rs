@@ -356,11 +356,17 @@ impl ErasedScanPlan {
             }};
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => run!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => run!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => run!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => run!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => run!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => run!(Complex64),
             _ => Err(unsupported(self.dtype)),
         }
@@ -417,11 +423,17 @@ impl ErasedScanPlan {
             }};
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => run!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => run!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => run!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => run!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => run!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => run!(Complex64),
             _ => Err(unsupported(self.dtype)),
         }

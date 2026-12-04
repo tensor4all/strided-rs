@@ -14,6 +14,15 @@ archives and keep that version; `strided-multilinear` is `publish = false`, so i
 `[workspace.dependencies]` keeps the `^0.17.0` requirement: 0.17.1 is additive, and dependents do not need it, so
 their `.crate` jobs still resolve the published 0.17.0 before 0.17.1 is released.
 
+### `strided-basic` / `strided-kernel` / `strided-fused`: `dtype-*` features (#553)
+
+`strided-basic` gains `dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32`, `dtype-i32`, `dtype-i64` and `dtype-bool`;
+`strided-kernel` and `strided-fused` forward them. `dtype-c32` implies `dtype-f32` and `dtype-c64` implies `dtype-f64`.
+`default` enables every dtype (plus `simd`), so default-feature callers see no change. A dependency declared with
+`default-features = false` now has to name the dtypes it uses. The features gate the per-dtype arms of the erased executors; a
+call on a compiled-out dtype returns `StridedError::UnsupportedDType`, the error those executors already return for an
+unimplemented tag. No version bump yet.
+
 ### `strided-multilinear`: the graph topology is a call argument; a plan compiles once per shape class (#544) — breaking
 
 `SegPolyPlan::compile` no longer captures a graph. It fixes the descriptor, the segment and lane geometry, every stride and

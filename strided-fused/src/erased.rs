@@ -170,12 +170,19 @@ impl ErasedFusedPlan {
         }
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_fused_multi::<f32>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_fused_multi::<f64>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_fused_multi::<i32>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_fused_multi::<i64>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_fused_multi::<bool>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_fused_multi::<Complex32>(&self.plan, dests, inputs, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_fused_multi::<Complex64>(&self.plan, dests, inputs, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -341,24 +348,31 @@ impl ErasedFusedPlan {
         exec: Exec<'_>,
     ) -> Result<()> {
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => {
                 execute_fused_uninit_multi::<f32>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => {
                 execute_fused_uninit_multi::<f64>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => {
                 execute_fused_uninit_multi::<i32>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => {
                 execute_fused_uninit_multi::<i64>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => {
                 execute_fused_uninit_multi::<bool>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => {
                 execute_fused_uninit_multi::<Complex32>(&self.plan, dests, inputs, validated, exec)
             }
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => {
                 execute_fused_uninit_multi::<Complex64>(&self.plan, dests, inputs, validated, exec)
             }
@@ -387,26 +401,33 @@ fn check_fused_dtype(dtype: KernelDType) -> Result<()> {
 fn validate_fused_plan_for_dtype(dtype: KernelDType, plan: &FusedPlan) -> Result<()> {
     let output_count = plan.outputs.len();
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => {
             crate::fused::validate_plan_for_scalar::<f32>(plan, plan.input_count, output_count)
         }
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => {
             crate::fused::validate_plan_for_scalar::<f64>(plan, plan.input_count, output_count)
         }
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => {
             crate::fused::validate_plan_for_scalar::<i32>(plan, plan.input_count, output_count)
         }
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => {
             crate::fused::validate_plan_for_scalar::<i64>(plan, plan.input_count, output_count)
         }
+        #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => {
             crate::fused::validate_plan_for_scalar::<bool>(plan, plan.input_count, output_count)
         }
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => crate::fused::validate_plan_for_scalar::<Complex32>(
             plan,
             plan.input_count,
             output_count,
         ),
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => crate::fused::validate_plan_for_scalar::<Complex64>(
             plan,
             plan.input_count,

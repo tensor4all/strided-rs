@@ -1,3 +1,17 @@
+// A reduced dtype set (tensor4all/strided-rs#553) compiles out the per-dtype
+// dispatch arms, which leaves their generic helpers and imports unreferenced.
+#![cfg_attr(
+    not(all(
+        feature = "dtype-f64",
+        feature = "dtype-f32",
+        feature = "dtype-c64",
+        feature = "dtype-c32",
+        feature = "dtype-i32",
+        feature = "dtype-i64",
+        feature = "dtype-bool"
+    )),
+    allow(dead_code, unused_imports, unused_variables, unused_macros)
+)]
 #![doc = include_str!("../README.md")]
 
 //! Dtype-erased arithmetic and indexing kernels, with shared typed primitives.

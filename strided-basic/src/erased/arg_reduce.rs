@@ -312,6 +312,7 @@ impl ErasedArgReducePlan {
         check_dtype(self.dtype, src.dtype())?;
         self.check_layouts(dest.dims(), dest.strides(), src)?;
         match self.index_dtype {
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => {
                 let mut writer = reduce_writer::<i32>(dest)?;
                 self.dispatch_dtype(&mut writer, src, exec)
@@ -367,6 +368,7 @@ impl ErasedArgReducePlan {
         let src = unsafe { src.try_as_ref_after_no_overlap() }?;
         self.check_layouts(dest.dims(), dest.strides(), &src)?;
         match self.index_dtype {
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => {
                 let mut writer = reduce_uninit_writer::<i32>(dest)?;
                 self.dispatch_dtype(&mut writer, &src, exec)
@@ -418,11 +420,17 @@ impl ErasedArgReducePlan {
             };
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => real!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => real!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => real!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => real!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => complex!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => complex!(Complex64),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
