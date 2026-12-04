@@ -317,10 +317,14 @@ impl ErasedArgReducePlan {
                 let mut writer = reduce_writer::<i32>(dest)?;
                 self.dispatch_dtype(&mut writer, src, exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-i64")]
+            KernelDType::I64 => {
                 let mut writer = reduce_writer::<i64>(dest)?;
                 self.dispatch_dtype(&mut writer, src, exec)
             }
+            other => Err(StridedError::UnsupportedDType {
+                dtype: other.label(),
+            }),
         }
     }
 
@@ -373,10 +377,14 @@ impl ErasedArgReducePlan {
                 let mut writer = reduce_uninit_writer::<i32>(dest)?;
                 self.dispatch_dtype(&mut writer, &src, exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-i64")]
+            KernelDType::I64 => {
                 let mut writer = reduce_uninit_writer::<i64>(dest)?;
                 self.dispatch_dtype(&mut writer, &src, exec)
             }
+            other => Err(StridedError::UnsupportedDType {
+                dtype: other.label(),
+            }),
         }
     }
 

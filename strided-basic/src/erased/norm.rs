@@ -442,10 +442,14 @@ impl ErasedNormPlan {
                 let mut writer = reduce_writer::<f32>(dest)?;
                 self.dispatch::<f32, _>(&mut writer, src, weight, bias, exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-f64")]
+            KernelDType::F64 => {
                 let mut writer = reduce_writer::<f64>(dest)?;
                 self.dispatch::<f64, _>(&mut writer, src, weight, bias, exec)
             }
+            other => Err(StridedError::UnsupportedDType {
+                dtype: other.label(),
+            }),
         }
     }
 
@@ -520,10 +524,14 @@ impl ErasedNormPlan {
                 let mut writer = reduce_uninit_writer::<f32>(dest)?;
                 self.dispatch::<f32, _>(&mut writer, &src, weight.as_ref(), bias.as_ref(), exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-f64")]
+            KernelDType::F64 => {
                 let mut writer = reduce_uninit_writer::<f64>(dest)?;
                 self.dispatch::<f64, _>(&mut writer, &src, weight.as_ref(), bias.as_ref(), exec)
             }
+            other => Err(StridedError::UnsupportedDType {
+                dtype: other.label(),
+            }),
         }
     }
 
