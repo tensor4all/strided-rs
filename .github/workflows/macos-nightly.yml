@@ -68,7 +68,7 @@ jobs:
 
       - name: Assert the lane's feature set (library graph)
         env:
-          WANT_BASIC: default parallel simd
+          WANT_BASIC: default dtype-bool dtype-c32 dtype-c64 dtype-f32 dtype-f64 dtype-i32 dtype-i64 parallel simd
           WANT_PULP: "yes"
         run: |
           cargo build --profile ci $LANE_PACKAGES $LANE_FLAGS --message-format=json \
@@ -76,7 +76,7 @@ jobs:
 
       - name: Assert the lane's feature set (test graph)
         env:
-          WANT_BASIC: default parallel simd
+          WANT_BASIC: default dtype-bool dtype-c32 dtype-c64 dtype-f32 dtype-f64 dtype-i32 dtype-i64 parallel simd
           WANT_PULP: "yes"
         run: |
           cargo test --profile ci $LANE_TEST_PACKAGES $LANE_TEST_EXTRA $LANE_FLAGS --no-run --message-format=json \

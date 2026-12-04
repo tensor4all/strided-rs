@@ -13,11 +13,13 @@ This file only records what is specific to `strided-rs`:
 - **MSRV**: none is declared — no `rust-version` in the workspace `Cargo.toml` or in any member crate, and no
   `rust-toolchain.toml`. CI pins `stable` (`dtolnay/rust-toolchain@stable`) and `nightly` for the two Miri lanes only,
   so there is no MSRV claim for CI to hold and no `msrv` job.
-- **Feature combinations CI builds**: default features; then four lanes, each asserting the feature set it actually
-  compiled (`scripts/assert-lane-features.py`): `--no-default-features`; the parallel set
-  (`strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel`) with
-  `strided-basic`'s default `simd` on, on both Linux and macOS (macOS daily); and that parallel set under
-  `--no-default-features`, i.e. no SIMD. Clippy lints `--workspace --all-targets` and the `parallel` feature, and
+- **Feature combinations CI builds**: default features; then five lanes, each asserting the feature set it actually
+  compiled (`scripts/assert-lane-features.py`): `--no-default-features` with every `dtype-*` feature named again; the
+  parallel set (`strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel`) with
+  `strided-basic`'s default `simd` on, on both Linux and macOS (macOS daily); that parallel set under
+  `--no-default-features` with every `dtype-*` feature, i.e. no SIMD; and the f64-only dtype set
+  (`--no-default-features --features dtype-f64`), alone and with `simd` plus the parallel set, running library and
+  integration tests. Clippy lints `--workspace --all-targets`, the `parallel` feature and the f64-only dtype set, and
   `package-tests` builds each published crate with `--all-features`.
 - **Platforms claimed**: `ubuntu-latest` and `macos-latest` for the `test` job and the `parallel` feature lane.
   `ubuntu-latest` runs them on every PR (`ci.yml`); `macos-latest` runs them daily and on manual dispatch

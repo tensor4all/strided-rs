@@ -63,6 +63,16 @@ jobs:
       - name: Lint the parallel feature
         run: cargo clippy --workspace --features parallel --lib --tests --examples -- -D warnings
 
+      # The reduced dtype set compiles the per-dtype arms out (tensor4all/strided-rs#553);
+      # lint it so that the gating cannot leave unused code behind. `simd` stays on, as
+      # in a consumer that only drops dtypes; `strided-kernel`'s dev-dependency
+      # `strided-nn` turns `parallel` on for its test targets.
+      - name: Lint the f64-only dtype set
+        run: >-
+          cargo clippy -p strided-basic -p strided-fused -p strided-kernel
+          --no-default-features --features strided-kernel/simd,strided-kernel/dtype-f64
+          --lib --tests -- -D warnings
+
   test:
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
@@ -137,9 +147,9 @@ jobs:
       # unconditionally, and cargo unifies features across the whole invocation, so
       # any `cargo test` that includes `strided-kernel` re-enables parallelism and
       # `pulp` for every crate in the graph — which is what the `no-default-features`
-      # and `parallel-no-simd` lanes exist to rule out. Its library is proven in all
-      # four lanes below; its tests join only where those two features are on
-      # anyway, through `LANE_TEST_EXTRA` (the two `parallel` rows). The `test` job
+      # and `parallel-no-simd` lanes exist to rule out. Its library is proven in every
+      # lane below; its tests join only where those two features are on anyway,
+      # through `LANE_TEST_EXTRA` (the `parallel` rows). The `test` job
       # does not cover them either: it never enables `strided-kernel/parallel`, so
       # `tests/erased_policy_parallel.rs` is compiled nowhere else.
       LANE_TEST_PACKAGES: >-
@@ -155,22 +165,55 @@ jobs:
             flags: --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
             test_flags: --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
             test_extra: -p strided-kernel
-            basic: default parallel simd
+            test_targets: ""
+            basic: default dtype-bool dtype-c32 dtype-c64 dtype-f32 dtype-f64 dtype-i32 dtype-i64 parallel simd
             pulp: yes
+          # The `no-default-features` and `parallel-no-simd` lanes turn `simd` and
+          # `parallel` off, not the dtypes: `--no-default-features` would also drop
+          # every `dtype-*` feature (tensor4all/strided-rs#553), so they name the full
+          # set again. `dtype-c64` / `dtype-c32` bring in `dtype-f64` / `dtype-f32`.
           - lane: no-default-features
             os: ubuntu-latest
-            flags: --no-default-features
-            test_flags: --no-default-features
+            flags: --no-default-features --features strided-kernel/dtype-c64,strided-kernel/dtype-c32,strided-kernel/dtype-i32,strided-kernel/dtype-i64,strided-kernel/dtype-bool
+            test_flags: --no-default-features --features strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
             test_extra: ""
-            basic: ""
+            test_targets: ""
+            basic: dtype-bool dtype-c32 dtype-c64 dtype-f32 dtype-f64 dtype-i32 dtype-i64
             pulp: no
           - lane: parallel-no-simd
             os: ubuntu-latest
-            flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
-            test_flags: --no-default-features --features strided-basic/parallel,strided-fused/parallel,strided-perm/parallel
+            flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel,strided-kernel/dtype-c64,strided-kernel/dtype-c32,strided-kernel/dtype-i32,strided-kernel/dtype-i64,strided-kernel/dtype-bool
+            test_flags: --no-default-features --features strided-basic/parallel,strided-fused/parallel,strided-perm/parallel,strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
             test_extra: ""
-            basic: parallel
+            test_targets: ""
+            basic: dtype-bool dtype-c32 dtype-c64 dtype-f32 dtype-f64 dtype-i32 dtype-i64 parallel
             pulp: no
+          # Reduced dtype set (tensor4all/strided-rs#553): only the f64 kernels are
+          # compiled. A test that needs another element dtype is `#[ignore]`d through
+          # `cfg_attr` when that dtype's feature is off, so the run lists what it
+          # skips. Doc examples use every dtype and are not gated, so these lanes
+          # run the library and integration targets only (`--lib --tests`).
+          # `dtype-f64` is the issue's `--no-default-features --features dtype-f64`
+          # set. `dtype-f64-parallel` adds `simd` and the `parallel` set, the
+          # configuration of a consumer that only drops dtypes, so that the
+          # `strided-kernel` tests can join (see `LANE_TEST_PACKAGES`): with `simd`
+          # off, the library graph would build no `pulp` while the test graph does.
+          - lane: dtype-f64
+            os: ubuntu-latest
+            flags: --no-default-features --features strided-kernel/dtype-f64
+            test_flags: --no-default-features --features strided-basic/dtype-f64,strided-fused/dtype-f64
+            test_extra: ""
+            test_targets: --lib --tests
+            basic: dtype-f64
+            pulp: no
+          - lane: dtype-f64-parallel
+            os: ubuntu-latest
+            flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel,strided-kernel/simd,strided-kernel/dtype-f64
+            test_flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel,strided-kernel/simd,strided-kernel/dtype-f64
+            test_extra: -p strided-kernel
+            test_targets: --lib --tests
+            basic: dtype-f64 parallel simd
+            pulp: yes
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -196,11 +239,11 @@ jobs:
           WANT_BASIC: ${{ matrix.basic }}
           WANT_PULP: ${{ matrix.pulp }}
         run: |
-          cargo test --profile ci $LANE_TEST_PACKAGES $LANE_TEST_EXTRA ${{ matrix.test_flags }} --no-run --message-format=json \
+          cargo test --profile ci $LANE_TEST_PACKAGES $LANE_TEST_EXTRA ${{ matrix.test_flags }} ${{ matrix.test_targets }} --no-run --message-format=json \
             | python3 scripts/assert-lane-features.py
 
       - name: Run tests (${{ matrix.lane }})
-        run: cargo test --profile ci $LANE_TEST_PACKAGES $LANE_TEST_EXTRA ${{ matrix.test_flags }}
+        run: cargo test --profile ci $LANE_TEST_PACKAGES $LANE_TEST_EXTRA ${{ matrix.test_flags }} ${{ matrix.test_targets }}
 
   placement:
     name: placement rules
