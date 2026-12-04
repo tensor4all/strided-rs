@@ -14,6 +14,42 @@ archives and keep that version; `strided-multilinear` is `publish = false`, so i
 `[workspace.dependencies]` keeps the `^0.17.0` requirement: 0.17.1 is additive, and dependents do not need it, so
 their `.crate` jobs still resolve the published 0.17.0 before 0.17.1 is released.
 
+### `strided-basic`, `strided-kernel`, `strided-fused`: `dtype-*` features (#553) — breaking
+
+`dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32`, `dtype-i32`, `dtype-i64` and `dtype-bool` select the element dtypes
+whose dtype-erased kernels are compiled in: the per-dtype arms of every `erased_*` entry and `Erased*Plan`, the reduce
+and one-shot scalar impls behind them, and `ErasedFusedPlan`'s dtype arms. `strided-basic` owns them; `strided-kernel`
+and `strided-fused` forward them. `dtype-c64` implies `dtype-f64` and `dtype-c32` implies `dtype-f32`. `default` turns
+all seven on next to `simd`, so a default build compiles and behaves as before; `simd`, `parallel` and `bench-hooks`
+are unchanged.
+
+- A call on a compiled-out element dtype returns the existing `StridedError::UnsupportedDType` naming it, before any
+  write: at plan compile where the plan validates its dtype (reduce, scan, arg-reduce, norm, static indexing, fused),
+  otherwise at execute. No public item is added.
+- Index dtypes (`i32` / `i64` gather, scatter and dynamic-slice indices, arg-reduction outputs) and the `bool` output of
+  a comparison or predicate of a select are not gated: an `f64`-only build still gathers by `i64` and writes `argmax`
+  indices.
+- The typed generic API is not gated.
+- `--no-default-features --features dtype-f64` carries no `f32` or `Complex<f32>` symbol in the `strided-basic`,
+  `strided-fused` and `strided-kernel` rlibs (`nm -C`).
+
+Behaviour change for a dependent that sets `default-features = false` on one of the three crates: it now has no dtype
+until it names the ones it needs, and every erased call fails at run time with `UnsupportedDType` (nothing fails at
+compile time). The in-tree dependents with `default-features = false` (`strided-nn`, `strided-multilinear`) call no
+erased entry. tenferro-rs does depend this way: its workspace `Cargo.toml` takes `strided-basic` with
+`default-features = false` and `strided-fused` with `default-features = false, features = ["parallel"]`, and
+`tenferro-cpu-basic` and `tenferro-cpu-fused` call erased entries through them. They get dtypes today only because
+`tenferro-cpu`'s `strided-kernel` (default features) enables them in the same feature-unified graph. A standalone build
+of either crate (`cargo test -p tenferro-cpu-basic`, the `cargo package` verify build, docs.rs, or a downstream crate
+that depends only on them) would have no dtype. tenferro-rs pins caret `0.17.0`, so a 0.17.x patch would reach it
+through `cargo update`: the release that carries these features must be a minor bump (0.18), not a 0.17.x patch, and
+tenferro-rs must name or forward the dtype features on `strided-basic` and `strided-fused` (planned in
+tensor4all/tenferro-rs#2910). The release itself is a follow-up.
+
+CI: the `no-default-features` and `parallel-no-simd` lanes name the full dtype set again; new `dtype-f64` and
+`dtype-f64-parallel` (with `simd` and `parallel`) lanes run the f64-only set (library and integration tests; a test
+that needs another dtype is ignored there with a `needs dtype-…` reason), and `clippy` lints the f64-only set.
+
 ### `strided-multilinear`: the graph topology is a call argument; a plan compiles once per shape class (#544) — breaking
 
 `SegPolyPlan::compile` no longer captures a graph. It fixes the descriptor, the segment and lane geometry, every stride and

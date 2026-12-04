@@ -175,6 +175,25 @@ enabled by default; `parallel` lets pooled tokens run on a private `threadteam`
 pool, and without it every token runs inline. Features select implementation
 capabilities, not operation families.
 
+## Dtype Features
+
+`dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32`, `dtype-i32`, `dtype-i64`
+and `dtype-bool` select the element dtypes whose dtype-erased kernels are
+compiled in, and forward to `strided-basic` and `strided-fused`. All seven are
+on by default, so a default build is unchanged. `dtype-c64` implies
+`dtype-f64` and `dtype-c32` implies `dtype-f32`. A consumer that only needs
+`f64` and `Complex64` builds without the `f32` and `Complex32` kernels by
+depending on `strided-kernel` with `default-features = false` and
+`features = ["simd", "dtype-c64"]` (add `parallel` as before). The features
+are not in a published release yet (0.17.x does not carry them).
+
+An erased call on a compiled-out element dtype returns
+`StridedError::UnsupportedDType` naming it, before any write (at plan compile
+where the plan validates its dtype, otherwise at execute). Index dtypes
+(`i32`/`i64` gather, scatter and dynamic-slice indices, arg-reduction outputs)
+and the `bool` output of a comparison or predicate of a select are not element
+dtypes and stay accepted in every build. The typed generic API is not gated.
+
 ## Benchmarks
 
 Run all benchmarks (single-threaded + multi-threaded, Rust + Julia):

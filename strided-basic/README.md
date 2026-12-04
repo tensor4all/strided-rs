@@ -33,6 +33,19 @@ with `Exec::limit` to bound one operation more tightly than its pool.
 pool; without it every token runs inline. Features select implementation
 capabilities, not operation families.
 
+`dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32`, `dtype-i32`, `dtype-i64`
+and `dtype-bool` select the element dtypes whose dtype-erased kernels
+(`Erased*Plan`, the per-dtype arms of each erased entry) are compiled in. All
+seven are on by default; `dtype-c64` implies `dtype-f64` and `dtype-c32`
+implies `dtype-f32`. An erased call on a compiled-out element dtype returns
+`StridedError::UnsupportedDType` naming it, at plan compile where the plan
+validates its dtype and otherwise at execute, always before any write. Index
+dtypes (`i32`/`i64` gather, scatter and dynamic-slice indices, arg-reduction
+outputs) and the `bool` output of a comparison or predicate of a select are
+not element dtypes and are always accepted. The typed generic API is not
+gated. A dependency that sets `default-features = false` names the dtypes it
+needs.
+
 ```rust
 use strided_basic::{map_into, Exec, Pool, StridedArray};
 let pool = Pool::builder().threads(2).build().unwrap();

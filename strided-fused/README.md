@@ -25,7 +25,10 @@ beat separate unfused passes. `has_vectorized_replay::<T>()` reports this per
 scalar type.
 
 `simd` is enabled by default; `parallel` enables bounded parallel replay and
-forwards to the shared foundation. This crate does not create an independent
+forwards to the shared foundation. The `dtype-*` features (all on by default)
+select the element dtypes `ErasedFusedPlan` compiles in and forward to
+`strided-basic`; a compiled-out dtype is rejected at plan compile with
+`StridedError::UnsupportedDType`. This crate does not create an independent
 thread pool. An assembling backend can retain automatic fusion by calling this
 crate with its existing context and output storage; users need not select plans
 manually when their runtime already performs that planning.
