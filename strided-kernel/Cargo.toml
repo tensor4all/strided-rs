@@ -96,3 +96,7 @@ required-features = ["parallel"]
 name = "axis_ops"
 harness = false
 required-features = ["parallel"]
+
+[[bench]]
+name = "small_op_plans"
+harness = false

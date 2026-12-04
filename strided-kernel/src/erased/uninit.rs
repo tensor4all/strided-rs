@@ -70,6 +70,17 @@ pub fn erased_map_into_uninit(
     input: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
 ) -> Result<()> {
+    map_into_uninit_prepared(input_dtype, op, dest, input, None, exec)
+}
+
+pub(super) fn map_into_uninit_prepared(
+    input_dtype: KernelDType,
+    op: ErasedMapOp,
+    dest: &mut ErasedRawStridedUninitMut<'_>,
+    input: &ErasedRawStridedPtr<'_>,
+    prepared: PreparedDestination,
+    exec: Exec<'_>,
+) -> Result<()> {
     check_dtype(input_dtype, input.dtype())?;
     check_dtype(map_output_dtype(input_dtype, op)?, dest.dtype())?;
     validate_uninit_no_overlap(dest, input, 0)?;
@@ -87,26 +98,26 @@ pub fn erased_map_into_uninit(
     match (input_dtype, op) {
         #[cfg(feature = "dtype-c32")]
         (KernelDType::C32, ErasedMapOp::Abs) => {
-            uninit_map_with::<f32, Complex32>(dest, &input, |value| value.norm(), exec)
+            uninit_map_with::<f32, Complex32>(dest, &input, |value| value.norm(), prepared, exec)
         }
         #[cfg(feature = "dtype-c64")]
         (KernelDType::C64, ErasedMapOp::Abs) => {
-            uninit_map_with::<f64, Complex64>(dest, &input, |value| value.norm(), exec)
+            uninit_map_with::<f64, Complex64>(dest, &input, |value| value.norm(), prepared, exec)
         }
         #[cfg(feature = "dtype-f32")]
-        (KernelDType::F32, _) => uninit_map::<f32>(op, dest, &input, exec),
+        (KernelDType::F32, _) => uninit_map::<f32>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-f64")]
-        (KernelDType::F64, _) => uninit_map::<f64>(op, dest, &input, exec),
+        (KernelDType::F64, _) => uninit_map::<f64>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-i32")]
-        (KernelDType::I32, _) => uninit_map::<i32>(op, dest, &input, exec),
+        (KernelDType::I32, _) => uninit_map::<i32>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-i64")]
-        (KernelDType::I64, _) => uninit_map::<i64>(op, dest, &input, exec),
+        (KernelDType::I64, _) => uninit_map::<i64>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-bool")]
-        (KernelDType::Bool, _) => uninit_map::<bool>(op, dest, &input, exec),
+        (KernelDType::Bool, _) => uninit_map::<bool>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-c32")]
-        (KernelDType::C32, _) => uninit_map::<Complex32>(op, dest, &input, exec),
+        (KernelDType::C32, _) => uninit_map::<Complex32>(op, dest, &input, prepared, exec),
         #[cfg(feature = "dtype-c64")]
-        (KernelDType::C64, _) => uninit_map::<Complex64>(op, dest, &input, exec),
+        (KernelDType::C64, _) => uninit_map::<Complex64>(op, dest, &input, prepared, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: input_dtype.label(),
         }),
@@ -171,6 +182,18 @@ pub fn erased_zip_into_uninit(
     rhs: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
 ) -> Result<()> {
+    zip_into_uninit_prepared(dtype, op, dest, lhs, rhs, None, exec)
+}
+
+pub(super) fn zip_into_uninit_prepared(
+    dtype: KernelDType,
+    op: ErasedZipOp,
+    dest: &mut ErasedRawStridedUninitMut<'_>,
+    lhs: &ErasedRawStridedPtr<'_>,
+    rhs: &ErasedRawStridedPtr<'_>,
+    prepared: PreparedDestination,
+    exec: Exec<'_>,
+) -> Result<()> {
     check_dtype(dtype, dest.dtype())?;
     check_dtype(dtype, lhs.dtype())?;
     check_dtype(dtype, rhs.dtype())?;
@@ -192,19 +215,19 @@ pub fn erased_zip_into_uninit(
 
     match dtype {
         #[cfg(feature = "dtype-f32")]
-        KernelDType::F32 => uninit_zip::<f32>(op, dest, &lhs, &rhs, exec),
+        KernelDType::F32 => uninit_zip::<f32>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-f64")]
-        KernelDType::F64 => uninit_zip::<f64>(op, dest, &lhs, &rhs, exec),
+        KernelDType::F64 => uninit_zip::<f64>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-i32")]
-        KernelDType::I32 => uninit_zip::<i32>(op, dest, &lhs, &rhs, exec),
+        KernelDType::I32 => uninit_zip::<i32>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-i64")]
-        KernelDType::I64 => uninit_zip::<i64>(op, dest, &lhs, &rhs, exec),
+        KernelDType::I64 => uninit_zip::<i64>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-bool")]
-        KernelDType::Bool => uninit_zip::<bool>(op, dest, &lhs, &rhs, exec),
+        KernelDType::Bool => uninit_zip::<bool>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-c32")]
-        KernelDType::C32 => uninit_zip::<Complex32>(op, dest, &lhs, &rhs, exec),
+        KernelDType::C32 => uninit_zip::<Complex32>(op, dest, &lhs, &rhs, prepared, exec),
         #[cfg(feature = "dtype-c64")]
-        KernelDType::C64 => uninit_zip::<Complex64>(op, dest, &lhs, &rhs, exec),
+        KernelDType::C64 => uninit_zip::<Complex64>(op, dest, &lhs, &rhs, prepared, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
         }),
@@ -638,6 +661,24 @@ fn prepare_destination(
     }
 }
 
+/// A destination layout checked ahead of the call by a compiled plan.
+///
+/// `None` means the one-shot entry validates the destination itself; `Some(x)`
+/// carries what [`prepare_destination`] would return (`None` for an empty
+/// destination), so a plan pays that check once at compile time.
+pub(super) type PreparedDestination = Option<Option<ValidatedDestinationLayout>>;
+
+fn resolve_destination(
+    prepared: PreparedDestination,
+    dest: &ErasedRawStridedUninitMut<'_>,
+    inputs: &[&[usize]],
+) -> Result<Option<ValidatedDestinationLayout>> {
+    match prepared {
+        Some(known) => Ok(known),
+        None => prepare_destination(dest, inputs),
+    }
+}
+
 fn uninit_raw_mut<'a, T: KernelStorageElement>(
     dest: &'a mut ErasedRawStridedUninitMut<'_>,
 ) -> Result<RawStridedMut<'a, MaybeUninit<T>>> {
@@ -689,6 +730,7 @@ fn uninit_map<T: OneShotScalar>(
     op: ErasedMapOp,
     dest: &mut ErasedRawStridedUninitMut<'_>,
     input: &ErasedRawStridedRef<'_>,
+    prepared: PreparedDestination,
     exec: Exec<'_>,
 ) -> Result<()> {
     if !T::supports_map(op) {
@@ -704,17 +746,30 @@ fn uninit_map<T: OneShotScalar>(
             dest,
             input,
             |value| T::map(ErasedMapOp::Negate, value),
+            prepared,
             exec,
         ),
-        ErasedMapOp::Conj => {
-            uninit_map_with::<T, T>(dest, input, |value| T::map(ErasedMapOp::Conj, value), exec)
-        }
-        ErasedMapOp::Abs => {
-            uninit_map_with::<T, T>(dest, input, |value| T::map(ErasedMapOp::Abs, value), exec)
-        }
-        ErasedMapOp::Sign => {
-            uninit_map_with::<T, T>(dest, input, |value| T::map(ErasedMapOp::Sign, value), exec)
-        }
+        ErasedMapOp::Conj => uninit_map_with::<T, T>(
+            dest,
+            input,
+            |value| T::map(ErasedMapOp::Conj, value),
+            prepared,
+            exec,
+        ),
+        ErasedMapOp::Abs => uninit_map_with::<T, T>(
+            dest,
+            input,
+            |value| T::map(ErasedMapOp::Abs, value),
+            prepared,
+            exec,
+        ),
+        ErasedMapOp::Sign => uninit_map_with::<T, T>(
+            dest,
+            input,
+            |value| T::map(ErasedMapOp::Sign, value),
+            prepared,
+            exec,
+        ),
     }
 }
 
@@ -722,13 +777,14 @@ fn uninit_map_with<D, A>(
     dest: &mut ErasedRawStridedUninitMut<'_>,
     input: &ErasedRawStridedRef<'_>,
     map: impl Fn(A) -> D + Sync,
+    prepared: PreparedDestination,
     exec: Exec<'_>,
 ) -> Result<()>
 where
     D: Copy + Send + Sync + KernelStorageElement,
     A: Copy + Send + Sync + KernelStorageElement,
 {
-    let Some(validated) = prepare_destination(dest, &[input.dims()])? else {
+    let Some(validated) = resolve_destination(prepared, dest, &[input.dims()])? else {
         return Ok(());
     };
     let input = erased_raw_ref::<A>(input)?;
@@ -759,6 +815,7 @@ fn uninit_zip<T: OneShotScalar>(
     dest: &mut ErasedRawStridedUninitMut<'_>,
     lhs: &ErasedRawStridedRef<'_>,
     rhs: &ErasedRawStridedRef<'_>,
+    prepared: PreparedDestination,
     exec: Exec<'_>,
 ) -> Result<()> {
     if !T::supports_zip(op) {
@@ -767,7 +824,7 @@ fn uninit_zip<T: OneShotScalar>(
             dtype: T::one_shot_dtype_label(),
         });
     }
-    let Some(validated) = prepare_destination(dest, &[lhs.dims(), rhs.dims()])? else {
+    let Some(validated) = resolve_destination(prepared, dest, &[lhs.dims(), rhs.dims()])? else {
         return Ok(());
     };
     let lhs = erased_raw_ref::<T>(lhs)?;
