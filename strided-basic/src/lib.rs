@@ -1,4 +1,18 @@
 #![doc = include_str!("../README.md")]
+// Bool is the only dtype with no reduction, scan, arg-reduction or norm. A build whose
+// `dtype-*` set holds no numeric dtype (bool only, or none) therefore compiles those
+// families down to their `UnsupportedDType` arm and leaves their kernels without a
+// caller. Every build with a numeric dtype is linted in full. (`dtype-c32` and
+// `dtype-c64` imply `dtype-f32` and `dtype-f64`.)
+#![cfg_attr(
+    not(any(
+        feature = "dtype-f32",
+        feature = "dtype-f64",
+        feature = "dtype-i32",
+        feature = "dtype-i64"
+    )),
+    allow(dead_code, unused_imports, unused_macros, unused_variables)
+)]
 
 //! Cache-optimized kernels for strided multidimensional array operations.
 //!

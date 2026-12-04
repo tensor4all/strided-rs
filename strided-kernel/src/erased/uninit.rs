@@ -10,8 +10,12 @@
 use super::{erased_raw_ref, map_output_dtype, raw_any, OneShotScalar};
 use crate::*;
 use core::mem::MaybeUninit;
+#[cfg(any(feature = "dtype-i32", feature = "dtype-i64"))]
 use core::num::Wrapping;
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use strided_basic::execution::{
     check_dtype, ensure_same_shape, map_raw_into_validated,
     validate_destination_layout_without_alloc, validate_uninit_no_overlap,
@@ -85,18 +89,27 @@ pub fn erased_map_into_uninit(
     let input = unsafe { input.try_as_ref_after_no_overlap() }?;
 
     match (input_dtype, op) {
+        #[cfg(feature = "dtype-c32")]
         (KernelDType::C32, ErasedMapOp::Abs) => {
             uninit_map_with::<f32, Complex32>(dest, &input, |value| value.norm(), exec)
         }
+        #[cfg(feature = "dtype-c64")]
         (KernelDType::C64, ErasedMapOp::Abs) => {
             uninit_map_with::<f64, Complex64>(dest, &input, |value| value.norm(), exec)
         }
+        #[cfg(feature = "dtype-f32")]
         (KernelDType::F32, _) => uninit_map::<f32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-f64")]
         (KernelDType::F64, _) => uninit_map::<f64>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-i32")]
         (KernelDType::I32, _) => uninit_map::<i32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-i64")]
         (KernelDType::I64, _) => uninit_map::<i64>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-bool")]
         (KernelDType::Bool, _) => uninit_map::<bool>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-c32")]
         (KernelDType::C32, _) => uninit_map::<Complex32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-c64")]
         (KernelDType::C64, _) => uninit_map::<Complex64>(op, dest, &input, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: input_dtype.label(),
@@ -182,12 +195,19 @@ pub fn erased_zip_into_uninit(
     let rhs = unsafe { rhs.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => uninit_zip::<f32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => uninit_zip::<f64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => uninit_zip::<i32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => uninit_zip::<i64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => uninit_zip::<bool>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => uninit_zip::<Complex32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => uninit_zip::<Complex64>(op, dest, &lhs, &rhs, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
@@ -272,12 +292,19 @@ pub fn erased_compare_into_uninit(
     let rhs = unsafe { rhs.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => uninit_compare_ordered::<f32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => uninit_compare_ordered::<f64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => uninit_compare_ordered::<i32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => uninit_compare_ordered::<i64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => uninit_compare_ordered::<bool>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => uninit_compare_eq::<Complex32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => uninit_compare_eq::<Complex64>(op, dest, &lhs, &rhs, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
@@ -368,12 +395,19 @@ pub fn erased_select_into_uninit(
     let on_false = unsafe { on_false.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => uninit_select::<f32>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => uninit_select::<f64>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => uninit_select::<i32>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => uninit_select::<i64>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => uninit_select::<bool>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => uninit_select::<Complex32>(dest, &pred, &on_true, &on_false, exec),
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => uninit_select::<Complex64>(dest, &pred, &on_true, &on_false, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
@@ -466,9 +500,13 @@ pub fn erased_clamp_into_uninit(
     let hi = unsafe { hi.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => uninit_clamp::<f32>(dest, &x, &lo, &hi, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => uninit_clamp::<f64>(dest, &x, &lo, &hi, exec),
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => uninit_clamp::<i32>(dest, &x, &lo, &hi, exec),
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => uninit_clamp::<i64>(dest, &x, &lo, &hi, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
@@ -560,17 +598,23 @@ pub fn erased_broadcast_mul_into_uninit(
     let rhs = unsafe { rhs.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => uninit_broadcast_mul::<f32>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => uninit_broadcast_mul::<f64>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec),
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => {
             uninit_broadcast_mul::<Complex32>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
         }
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => {
             uninit_broadcast_mul::<Complex64>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
         }
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => {
             uninit_broadcast_mul_wrapping::<i32>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
         }
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => {
             uninit_broadcast_mul_wrapping::<i64>(dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
         }
@@ -840,6 +884,7 @@ where
     }
 }
 
+#[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
 fn uninit_compare_eq<T>(
     op: CompareOp,
     dest: &mut ErasedRawStridedUninitMut<'_>,
@@ -923,6 +968,8 @@ fn uninit_clamp<T: OneShotScalar>(
     )
 }
 
+// Float and complex dtypes; `dtype-c32` / `dtype-c64` imply `dtype-f32` / `dtype-f64`.
+#[cfg(any(feature = "dtype-f32", feature = "dtype-f64"))]
 fn uninit_broadcast_mul<T>(
     dest: &mut ErasedRawStridedUninitMut<'_>,
     lhs: &ErasedRawStridedRef<'_>,
@@ -940,6 +987,7 @@ where
     broadcast_mul_into_uninit(&mut dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
 }
 
+#[cfg(any(feature = "dtype-i32", feature = "dtype-i64"))]
 fn uninit_broadcast_mul_wrapping<T>(
     dest: &mut ErasedRawStridedUninitMut<'_>,
     lhs: &ErasedRawStridedRef<'_>,
@@ -1000,6 +1048,7 @@ where
     broadcast_mul_into_uninit(&mut dest, &lhs, lhs_axes, &rhs, rhs_axes, exec)
 }
 
+#[cfg(any(feature = "dtype-i32", feature = "dtype-i64"))]
 fn wrapping_slice<T>(data: &[T]) -> &[Wrapping<T>] {
     // SAFETY: `slice::from_raw_parts` needs a pointer valid for `data.len()` elements of the new
     // type, properly aligned, for the borrow's lifetime. `Wrapping<T>` is documented

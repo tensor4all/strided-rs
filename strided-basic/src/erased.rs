@@ -2,7 +2,10 @@ use crate::cost::KernelClass;
 use crate::erased_common::*;
 use crate::*;
 use core::mem::MaybeUninit;
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use num_traits::{One, Zero};
 mod arg_reduce;
 mod line;
@@ -116,12 +119,19 @@ impl ErasedCopyPlan {
         self.check_dtype(src.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_copy::<f32>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_copy::<f64>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_copy::<i32>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_copy::<i64>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_copy::<bool>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_copy::<Complex32>(&self.plan, dest, src, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_copy::<Complex64>(&self.plan, dest, src, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -213,12 +223,19 @@ impl ErasedConcatenatePlan {
         }
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_concatenate::<f32>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_concatenate::<f64>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_concatenate::<i32>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_concatenate::<i64>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_concatenate::<bool>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_concatenate::<Complex32>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_concatenate::<Complex64>(&self.plan, dest, inputs, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -272,14 +289,21 @@ impl ErasedConcatenatePlan {
         }
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_concatenate_uninit::<f32>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_concatenate_uninit::<f64>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_concatenate_uninit::<i32>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_concatenate_uninit::<i64>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_concatenate_uninit::<bool>(&self.plan, dest, inputs, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => {
                 execute_concatenate_uninit::<Complex32>(&self.plan, dest, inputs, exec)
             }
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => {
                 execute_concatenate_uninit::<Complex64>(&self.plan, dest, inputs, exec)
             }
@@ -675,26 +699,32 @@ impl ErasedReducePlan {
         }
 
         let result = match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => {
                 let mut writer = reduce_writer::<f32>(dest)?;
                 dispatch_reduce::<f32, _>(self.op, &self.layout, &mut writer, src, exec)
             }
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => {
                 let mut writer = reduce_writer::<f64>(dest)?;
                 dispatch_reduce::<f64, _>(self.op, &self.layout, &mut writer, src, exec)
             }
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => {
                 let mut writer = reduce_writer::<i32>(dest)?;
                 dispatch_reduce::<i32, _>(self.op, &self.layout, &mut writer, src, exec)
             }
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => {
                 let mut writer = reduce_writer::<i64>(dest)?;
                 dispatch_reduce::<i64, _>(self.op, &self.layout, &mut writer, src, exec)
             }
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => {
                 let mut writer = reduce_writer::<Complex32>(dest)?;
                 dispatch_reduce::<Complex32, _>(self.op, &self.layout, &mut writer, src, exec)
             }
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => {
                 let mut writer = reduce_writer::<Complex64>(dest)?;
                 dispatch_reduce::<Complex64, _>(self.op, &self.layout, &mut writer, src, exec)
@@ -759,11 +789,17 @@ impl ErasedReducePlan {
             }};
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => run!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => run!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => run!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => run!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => run!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => run!(Complex64),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -807,6 +843,7 @@ where
 }
 
 fn check_reduce_dtype(dtype: KernelDType) -> Result<()> {
+    check_dtype_compiled(dtype)?;
     match dtype {
         KernelDType::F32
         | KernelDType::F64
@@ -1681,6 +1718,7 @@ trait ErasedReduceScalar:
     fn reduce_min(lhs: Self, rhs: Self) -> Self;
 }
 
+#[cfg(any(feature = "dtype-f32", feature = "dtype-f64"))]
 macro_rules! impl_float_erased_reduce_scalar {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -1741,6 +1779,7 @@ macro_rules! impl_float_erased_reduce_scalar {
     };
 }
 
+#[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
 macro_rules! impl_complex_erased_reduce_scalar {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -1779,6 +1818,7 @@ macro_rules! impl_complex_erased_reduce_scalar {
     };
 }
 
+#[cfg(any(feature = "dtype-i32", feature = "dtype-i64"))]
 macro_rules! impl_wrapping_erased_reduce_scalar {
     ($($ty:ty),* $(,)?) => {
         $(
@@ -1817,11 +1857,20 @@ macro_rules! impl_wrapping_erased_reduce_scalar {
     };
 }
 
-impl_float_erased_reduce_scalar!(f32, f64);
+#[cfg(feature = "dtype-f32")]
+impl_float_erased_reduce_scalar!(f32);
+#[cfg(feature = "dtype-f64")]
+impl_float_erased_reduce_scalar!(f64);
 
-impl_complex_erased_reduce_scalar!(Complex32, Complex64);
+#[cfg(feature = "dtype-c32")]
+impl_complex_erased_reduce_scalar!(Complex32);
+#[cfg(feature = "dtype-c64")]
+impl_complex_erased_reduce_scalar!(Complex64);
 
-impl_wrapping_erased_reduce_scalar!(i32, i64);
+#[cfg(feature = "dtype-i32")]
+impl_wrapping_erased_reduce_scalar!(i32);
+#[cfg(feature = "dtype-i64")]
+impl_wrapping_erased_reduce_scalar!(i64);
 
 fn validate_unique_axes(axes: &[usize], rank: usize) -> Result<()> {
     // Inline for the rank bound (P4); above it the spill may allocate.

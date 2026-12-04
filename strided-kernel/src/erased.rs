@@ -1,5 +1,8 @@
 use crate::*;
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use strided_basic::execution::check_static_indexing_dtype;
 use strided_basic::execution::{check_dtype, validate_uninit_no_overlap};
 
@@ -98,18 +101,27 @@ pub fn erased_map_into(
     let input = unsafe { input.try_as_ref_after_no_overlap() }?;
 
     match (input_dtype, op) {
+        #[cfg(feature = "dtype-c32")]
         (KernelDType::C32, ErasedMapOp::Abs) => {
             execute_one_shot_map_with::<f32, Complex32>(dest, &input, |value| value.norm(), exec)
         }
+        #[cfg(feature = "dtype-c64")]
         (KernelDType::C64, ErasedMapOp::Abs) => {
             execute_one_shot_map_with::<f64, Complex64>(dest, &input, |value| value.norm(), exec)
         }
+        #[cfg(feature = "dtype-f32")]
         (KernelDType::F32, _) => execute_one_shot_map::<f32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-f64")]
         (KernelDType::F64, _) => execute_one_shot_map::<f64>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-i32")]
         (KernelDType::I32, _) => execute_one_shot_map::<i32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-i64")]
         (KernelDType::I64, _) => execute_one_shot_map::<i64>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-bool")]
         (KernelDType::Bool, _) => execute_one_shot_map::<bool>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-c32")]
         (KernelDType::C32, _) => execute_one_shot_map::<Complex32>(op, dest, &input, exec),
+        #[cfg(feature = "dtype-c64")]
         (KernelDType::C64, _) => execute_one_shot_map::<Complex64>(op, dest, &input, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: input_dtype.label(),
@@ -165,12 +177,19 @@ pub fn erased_zip_into(
     let rhs = unsafe { rhs.try_as_ref_after_no_overlap() }?;
 
     match dtype {
+        #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => execute_one_shot_zip::<f32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => execute_one_shot_zip::<f64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => execute_one_shot_zip::<i32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => execute_one_shot_zip::<i64>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => execute_one_shot_zip::<bool>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => execute_one_shot_zip::<Complex32>(op, dest, &lhs, &rhs, exec),
+        #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => execute_one_shot_zip::<Complex64>(op, dest, &lhs, &rhs, exec),
         _ => Err(StridedError::UnsupportedDType {
             dtype: dtype.label(),
@@ -273,12 +292,19 @@ impl ErasedSlicePlan {
         check_dtype(self.dtype, operand.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_slice::<f32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_slice::<f64>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_slice::<i32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_slice::<i64>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_slice::<bool>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_slice::<Complex32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_slice::<Complex64>(&self.plan, dest, operand, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -328,12 +354,19 @@ impl ErasedSlicePlan {
         let operand = unsafe { operand.try_as_ref_after_no_overlap() }?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_slice_uninit::<f32>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_slice_uninit::<f64>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_slice_uninit::<i32>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_slice_uninit::<i64>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_slice_uninit::<bool>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_slice_uninit::<Complex32>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_slice_uninit::<Complex64>(&self.plan, dest, &operand, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -400,12 +433,19 @@ impl ErasedReversePlan {
         check_dtype(self.dtype, operand.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_reverse::<f32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_reverse::<f64>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_reverse::<i32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_reverse::<i64>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_reverse::<bool>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_reverse::<Complex32>(&self.plan, dest, operand, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_reverse::<Complex64>(&self.plan, dest, operand, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -455,14 +495,21 @@ impl ErasedReversePlan {
         let operand = unsafe { operand.try_as_ref_after_no_overlap() }?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_reverse_uninit::<f32>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_reverse_uninit::<f64>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_reverse_uninit::<i32>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_reverse_uninit::<i64>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_reverse_uninit::<bool>(&self.plan, dest, &operand, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => {
                 execute_reverse_uninit::<Complex32>(&self.plan, dest, &operand, exec)
             }
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => {
                 execute_reverse_uninit::<Complex64>(&self.plan, dest, &operand, exec)
             }
@@ -549,12 +596,19 @@ impl ErasedPadPlan {
         validate_scalar_bytes(self.dtype, fill)?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_pad::<f32>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_pad::<f64>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_pad::<i32>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_pad::<i64>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_pad::<bool>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_pad::<Complex32>(&self.plan, dest, operand, fill, exec),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_pad::<Complex64>(&self.plan, dest, operand, fill, exec),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -606,14 +660,21 @@ impl ErasedPadPlan {
         let operand = unsafe { operand.try_as_ref_after_no_overlap() }?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_pad_uninit::<f32>(&self.plan, dest, &operand, fill, exec),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_pad_uninit::<f64>(&self.plan, dest, &operand, fill, exec),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_pad_uninit::<i32>(&self.plan, dest, &operand, fill, exec),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_pad_uninit::<i64>(&self.plan, dest, &operand, fill, exec),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_pad_uninit::<bool>(&self.plan, dest, &operand, fill, exec),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => {
                 execute_pad_uninit::<Complex32>(&self.plan, dest, &operand, fill, exec)
             }
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => {
                 execute_pad_uninit::<Complex64>(&self.plan, dest, &operand, fill, exec)
             }
@@ -748,6 +809,7 @@ impl ErasedGatherPlan {
         check_dtype(self.index_dtype, start_indices.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => dispatch_gather_index::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -756,6 +818,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => dispatch_gather_index::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -764,6 +827,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => dispatch_gather_index::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -772,6 +836,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => dispatch_gather_index::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -780,6 +845,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => dispatch_gather_index::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -788,6 +854,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => dispatch_gather_index::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -796,6 +863,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => dispatch_gather_index::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -859,6 +927,7 @@ impl ErasedGatherPlan {
         // borrow apply.
         let start_indices = &unsafe { start_indices.try_as_ref_after_no_overlap() }?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_gather_uninit_dispatch::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -867,6 +936,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_gather_uninit_dispatch::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -875,6 +945,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_gather_uninit_dispatch::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -883,6 +954,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_gather_uninit_dispatch::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -891,6 +963,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_gather_uninit_dispatch::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -899,6 +972,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_gather_uninit_dispatch::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -907,6 +981,7 @@ impl ErasedGatherPlan {
                 start_indices,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_gather_uninit_dispatch::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1005,6 +1080,7 @@ impl ErasedDynamicSlicePlan {
         check_dtype(self.index_dtype, starts.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => dispatch_dynamic_slice_index::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1013,6 +1089,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => dispatch_dynamic_slice_index::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1021,6 +1098,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => dispatch_dynamic_slice_index::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1029,6 +1107,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => dispatch_dynamic_slice_index::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1037,6 +1116,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => dispatch_dynamic_slice_index::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -1045,6 +1125,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => dispatch_dynamic_slice_index::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1053,6 +1134,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => dispatch_dynamic_slice_index::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1113,6 +1195,7 @@ impl ErasedDynamicSlicePlan {
         // apply.
         let starts = &unsafe { starts.try_as_ref_after_no_overlap() }?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_dynamic_slice_uninit_dispatch::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1121,6 +1204,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_dynamic_slice_uninit_dispatch::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1129,6 +1213,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_dynamic_slice_uninit_dispatch::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1137,6 +1222,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_dynamic_slice_uninit_dispatch::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1145,6 +1231,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_dynamic_slice_uninit_dispatch::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -1153,6 +1240,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_dynamic_slice_uninit_dispatch::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1161,6 +1249,7 @@ impl ErasedDynamicSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_dynamic_slice_uninit_dispatch::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1263,6 +1352,7 @@ impl ErasedDynamicUpdateSlicePlan {
         check_dtype(self.index_dtype, starts.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => dispatch_dynamic_update_slice_index::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1272,6 +1362,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => dispatch_dynamic_update_slice_index::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1281,6 +1372,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => dispatch_dynamic_update_slice_index::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1290,6 +1382,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => dispatch_dynamic_update_slice_index::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1299,6 +1392,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => dispatch_dynamic_update_slice_index::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -1308,6 +1402,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => dispatch_dynamic_update_slice_index::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1317,6 +1412,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => dispatch_dynamic_update_slice_index::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1384,6 +1480,7 @@ impl ErasedDynamicUpdateSlicePlan {
         // apply.
         let starts = &unsafe { starts.try_as_ref_after_no_overlap() }?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_dynamic_update_uninit_dispatch::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1393,6 +1490,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_dynamic_update_uninit_dispatch::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1402,6 +1500,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_dynamic_update_uninit_dispatch::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1411,6 +1510,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_dynamic_update_uninit_dispatch::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1420,6 +1520,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-bool")]
             KernelDType::Bool => execute_dynamic_update_uninit_dispatch::<bool>(
                 &self.plan,
                 self.index_dtype,
@@ -1429,6 +1530,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_dynamic_update_uninit_dispatch::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1438,6 +1540,7 @@ impl ErasedDynamicUpdateSlicePlan {
                 starts,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_dynamic_update_uninit_dispatch::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1548,6 +1651,7 @@ impl ErasedScatterPlan {
         check_dtype(self.index_dtype, scatter_indices.dtype())?;
 
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => dispatch_scatter_index::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1557,6 +1661,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => dispatch_scatter_index::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1566,6 +1671,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => dispatch_scatter_index::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1575,6 +1681,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => dispatch_scatter_index::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1584,6 +1691,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => dispatch_scatter_index::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1593,6 +1701,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => dispatch_scatter_index::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1658,6 +1767,7 @@ impl ErasedScatterPlan {
         // apply.
         let updates = &unsafe { updates.try_as_ref_after_no_overlap() }?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => execute_scatter_uninit_dispatch::<f32>(
                 &self.plan,
                 self.index_dtype,
@@ -1667,6 +1777,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => execute_scatter_uninit_dispatch::<f64>(
                 &self.plan,
                 self.index_dtype,
@@ -1676,6 +1787,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => execute_scatter_uninit_dispatch::<i32>(
                 &self.plan,
                 self.index_dtype,
@@ -1685,6 +1797,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => execute_scatter_uninit_dispatch::<i64>(
                 &self.plan,
                 self.index_dtype,
@@ -1694,6 +1807,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => execute_scatter_uninit_dispatch::<Complex32>(
                 &self.plan,
                 self.index_dtype,
@@ -1703,6 +1817,7 @@ impl ErasedScatterPlan {
                 updates,
                 exec,
             ),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => execute_scatter_uninit_dispatch::<Complex64>(
                 &self.plan,
                 self.index_dtype,
@@ -1789,6 +1904,7 @@ fn execute_one_shot_map<T: OneShotScalar>(
     }
 }
 
+#[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
 fn execute_one_shot_map_with<D, A>(
     dest: &mut ErasedRawStridedMut<'_>,
     input: &ErasedRawStridedRef<'_>,
@@ -1943,6 +2059,7 @@ trait OneShotScalar: Copy + Send + Sync + KernelStorageElement + 'static {
     }
 }
 
+#[cfg(any(feature = "dtype-f32", feature = "dtype-f64"))]
 macro_rules! impl_real_one_shot_scalar {
     ($ty:ty, $label:literal) => {
         impl OneShotScalar for $ty {
@@ -2007,6 +2124,7 @@ macro_rules! impl_real_one_shot_scalar {
     };
 }
 
+#[cfg(any(feature = "dtype-i32", feature = "dtype-i64"))]
 macro_rules! impl_integer_one_shot_scalar {
     ($ty:ty, $label:literal) => {
         impl OneShotScalar for $ty {
@@ -2053,6 +2171,7 @@ macro_rules! impl_integer_one_shot_scalar {
     };
 }
 
+#[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
 macro_rules! impl_complex_one_shot_scalar {
     ($ty:ty, $label:literal, $div:path) => {
         impl OneShotScalar for $ty {
@@ -2108,18 +2227,25 @@ macro_rules! impl_complex_one_shot_scalar {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 impl_real_one_shot_scalar!(f32, "f32");
 
+#[cfg(feature = "dtype-f64")]
 impl_real_one_shot_scalar!(f64, "f64");
 
+#[cfg(feature = "dtype-i32")]
 impl_integer_one_shot_scalar!(i32, "i32");
 
+#[cfg(feature = "dtype-i64")]
 impl_integer_one_shot_scalar!(i64, "i64");
 
+#[cfg(feature = "dtype-c32")]
 impl_complex_one_shot_scalar!(Complex32, "c32", strided_basic::robust_complex_divide_f32);
 
+#[cfg(feature = "dtype-c64")]
 impl_complex_one_shot_scalar!(Complex64, "c64", strided_basic::robust_complex_divide_f64);
 
+#[cfg(feature = "dtype-bool")]
 impl OneShotScalar for bool {
     fn one_shot_dtype_label() -> &'static str {
         "bool"

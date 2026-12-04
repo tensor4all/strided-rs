@@ -5,7 +5,7 @@ use super::{
     check_reduce_layout_offset_arithmetic, checked_total_len, reduce_uninit_writer, reduce_writer,
     ReduceWriter,
 };
-use crate::erased_common::{check_dtype, validate_uninit_no_overlap};
+use crate::erased_common::{check_dtype, check_dtype_compiled, validate_uninit_no_overlap};
 use crate::*;
 use num_complex::{Complex32, Complex64};
 
@@ -402,6 +402,7 @@ impl ErasedArgReducePlan {
                 }
             };
         }
+        #[cfg(any(feature = "dtype-c32", feature = "dtype-c64"))]
         macro_rules! complex {
             ($ty:ty) => {
                 match self.op {
@@ -418,11 +419,17 @@ impl ErasedArgReducePlan {
             };
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => real!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => real!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => real!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => real!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => complex!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => complex!(Complex64),
             _ => Err(StridedError::UnsupportedDType {
                 dtype: self.dtype.label(),
@@ -514,6 +521,7 @@ where
 }
 
 fn check_arg_dtype(dtype: KernelDType, op: ArgReduceOp) -> Result<()> {
+    check_dtype_compiled(dtype)?;
     match dtype {
         KernelDType::F32 | KernelDType::F64 | KernelDType::I32 | KernelDType::I64 => Ok(()),
         KernelDType::C32 | KernelDType::C64 => match op {

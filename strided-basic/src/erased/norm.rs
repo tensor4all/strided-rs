@@ -1,11 +1,18 @@
 //! Dtype-erased fused `layer_norm` / `rms_norm` along one axis.
 
+// Norms are defined for `f32` / `f64` only. With neither `dtype-*` feature on, every
+// plan returns `UnsupportedDType` at compile and the kernel below has no caller.
+#![cfg_attr(
+    not(any(feature = "dtype-f32", feature = "dtype-f64")),
+    allow(dead_code, unused_imports, unused_variables)
+)]
+
 use super::line::{for_each_unit, LineLayout, UnitKernel, UnitPtr, PANEL};
 use super::{
     check_reduce_layout_offset_arithmetic, checked_total_len, reduce_uninit_writer, reduce_writer,
     ReduceWriter,
 };
-use crate::erased_common::{check_dtype, validate_uninit_no_overlap};
+use crate::erased_common::{check_dtype, check_dtype_compiled, validate_uninit_no_overlap};
 use crate::*;
 
 /// Normalization computed by an [`ErasedNormPlan`].
@@ -281,6 +288,7 @@ impl ErasedNormPlan {
                 dtype: dtype.label(),
             });
         }
+        check_dtype_compiled(dtype)?;
         if !(spec.eps.is_finite() && spec.eps >= 0.0) {
             return Err(StridedError::UnsupportedOp {
                 op: "norm with a negative or non-finite eps",
@@ -437,14 +445,19 @@ impl ErasedNormPlan {
         check_dtype(self.dtype, src.dtype())?;
         self.check_layouts(dest.dims(), dest.strides(), src, weight, bias)?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => {
                 let mut writer = reduce_writer::<f32>(dest)?;
                 self.dispatch::<f32, _>(&mut writer, src, weight, bias, exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-f64")]
+            KernelDType::F64 => {
                 let mut writer = reduce_writer::<f64>(dest)?;
                 self.dispatch::<f64, _>(&mut writer, src, weight, bias, exec)
             }
+            _ => Err(StridedError::UnsupportedDType {
+                dtype: self.dtype.label(),
+            }),
         }
     }
 
@@ -514,14 +527,19 @@ impl ErasedNormPlan {
             bias.as_ref(),
         )?;
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => {
                 let mut writer = reduce_uninit_writer::<f32>(dest)?;
                 self.dispatch::<f32, _>(&mut writer, &src, weight.as_ref(), bias.as_ref(), exec)
             }
-            _ => {
+            #[cfg(feature = "dtype-f64")]
+            KernelDType::F64 => {
                 let mut writer = reduce_uninit_writer::<f64>(dest)?;
                 self.dispatch::<f64, _>(&mut writer, &src, weight.as_ref(), bias.as_ref(), exec)
             }
+            _ => Err(StridedError::UnsupportedDType {
+                dtype: self.dtype.label(),
+            }),
         }
     }
 

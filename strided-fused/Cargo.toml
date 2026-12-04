@@ -24,7 +24,23 @@ pulp = { workspace = true, optional = true }
 num-complex.workspace = true
 
 [features]
-default = ["simd"]
+default = [
+    "simd",
+    "dtype-f64",
+    "dtype-f32",
+    "dtype-c64",
+    "dtype-c32",
+    "dtype-i32",
+    "dtype-i64",
+    "dtype-bool",
+]
+dtype-f64 = ["strided-basic/dtype-f64"]
+dtype-f32 = ["strided-basic/dtype-f32"]
+dtype-c64 = ["dtype-f64", "strided-basic/dtype-c64"]
+dtype-c32 = ["dtype-f32", "strided-basic/dtype-c32"]
+dtype-i32 = ["strided-basic/dtype-i32"]
+dtype-i64 = ["strided-basic/dtype-i64"]
+dtype-bool = ["strided-basic/dtype-bool"]
 parallel = ["strided-basic/parallel"]
 simd = ["strided-basic/simd", "dep:pulp"]
 

@@ -26,6 +26,38 @@ pub fn validate_uninit_no_overlap(
         Ok(())
     }
 }
+/// Whether the kernels for `dtype` are compiled into this build.
+///
+/// Governed by the `dtype-*` Cargo features; `dtype-c32` implies `dtype-f32`
+/// and `dtype-c64` implies `dtype-f64`.
+// Every arm is a `cfg!` value, and which of them are `true` depends on the build;
+// with the default features all are, which is what the lint sees.
+#[allow(clippy::match_like_matches_macro)]
+pub(crate) const fn dtype_compiled(dtype: KernelDType) -> bool {
+    match dtype {
+        KernelDType::F32 => cfg!(feature = "dtype-f32"),
+        KernelDType::F64 => cfg!(feature = "dtype-f64"),
+        KernelDType::I32 => cfg!(feature = "dtype-i32"),
+        KernelDType::I64 => cfg!(feature = "dtype-i64"),
+        KernelDType::Bool => cfg!(feature = "dtype-bool"),
+        KernelDType::C32 => cfg!(feature = "dtype-c32"),
+        KernelDType::C64 => cfg!(feature = "dtype-c64"),
+        _ => false,
+    }
+}
+/// Reject a dtype whose kernels were compiled out by the `dtype-*` features.
+///
+/// # Errors
+/// Returns `UnsupportedDType` naming the dtype.
+pub(crate) fn check_dtype_compiled(dtype: KernelDType) -> Result<()> {
+    if dtype_compiled(dtype) {
+        Ok(())
+    } else {
+        Err(StridedError::UnsupportedDType {
+            dtype: dtype.label(),
+        })
+    }
+}
 /// Check a descriptor dtype against a prepared operation.
 ///
 /// # Examples
@@ -59,6 +91,7 @@ pub fn check_dtype(expected: KernelDType, actual: KernelDType) -> Result<()> {
 /// # Errors
 /// Returns `UnsupportedDType` for unimplemented tags.
 pub fn check_static_indexing_dtype(dtype: KernelDType) -> Result<()> {
+    check_dtype_compiled(dtype)?;
     match dtype {
         KernelDType::F32
         | KernelDType::F64

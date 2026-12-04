@@ -5,7 +5,7 @@ use super::{
     check_reduce_layout_offset_arithmetic, checked_total_len, reduce_uninit_writer, reduce_writer,
     ReduceWriter,
 };
-use crate::erased_common::{check_dtype, validate_uninit_no_overlap};
+use crate::erased_common::{check_dtype, check_dtype_compiled, validate_uninit_no_overlap};
 use crate::*;
 use num_complex::{Complex32, Complex64};
 
@@ -356,11 +356,17 @@ impl ErasedScanPlan {
             }};
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => run!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => run!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => run!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => run!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => run!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => run!(Complex64),
             _ => Err(unsupported(self.dtype)),
         }
@@ -417,11 +423,17 @@ impl ErasedScanPlan {
             }};
         }
         match self.dtype {
+            #[cfg(feature = "dtype-f32")]
             KernelDType::F32 => run!(f32),
+            #[cfg(feature = "dtype-f64")]
             KernelDType::F64 => run!(f64),
+            #[cfg(feature = "dtype-i32")]
             KernelDType::I32 => run!(i32),
+            #[cfg(feature = "dtype-i64")]
             KernelDType::I64 => run!(i64),
+            #[cfg(feature = "dtype-c32")]
             KernelDType::C32 => run!(Complex32),
+            #[cfg(feature = "dtype-c64")]
             KernelDType::C64 => run!(Complex64),
             _ => Err(unsupported(self.dtype)),
         }
@@ -564,6 +576,7 @@ fn unsupported(dtype: KernelDType) -> StridedError {
 }
 
 fn check_scan_dtype(dtype: KernelDType) -> Result<()> {
+    check_dtype_compiled(dtype)?;
     match dtype {
         KernelDType::F32
         | KernelDType::F64
