@@ -926,6 +926,12 @@ impl<'a> ErasedRawStridedUninitMut<'a> {
 }
 
 fn ranges_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> Result<bool> {
+    // A zero-length range holds no bytes, so it cannot overlap anything. Without
+    // this guard the half-open test below reports an empty input whose start sits
+    // strictly inside the destination as overlapping (#561).
+    if a_len == 0 || b_len == 0 {
+        return Ok(false);
+    }
     let a_end = a_start
         .checked_add(a_len)
         .ok_or(StridedError::OffsetOverflow)?;

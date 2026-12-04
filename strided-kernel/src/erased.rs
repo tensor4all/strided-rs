@@ -1856,7 +1856,7 @@ fn execute_one_shot_map<T: OneShotScalar>(
     let dest_strides = dest.strides();
     let dest_offset = dest.offset();
     let dest_data = dest.data_as_mut::<T>()?;
-    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1115) needs every index
+    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1121) needs every index
     // reachable from `dest_offset` through `dest_dims`/`dest_strides` inside `dest_data`, and no
     // alias that breaks mutable access. When `dest` was built (`from_slice_mut`,
     // strided-view/src/raw.rs:591, or `from_raw_parts`, strided-view/src/raw.rs:646),
@@ -2261,7 +2261,7 @@ fn erased_raw_ref<'a, T: KernelStorageElement>(
     src: &'a ErasedRawStridedRef<'a>,
 ) -> Result<RawStridedRef<'a, T>> {
     let data = src.data_as::<T>()?;
-    // SAFETY: `RawStridedRef::new_unchecked` (strided-view/src/raw.rs:996) needs every index
+    // SAFETY: `RawStridedRef::new_unchecked` (strided-view/src/raw.rs:1002) needs every index
     // reachable from `src.offset()` through `src.dims()`/`src.strides()` inside `data`. When
     // `src` was built (`from_slice`, strided-view/src/raw.rs:420, or `from_raw_parts`,
     // strided-view/src/raw.rs:473, which `try_as_ref_after_no_overlap` also uses),
@@ -2338,7 +2338,7 @@ fn raw_any_odometer<T: Copy>(
     let mut offset = src.offset();
     loop {
         // SAFETY: every `RawStridedRef` keeps its reachable offsets inside `data`:
-        // `RawStridedRef::new` checks them and `new_unchecked` (strided-view/src/raw.rs:996)
+        // `RawStridedRef::new` checks them and `new_unchecked` (strided-view/src/raw.rs:1002)
         // makes them the caller's contract. Here `src` comes from `erased_raw_ref` (the only
         // caller, `raw_any`, runs at erased.rs:1862), whose proof is at erased.rs:2148. The
         // odometer keeps `coordinates[axis] < dims[axis]` and moves `offset` by whole strides, so
@@ -2523,7 +2523,7 @@ where
             start_indices.offset(),
         )
     };
-    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1115) needs every index
+    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1121) needs every index
     // reachable from `dest_offset` through `dest_dims`/`dest_strides` inside `dest_data`, and no
     // alias that breaks mutable access. When `dest` was built (`from_uninit_slice`,
     // strided-view/src/raw.rs:794, or `from_raw_parts`, strided-view/src/raw.rs:850),

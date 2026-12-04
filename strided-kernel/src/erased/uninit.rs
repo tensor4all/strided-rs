@@ -645,7 +645,7 @@ fn uninit_raw_mut<'a, T: KernelStorageElement>(
     let strides = dest.strides();
     let offset = dest.offset();
     let data = dest.data_as_uninit_mut::<T>()?;
-    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1115) needs every index
+    // SAFETY: `RawStridedMut::new_unchecked` (strided-view/src/raw.rs:1121) needs every index
     // reachable from `offset` through `dims`/`strides` inside `data`, and no alias that breaks
     // mutable access. When `dest` was built (`from_uninit_slice`, strided-view/src/raw.rs:794, or
     // `from_raw_parts`, strided-view/src/raw.rs:850), `validate_bounds`

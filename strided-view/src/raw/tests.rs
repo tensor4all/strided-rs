@@ -196,3 +196,87 @@ fn raw_descriptors_debug_print_layout_without_the_buffer() {
         "RawStridedMut { data_len: 64, dims: [64], strides: [1], offset: 0 }"
     );
 }
+
+#[test]
+fn a_zero_length_range_never_overlaps_another_range() {
+    // #561: the half-open test alone reports an empty range whose start sits
+    // strictly inside the other range as overlapping.
+    let start = 0x1000usize;
+    assert!(!ranges_overlap(start + 32, 0, start, 64).unwrap());
+    assert!(!ranges_overlap(start, 64, start + 32, 0).unwrap());
+    // A non-empty range at the same address still overlaps.
+    assert!(ranges_overlap(start + 32, 8, start, 64).unwrap());
+}
+
+#[test]
+fn a_zero_length_input_inside_its_destination_does_not_overlap() {
+    // #561: an empty input whose base sits strictly inside the destination used
+    // to be reported as overlapping its own destination.
+    let empty_dims = [0usize];
+    let one_dim = [1usize];
+    let strides = [1isize];
+
+    let mut initialized = [1.0f64; 8];
+    let initialized_dest =
+        ErasedRawStridedMut::from_slice_mut(&mut initialized, &[8], &[1], 0).unwrap();
+    // An `f64`-aligned address strictly inside the 64-byte destination.
+    let inside_initialized =
+        NonNull::new(initialized_dest.data.as_mut_ptr().wrapping_add(32)).unwrap();
+    // SAFETY: `from_raw_parts` (raw.rs:204) wants a pointer into an allocation
+    // aligned for `dtype` with `byte_len` readable bytes: `inside_initialized`
+    // sits 32 bytes into the live 64-byte destination, and `byte_len == 0`
+    // claims no byte at all, so nothing is ever read through it. The address is
+    // compared only, which the descriptor contract allows.
+    let empty_input = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::F64,
+            inside_initialized,
+            0,
+            &empty_dims,
+            &strides,
+            0,
+        )
+    }
+    .unwrap();
+    assert!(!empty_input.overlaps_mut(&initialized_dest).unwrap());
+    // The same address with one readable element does overlap, so the empty
+    // guard does not swallow the real case.
+    // SAFETY: as above, with `byte_len == 8`: those 8 bytes lie 32..40 inside
+    // the same live 64-byte destination, and `dims = [1]` reaches offset 0.
+    let non_empty_input = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::F64,
+            inside_initialized,
+            8,
+            &one_dim,
+            &strides,
+            0,
+        )
+    }
+    .unwrap();
+    assert!(non_empty_input.overlaps_mut(&initialized_dest).unwrap());
+
+    let mut uninitialized = [MaybeUninit::<f64>::uninit(); 8];
+    let uninit_dest =
+        ErasedRawStridedUninitMut::from_uninit_slice(&mut uninitialized, &[8], &[1], 0).unwrap();
+    let inside_uninit =
+        NonNull::new(uninit_dest.data.as_mut_ptr().cast::<u8>().wrapping_add(32)).unwrap();
+    // SAFETY: `from_raw_parts` (raw.rs:204) wants a pointer into an allocation
+    // aligned for `dtype` with `byte_len` readable bytes: `inside_uninit` sits
+    // 32 bytes into the live 64-byte destination, and `byte_len == 0` claims no
+    // byte, so nothing is read through it.
+    let empty_uninit_input = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::F64,
+            inside_uninit,
+            0,
+            &empty_dims,
+            &strides,
+            0,
+        )
+    }
+    .unwrap();
+    assert!(!empty_uninit_input
+        .overlaps_uninit_mut(&uninit_dest)
+        .unwrap());
+}
