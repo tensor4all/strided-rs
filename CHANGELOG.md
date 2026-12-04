@@ -6,6 +6,15 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-view`: `ranges_overlap` short-circuits on an empty extent (#561)
+
+`ranges_overlap` compared two half-open byte intervals without an empty guard, so an erased input with
+`byte_len == 0` whose base sat strictly inside the destination was reported as overlapping: `erased_map_into_uninit`
+and every other erased entry that validates through `ErasedRawStridedPtr::overlaps_mut` / `overlaps_uninit_mut`
+returned `StridedError::OverlappingInputOutput { .. }` for a legal empty input. A zero-length range holds no bytes,
+so the predicate now returns `false` as soon as either length is zero. The typed path already treated a zero extent
+as disjoint (`reachable_byte_range`); no public API changes.
+
 ## 0.18.0 (2026-12-05) — breaking
 
 All seven crates move to 0.18.0 together; the intra-family pins are `0.18.0`. `strided-traits` and `strided-view` are
