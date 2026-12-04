@@ -2,10 +2,12 @@
 //! that 0.4.0 exported from its crate root. These paths must keep resolving on
 //! the 0.4 line so downstream crates pinned to `strided-kernel = "0.4"` build.
 
+#[cfg(feature = "dtype-f64")]
 use strided_kernel::{
     fused_elementwise_into, ErasedFusedPlan, ErasedRawStridedMut, ErasedRawStridedRef, Exec,
-    FusedInst, FusedOp, FusedPlan, FusedScalar, KernelDType, StridedView, StridedViewMut,
+    FusedScalar, KernelDType, StridedView, StridedViewMut,
 };
+use strided_kernel::{FusedInst, FusedOp, FusedPlan};
 
 fn add_plan() -> FusedPlan {
     FusedPlan {
@@ -20,8 +22,13 @@ fn add_plan() -> FusedPlan {
     }
 }
 
+#[cfg(feature = "dtype-f64")]
 fn assert_fused_scalar<T: FusedScalar>() {}
 
+// The erased plan compiles for a dtype only when that dtype's feature is on;
+// with `--no-default-features` it returns `UnsupportedDType`. The path-resolution
+// half of this contract is still checked by the (ungated) type-identity test.
+#[cfg(feature = "dtype-f64")]
 #[test]
 fn fused_api_is_reexported_at_0_4_0_paths() {
     assert_fused_scalar::<f64>();
