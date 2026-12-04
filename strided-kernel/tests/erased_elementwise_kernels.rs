@@ -303,15 +303,19 @@ fn map_matches_naive_for_every_op_layout_and_context() {
                         coords(&layout.dims).map(|p| f64_map(op, at(&f, &layout, p))),
                         &format!("f64 {what}"),
                     );
-                    let got = run_map(KernelDType::I64, op, ctx.reborrow(), &i, &layout);
-                    check(
-                        &got,
-                        coords(&layout.dims).map(|p| i64_map(op, at(&i, &layout, p))),
-                        &format!("i64 {what}"),
-                    );
+                    if cfg!(feature = "dtype-i64") {
+                        let got = run_map(KernelDType::I64, op, ctx.reborrow(), &i, &layout);
+                        check(
+                            &got,
+                            coords(&layout.dims).map(|p| i64_map(op, at(&i, &layout, p))),
+                            &format!("i64 {what}"),
+                        );
+                    }
                     // Complex abs and sign are checked in `complex_sign_matches_naive`
                     // and the existing one-shot tests.
-                    if matches!(op, ErasedMapOp::Negate | ErasedMapOp::Conj) {
+                    if cfg!(feature = "dtype-c64")
+                        && matches!(op, ErasedMapOp::Negate | ErasedMapOp::Conj)
+                    {
                         let got = run_map(KernelDType::C64, op, ctx.reborrow(), &c, &layout);
                         check(
                             &got,
@@ -333,6 +337,7 @@ fn map_matches_naive_for_every_op_layout_and_context() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-c64"), ignore = "needs dtype-c64")]
 fn complex_sign_matches_naive() {
     let layout = &layouts(67)[1];
     let c = c64_values(buffer_len(layout), 3);
@@ -397,44 +402,51 @@ fn zip_matches_naive_for_every_op_layout_and_context() {
                             .map(|p| f64_zip(op, at(&fl, lhs_layout, p), at(&fr, rhs_layout, p))),
                         &format!("f64 {what}"),
                     );
-                    let got = run_zip(
-                        KernelDType::I64,
-                        op,
-                        ctx.reborrow(),
-                        (&il, lhs_layout),
-                        (&ir, rhs_layout),
-                    );
-                    check(
-                        &got,
-                        coords(&lhs_layout.dims)
-                            .map(|p| i64_zip(op, at(&il, lhs_layout, p), at(&ir, rhs_layout, p))),
-                        &format!("i64 {what}"),
-                    );
-                    let got = run_zip(
-                        KernelDType::I32,
-                        op,
-                        ctx.reborrow(),
-                        (&jl, lhs_layout),
-                        (&jr, rhs_layout),
-                    );
-                    check(
-                        &got,
-                        coords(&lhs_layout.dims).map(|p| {
-                            i64_zip(
-                                op,
-                                at(&jl, lhs_layout, p) as i64,
-                                at(&jr, rhs_layout, p) as i64,
-                            ) as i32
-                        }),
-                        &format!("i32 {what}"),
-                    );
-                    if matches!(
-                        op,
-                        ErasedZipOp::Add
-                            | ErasedZipOp::Subtract
-                            | ErasedZipOp::Multiply
-                            | ErasedZipOp::Divide
-                    ) {
+                    if cfg!(feature = "dtype-i64") {
+                        let got = run_zip(
+                            KernelDType::I64,
+                            op,
+                            ctx.reborrow(),
+                            (&il, lhs_layout),
+                            (&ir, rhs_layout),
+                        );
+                        check(
+                            &got,
+                            coords(&lhs_layout.dims).map(|p| {
+                                i64_zip(op, at(&il, lhs_layout, p), at(&ir, rhs_layout, p))
+                            }),
+                            &format!("i64 {what}"),
+                        );
+                    }
+                    if cfg!(feature = "dtype-i32") {
+                        let got = run_zip(
+                            KernelDType::I32,
+                            op,
+                            ctx.reborrow(),
+                            (&jl, lhs_layout),
+                            (&jr, rhs_layout),
+                        );
+                        check(
+                            &got,
+                            coords(&lhs_layout.dims).map(|p| {
+                                i64_zip(
+                                    op,
+                                    at(&jl, lhs_layout, p) as i64,
+                                    at(&jr, rhs_layout, p) as i64,
+                                ) as i32
+                            }),
+                            &format!("i32 {what}"),
+                        );
+                    }
+                    if cfg!(feature = "dtype-c64")
+                        && matches!(
+                            op,
+                            ErasedZipOp::Add
+                                | ErasedZipOp::Subtract
+                                | ErasedZipOp::Multiply
+                                | ErasedZipOp::Divide
+                        )
+                    {
                         let got = run_zip(
                             KernelDType::C64,
                             op,

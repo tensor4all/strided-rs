@@ -155,6 +155,10 @@ fn assert_fused_uninit_allocation_parity(mint: &dyn Fn() -> Exec<'static>, fused
 // One test function: the counter is process-global, so concurrently running
 // sibling tests would leak their setup allocations into the counted window.
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c64", feature = "dtype-i64", feature = "dtype-bool")),
+    ignore = "needs dtype-c64, dtype-i64, dtype-bool"
+)]
 fn execute_is_allocation_free_up_to_rank_limit() {
     #[cfg(feature = "parallel")]
     {

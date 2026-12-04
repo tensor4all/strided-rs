@@ -342,20 +342,34 @@ fn check_full<T: Scalar>(len: usize) {
 #[test]
 fn full_reduce_matches_naive_small_odd() {
     for len in [1usize, 7, 9, 63, 64, 65, 1001] {
-        check_full::<f32>(len);
+        if cfg!(feature = "dtype-f32") {
+            check_full::<f32>(len);
+        }
         check_full::<f64>(len);
-        check_full::<i32>(len);
-        check_full::<i64>(len);
-        check_full::<Complex64>(len);
+        if cfg!(feature = "dtype-i32") {
+            check_full::<i32>(len);
+        }
+        if cfg!(feature = "dtype-i64") {
+            check_full::<i64>(len);
+        }
+        if cfg!(feature = "dtype-c64") {
+            check_full::<Complex64>(len);
+        }
     }
 }
 
 #[test]
 fn full_reduce_matches_naive_parallel_sizes() {
     check_full::<f64>(LARGE);
-    check_full::<f32>(LARGE);
-    check_full::<i64>(LARGE);
-    check_full::<Complex64>(LARGE);
+    if cfg!(feature = "dtype-f32") {
+        check_full::<f32>(LARGE);
+    }
+    if cfg!(feature = "dtype-i64") {
+        check_full::<i64>(LARGE);
+    }
+    if cfg!(feature = "dtype-c64") {
+        check_full::<Complex64>(LARGE);
+    }
 }
 
 #[test]
@@ -415,6 +429,7 @@ fn full_reduce_signed_zero_and_infinities() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn full_reduce_integer_overflow_wraps() {
     let dims = [LARGE];
     let strides = [1isize];
@@ -630,11 +645,19 @@ fn check_axes<T: Scalar>(outputs: usize) {
 #[test]
 fn axes_reduce_matches_naive_small_odd() {
     for outputs in [1usize, 5, 16, 17, 33, 51] {
-        check_axes::<f32>(outputs);
+        if cfg!(feature = "dtype-f32") {
+            check_axes::<f32>(outputs);
+        }
         check_axes::<f64>(outputs);
-        check_axes::<i32>(outputs);
-        check_axes::<i64>(outputs);
-        check_axes::<Complex64>(outputs);
+        if cfg!(feature = "dtype-i32") {
+            check_axes::<i32>(outputs);
+        }
+        if cfg!(feature = "dtype-i64") {
+            check_axes::<i64>(outputs);
+        }
+        if cfg!(feature = "dtype-c64") {
+            check_axes::<Complex64>(outputs);
+        }
     }
 }
 
@@ -643,7 +666,9 @@ fn axes_reduce_matches_naive_parallel_sizes() {
     // Parallel worker ranges start in the middle of output tiles.
     let outputs = (1 << 15) + 37;
     check_axes::<f64>(outputs);
-    check_axes::<i32>(outputs);
+    if cfg!(feature = "dtype-i32") {
+        check_axes::<i32>(outputs);
+    }
 }
 
 #[test]

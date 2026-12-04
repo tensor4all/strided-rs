@@ -242,17 +242,19 @@ fn stable_product_alternating_two_and_half_is_exactly_one() {
             ),
             1.0
         );
-        assert_eq!(
-            run_full(
-                KernelDType::F32,
-                ReduceOp::StableProduct,
-                &serial,
-                &f32_input,
-                &dims,
-                &strides
-            ),
-            1.0
-        );
+        if cfg!(feature = "dtype-f32") {
+            assert_eq!(
+                run_full(
+                    KernelDType::F32,
+                    ReduceOp::StableProduct,
+                    &serial,
+                    &f32_input,
+                    &dims,
+                    &strides
+                ),
+                1.0
+            );
+        }
 
         #[cfg(feature = "parallel")]
         with_two_workers(|ctx| {
@@ -267,17 +269,19 @@ fn stable_product_alternating_two_and_half_is_exactly_one() {
                 ),
                 1.0
             );
-            assert_eq!(
-                run_full(
-                    KernelDType::F32,
-                    ReduceOp::StableProduct,
-                    ctx,
-                    &f32_input,
-                    &dims,
-                    &strides
-                ),
-                1.0
-            );
+            if cfg!(feature = "dtype-f32") {
+                assert_eq!(
+                    run_full(
+                        KernelDType::F32,
+                        ReduceOp::StableProduct,
+                        ctx,
+                        &f32_input,
+                        &dims,
+                        &strides
+                    ),
+                    1.0
+                );
+            }
         });
     }
 }
@@ -324,11 +328,15 @@ fn stable_product_extreme_exponents_match_reference() {
     };
 
     check_f64(&Budget::Serial, "serial");
-    check_f32(&Budget::Serial, "serial");
+    if cfg!(feature = "dtype-f32") {
+        check_f32(&Budget::Serial, "serial");
+    }
     #[cfg(feature = "parallel")]
     with_two_workers(|ctx| {
         check_f64(ctx, "2T");
-        check_f32(ctx, "2T");
+        if cfg!(feature = "dtype-f32") {
+            check_f32(ctx, "2T");
+        }
     });
 
     // Axis routes on a matrix of the same values.
@@ -364,23 +372,25 @@ fn stable_product_extreme_exponents_match_reference() {
                 "f64 axis {axis} out[{index}]: got {g:e}, reference {e:e}"
             );
         }
-        let expected32: Vec<f32> = axis_reference_hp_f32(&matrix_f32, &mdims, &mstrides, axis);
-        let got32 = run_axes(
-            KernelDType::F32,
-            ReduceOp::StableProduct,
-            &Budget::Serial,
-            &matrix_f32,
-            &mdims,
-            &mstrides,
-            &[kept],
-            &[1isize],
-            &[axis],
-        );
-        for (index, (&g, &e)) in got32.iter().zip(&expected32).enumerate() {
-            assert!(
-                same_f32(g, e) || relative_close_f32(g, e, mdims[axis]),
-                "f32 axis {axis} out[{index}]: got {g:e}, reference {e:e}"
+        if cfg!(feature = "dtype-f32") {
+            let expected32: Vec<f32> = axis_reference_hp_f32(&matrix_f32, &mdims, &mstrides, axis);
+            let got32 = run_axes(
+                KernelDType::F32,
+                ReduceOp::StableProduct,
+                &Budget::Serial,
+                &matrix_f32,
+                &mdims,
+                &mstrides,
+                &[kept],
+                &[1isize],
+                &[axis],
             );
+            for (index, (&g, &e)) in got32.iter().zip(&expected32).enumerate() {
+                assert!(
+                    same_f32(g, e) || relative_close_f32(g, e, mdims[axis]),
+                    "f32 axis {axis} out[{index}]: got {g:e}, reference {e:e}"
+                );
+            }
         }
     }
 
@@ -416,22 +426,24 @@ fn stable_product_extreme_exponents_match_reference() {
                 "f64 parallel axis out[{index}]: got {g:e}, reference {e:e}"
             );
         }
-        let got32 = run_axes(
-            KernelDType::F32,
-            ReduceOp::StableProduct,
-            ctx,
-            &parallel_f32,
-            &parallel_dims,
-            &parallel_strides,
-            &[LARGE_AXIS_OUTPUTS],
-            &[1isize],
-            &[0],
-        );
-        for (index, (&g, &e)) in got32.iter().zip(&_expected32).enumerate() {
-            assert!(
-                same_f32(g, e) || relative_close_f32(g, e, 31),
-                "f32 parallel axis out[{index}]: got {g:e}, reference {e:e}"
+        if cfg!(feature = "dtype-f32") {
+            let got32 = run_axes(
+                KernelDType::F32,
+                ReduceOp::StableProduct,
+                ctx,
+                &parallel_f32,
+                &parallel_dims,
+                &parallel_strides,
+                &[LARGE_AXIS_OUTPUTS],
+                &[1isize],
+                &[0],
             );
+            for (index, (&g, &e)) in got32.iter().zip(&_expected32).enumerate() {
+                assert!(
+                    same_f32(g, e) || relative_close_f32(g, e, 31),
+                    "f32 parallel axis out[{index}]: got {g:e}, reference {e:e}"
+                );
+            }
         }
     });
 }
@@ -637,43 +649,45 @@ fn stable_product_specials_match_ordered_fold() {
         assert!(same_f64(g, e), "f64 special axis out[{index}]: {g} vs {e}");
     }
 
-    // `f32` full and axis routes.
-    for case in &cases {
-        let case32: Vec<f32> = case.iter().map(|&value| value as f32).collect();
-        let expected = case32
-            .iter()
-            .copied()
-            .fold(1.0f32, |acc, value| acc * value);
-        let dims = [case32.len()];
-        let strides = [1isize];
-        let got = run_full(
+    if cfg!(feature = "dtype-f32") {
+        // `f32` full and axis routes.
+        for case in &cases {
+            let case32: Vec<f32> = case.iter().map(|&value| value as f32).collect();
+            let expected = case32
+                .iter()
+                .copied()
+                .fold(1.0f32, |acc, value| acc * value);
+            let dims = [case32.len()];
+            let strides = [1isize];
+            let got = run_full(
+                KernelDType::F32,
+                ReduceOp::StableProduct,
+                &Budget::Serial,
+                &case32,
+                &dims,
+                &strides,
+            );
+            assert!(
+                same_f32(got, expected),
+                "f32 special full: got {got}, expected {expected}"
+            );
+        }
+        let data32: Vec<f32> = data.iter().map(|&value| value as f32).collect();
+        let expected32 = axis_reference_f32(&data32, &dims, &strides, 1);
+        let got32 = run_axes(
             KernelDType::F32,
             ReduceOp::StableProduct,
             &Budget::Serial,
-            &case32,
+            &data32,
             &dims,
             &strides,
+            &[patterns],
+            &[1isize],
+            &[1],
         );
-        assert!(
-            same_f32(got, expected),
-            "f32 special full: got {got}, expected {expected}"
-        );
-    }
-    let data32: Vec<f32> = data.iter().map(|&value| value as f32).collect();
-    let expected32 = axis_reference_f32(&data32, &dims, &strides, 1);
-    let got32 = run_axes(
-        KernelDType::F32,
-        ReduceOp::StableProduct,
-        &Budget::Serial,
-        &data32,
-        &dims,
-        &strides,
-        &[patterns],
-        &[1isize],
-        &[1],
-    );
-    for (index, (&g, &e)) in got32.iter().zip(&expected32).enumerate() {
-        assert!(same_f32(g, e), "f32 special axis out[{index}]: {g} vs {e}");
+        for (index, (&g, &e)) in got32.iter().zip(&expected32).enumerate() {
+            assert!(same_f32(g, e), "f32 special axis out[{index}]: {g} vs {e}");
+        }
     }
 }
 
@@ -714,24 +728,26 @@ fn stable_product_subnormals_match_ordered_fold() {
         );
     }
 
-    // Subnormal f32 factors.
-    let tiny = f32::from_bits(1);
-    let case: Vec<f32> = (0..257)
-        .map(|index| if index % 2 == 0 { tiny } else { 1.5 })
-        .collect();
-    let expected = case.iter().copied().fold(1.0f32, |acc, value| acc * value);
-    let got = run_full(
-        KernelDType::F32,
-        ReduceOp::StableProduct,
-        &Budget::Serial,
-        &case,
-        &[case.len()],
-        &[1isize],
-    );
-    assert!(
-        same_f32(got, expected),
-        "subnormal f32: {got} vs {expected}"
-    );
+    if cfg!(feature = "dtype-f32") {
+        // Subnormal f32 factors.
+        let tiny = f32::from_bits(1);
+        let case: Vec<f32> = (0..257)
+            .map(|index| if index % 2 == 0 { tiny } else { 1.5 })
+            .collect();
+        let expected = case.iter().copied().fold(1.0f32, |acc, value| acc * value);
+        let got = run_full(
+            KernelDType::F32,
+            ReduceOp::StableProduct,
+            &Budget::Serial,
+            &case,
+            &[case.len()],
+            &[1isize],
+        );
+        assert!(
+            same_f32(got, expected),
+            "subnormal f32: {got} vs {expected}"
+        );
+    }
 }
 
 /// The reassociated product is not required to match the fold bitwise, but on
@@ -765,22 +781,24 @@ fn reassociated_product_matches_ordered_fold_on_normals() {
         "f64 reassociated full: {got} vs {expected}"
     );
 
-    let expected32 = f32_input
-        .iter()
-        .copied()
-        .fold(1.0f32, |acc, value| acc * value);
-    let got32 = run_full(
-        KernelDType::F32,
-        ReduceOp::Product,
-        &Budget::Serial,
-        &f32_input,
-        &dims,
-        &strides,
-    );
-    assert!(
-        relative_close_f32(got32, expected32, f32_input.len()),
-        "f32 reassociated full: {got32} vs {expected32}"
-    );
+    if cfg!(feature = "dtype-f32") {
+        let expected32 = f32_input
+            .iter()
+            .copied()
+            .fold(1.0f32, |acc, value| acc * value);
+        let got32 = run_full(
+            KernelDType::F32,
+            ReduceOp::Product,
+            &Budget::Serial,
+            &f32_input,
+            &dims,
+            &strides,
+        );
+        assert!(
+            relative_close_f32(got32, expected32, f32_input.len()),
+            "f32 reassociated full: {got32} vs {expected32}"
+        );
+    }
 
     // Axis route.
     let mdims = [32usize, 64];
@@ -805,19 +823,21 @@ fn reassociated_product_matches_ordered_fold_on_normals() {
     }
 
     // Integer and empty reductions are exact regardless of order.
-    let integers = [i64::MAX, 3, -5, 7, i64::MIN, 2];
-    let expected = integers
-        .iter()
-        .fold(1i64, |acc, &value| acc.wrapping_mul(value));
-    let got = run_full(
-        KernelDType::I64,
-        ReduceOp::Product,
-        &Budget::Serial,
-        &integers,
-        &[integers.len()],
-        &[1isize],
-    );
-    assert_eq!(got, expected);
+    if cfg!(feature = "dtype-i64") {
+        let integers = [i64::MAX, 3, -5, 7, i64::MIN, 2];
+        let expected = integers
+            .iter()
+            .fold(1i64, |acc, &value| acc.wrapping_mul(value));
+        let got = run_full(
+            KernelDType::I64,
+            ReduceOp::Product,
+            &Budget::Serial,
+            &integers,
+            &[integers.len()],
+            &[1isize],
+        );
+        assert_eq!(got, expected);
+    }
     let got = run_full(
         KernelDType::F64,
         ReduceOp::Product,
@@ -833,6 +853,7 @@ fn reassociated_product_matches_ordered_fold_on_normals() {
 /// that cancels to one is exact, and values with signed-zero components still
 /// match the fold.
 #[test]
+#[cfg_attr(not(feature = "dtype-c64"), ignore = "needs dtype-c64")]
 fn stable_product_complex_is_source_order() {
     let input: Vec<Complex64> = (0..300)
         .map(|index| {
@@ -1027,25 +1048,27 @@ fn stable_product_fixed_bit_rounding_boundaries() {
         0x7ff0_0000_0000_0000
     );
 
-    // f32 subnormal round-to-even: 3 * 2^-150 = 1.5 * 2^-149, halfway between
-    // the subnormals 2^-149 (odd) and 2^-148 (even).
-    let got = full_f32(&[3.0 * pow2_f32(-50), pow2_f32(-100)]);
-    assert_eq!(
-        got.to_bits(),
-        2,
-        "f32 subnormal tie: {} ({:#010x})",
-        got,
-        got.to_bits()
-    );
+    if cfg!(feature = "dtype-f32") {
+        // f32 subnormal round-to-even: 3 * 2^-150 = 1.5 * 2^-149, halfway between
+        // the subnormals 2^-149 (odd) and 2^-148 (even).
+        let got = full_f32(&[3.0 * pow2_f32(-50), pow2_f32(-100)]);
+        assert_eq!(
+            got.to_bits(),
+            2,
+            "f32 subnormal tie: {} ({:#010x})",
+            got,
+            got.to_bits()
+        );
 
-    // f32 signed zero and overflow boundary.
-    assert_eq!(full_f32(&[-0.0, 3.0]).to_bits(), 0x8000_0000);
-    assert_eq!(
-        full_f32(&[pow2_f32(100), pow2_f32(27)]).to_bits(),
-        0x7f00_0000
-    );
-    assert_eq!(
-        full_f32(&[pow2_f32(100), pow2_f32(28)]).to_bits(),
-        0x7f80_0000
-    );
+        // f32 signed zero and overflow boundary.
+        assert_eq!(full_f32(&[-0.0, 3.0]).to_bits(), 0x8000_0000);
+        assert_eq!(
+            full_f32(&[pow2_f32(100), pow2_f32(27)]).to_bits(),
+            0x7f00_0000
+        );
+        assert_eq!(
+            full_f32(&[pow2_f32(100), pow2_f32(28)]).to_bits(),
+            0x7f80_0000
+        );
+    }
 }

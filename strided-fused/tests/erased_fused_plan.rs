@@ -54,6 +54,7 @@ fn erased_fused_plan_executes_f64_binary_add_transposed_layout() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn erased_fused_plan_executes_f32_ternary_clamp() {
     let dims = [3usize];
     let strides = [1isize];
@@ -89,6 +90,7 @@ fn erased_fused_plan_executes_f32_ternary_clamp() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-c32"), ignore = "needs dtype-c32")]
 fn erased_fused_plan_executes_c32_unary_conjugate() {
     let dims = [2usize];
     let strides = [1isize];
@@ -105,6 +107,7 @@ fn erased_fused_plan_executes_c32_unary_conjugate() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-c64"), ignore = "needs dtype-c64")]
 fn erased_fused_plan_executes_c64_binary_multiply() {
     let dims = [2usize];
     let strides = [1isize];
@@ -172,6 +175,7 @@ fn erased_fused_plan_executes_f64_four_input_dag() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_fused_plan_executes_i32_safe_integer_dag() {
     let dims = [3usize];
     let strides = [1isize];
@@ -235,6 +239,7 @@ fn erased_fused_plan_executes_i32_safe_integer_dag() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i64"), ignore = "needs dtype-i64")]
 fn erased_fused_plan_executes_i64_binary_add_transposed_layout() {
     let dims = [2usize, 3];
     let src_strides = [3isize, 1];
@@ -256,6 +261,7 @@ fn erased_fused_plan_executes_i64_binary_add_transposed_layout() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn erased_fused_plan_executes_bool_identity_conj() {
     let dims = [3usize];
     let strides = [1isize];
@@ -370,6 +376,10 @@ fn erased_fused_plan_exposes_dtype_and_plan() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-bool")),
+    ignore = "needs dtype-i32, dtype-bool"
+)]
 fn erased_fused_plan_rejects_unsupported_ops_by_dtype() {
     let unsupported_integer_op =
         ErasedFusedPlan::compile(KernelDType::I32, binary_plan(FusedOp::Divide)).unwrap_err();
@@ -501,6 +511,7 @@ fn erased_fused_plan_executes_multiple_outputs_with_pass_through_and_intermediat
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn erased_fused_plan_executes_multiple_uninit_outputs_for_f32() {
     let dims = [3usize];
     let unit = [1isize];
@@ -554,6 +565,7 @@ fn erased_fused_plan_executes_multiple_uninit_outputs_for_f32() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_fused_plan_executes_multiple_outputs_for_integer_dtype() {
     let dims = [3usize];
     let unit = [1isize];
@@ -877,34 +889,41 @@ fn erased_fused_plan_subtracts_f64_c64_and_i64() {
         );
     }
 
-    let a = [Complex64::new(1.0, 2.0), Complex64::new(-3.0, 0.5)];
-    let b = [Complex64::new(0.25, -1.0), Complex64::new(2.0, 3.0)];
-    let mut dst = [Complex64::new(0.0, 0.0); 2];
-    let dims2 = [2usize];
-    let plan = ErasedFusedPlan::compile(KernelDType::C64, binary_plan(FusedOp::Subtract)).unwrap();
-    let inputs = [
-        ErasedRawStridedRef::from_slice(&a, &dims2, &unit, 0).unwrap(),
-        ErasedRawStridedRef::from_slice(&b, &dims2, &unit, 0).unwrap(),
-    ];
-    let mut dest = ErasedRawStridedMut::from_slice_mut(&mut dst, &dims2, &unit, 0).unwrap();
-    plan.execute(&mut dest, &inputs, Exec::serial()).unwrap();
-    assert_eq!(dst, [Complex64::new(0.75, 3.0), Complex64::new(-5.0, -2.5)]);
+    if cfg!(feature = "dtype-c64") {
+        let a = [Complex64::new(1.0, 2.0), Complex64::new(-3.0, 0.5)];
+        let b = [Complex64::new(0.25, -1.0), Complex64::new(2.0, 3.0)];
+        let mut dst = [Complex64::new(0.0, 0.0); 2];
+        let dims2 = [2usize];
+        let plan =
+            ErasedFusedPlan::compile(KernelDType::C64, binary_plan(FusedOp::Subtract)).unwrap();
+        let inputs = [
+            ErasedRawStridedRef::from_slice(&a, &dims2, &unit, 0).unwrap(),
+            ErasedRawStridedRef::from_slice(&b, &dims2, &unit, 0).unwrap(),
+        ];
+        let mut dest = ErasedRawStridedMut::from_slice_mut(&mut dst, &dims2, &unit, 0).unwrap();
+        plan.execute(&mut dest, &inputs, Exec::serial()).unwrap();
+        assert_eq!(dst, [Complex64::new(0.75, 3.0), Complex64::new(-5.0, -2.5)]);
+    }
 
-    let a = [i64::MIN, 0, 7];
-    let b = [1i64, i64::MIN, 10];
-    let mut dst = [0i64; 3];
-    let dims3 = [3usize];
-    let plan = ErasedFusedPlan::compile(KernelDType::I64, binary_plan(FusedOp::Subtract)).unwrap();
-    let inputs = [
-        ErasedRawStridedRef::from_slice(&a, &dims3, &unit, 0).unwrap(),
-        ErasedRawStridedRef::from_slice(&b, &dims3, &unit, 0).unwrap(),
-    ];
-    let mut dest = ErasedRawStridedMut::from_slice_mut(&mut dst, &dims3, &unit, 0).unwrap();
-    plan.execute(&mut dest, &inputs, Exec::serial()).unwrap();
-    assert_eq!(dst, [i64::MAX, i64::MIN, -3]);
+    if cfg!(feature = "dtype-i64") {
+        let a = [i64::MIN, 0, 7];
+        let b = [1i64, i64::MIN, 10];
+        let mut dst = [0i64; 3];
+        let dims3 = [3usize];
+        let plan =
+            ErasedFusedPlan::compile(KernelDType::I64, binary_plan(FusedOp::Subtract)).unwrap();
+        let inputs = [
+            ErasedRawStridedRef::from_slice(&a, &dims3, &unit, 0).unwrap(),
+            ErasedRawStridedRef::from_slice(&b, &dims3, &unit, 0).unwrap(),
+        ];
+        let mut dest = ErasedRawStridedMut::from_slice_mut(&mut dst, &dims3, &unit, 0).unwrap();
+        plan.execute(&mut dest, &inputs, Exec::serial()).unwrap();
+        assert_eq!(dst, [i64::MAX, i64::MIN, -3]);
+    }
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn erased_fused_plan_rejects_bool_subtract() {
     let err =
         ErasedFusedPlan::compile(KernelDType::Bool, binary_plan(FusedOp::Subtract)).unwrap_err();

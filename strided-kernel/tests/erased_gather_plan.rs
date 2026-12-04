@@ -64,6 +64,7 @@ fn erased_gather_plan_executes_f64_column_gather_with_i64_indices() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn erased_gather_plan_executes_f32_windows_with_i32_indices_and_clamping() {
     let operand_dims = [4usize];
     let operand_strides = [1isize];
@@ -155,17 +156,27 @@ where
 #[test]
 fn erased_gather_plan_executes_supported_value_dtype_set() {
     assert_supported_take(KernelDType::F64, &[1.0f64, 2.0]);
-    assert_supported_take(KernelDType::I32, &[1i32, 2]);
-    assert_supported_take(KernelDType::I64, &[1i64, 2]);
-    assert_supported_take(KernelDType::Bool, &[false, true]);
-    assert_supported_take(
-        KernelDType::C32,
-        &[Complex32::new(1.0, -1.0), Complex32::new(2.0, 3.0)],
-    );
-    assert_supported_take(
-        KernelDType::C64,
-        &[Complex64::new(1.0, -1.0), Complex64::new(2.0, 3.0)],
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_supported_take(KernelDType::I32, &[1i32, 2]);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_supported_take(KernelDType::I64, &[1i64, 2]);
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_supported_take(KernelDType::Bool, &[false, true]);
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_supported_take(
+            KernelDType::C32,
+            &[Complex32::new(1.0, -1.0), Complex32::new(2.0, 3.0)],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_supported_take(
+            KernelDType::C64,
+            &[Complex64::new(1.0, -1.0), Complex64::new(2.0, 3.0)],
+        );
+    }
 }
 
 #[test]
@@ -309,6 +320,7 @@ fn generic_gather_replays_ranked_windows_in_both_output_orders() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn generic_gather_reads_fresh_multi_component_index_vectors() {
     let operand_dims = [3usize, 4];
     let operand_strides = [1isize, 3];

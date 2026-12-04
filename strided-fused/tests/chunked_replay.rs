@@ -467,6 +467,7 @@ fn chunked_replay_handles_several_blocks_with_different_bases() {
 /// The erased uninitialized entry, which is what tenferro's fused lane calls,
 /// agrees bitwise with ten per-instruction `tanh` passes.
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn erased_uninitialized_replay_matches_per_instruction_dispatch() {
     use strided_basic::{
         ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, KernelDType,

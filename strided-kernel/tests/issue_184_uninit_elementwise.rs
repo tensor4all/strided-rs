@@ -335,47 +335,59 @@ fn erased_fused_uninitialized_matches_initialized_for_every_dtype_and_specializa
         .collect(),
     };
 
-    assert_fused_differential(
-        KernelDType::Bool,
-        &[vec![true, false]],
-        unary(FusedOp::Conj),
-    );
-    assert_fused_differential(
-        KernelDType::F32,
-        &[vec![1.0f32, 2.0], vec![3.0, 4.0]],
-        binary(FusedOp::Add),
-    );
+    if cfg!(feature = "dtype-bool") {
+        assert_fused_differential(
+            KernelDType::Bool,
+            &[vec![true, false]],
+            unary(FusedOp::Conj),
+        );
+    }
+    if cfg!(feature = "dtype-f32") {
+        assert_fused_differential(
+            KernelDType::F32,
+            &[vec![1.0f32, 2.0], vec![3.0, 4.0]],
+            binary(FusedOp::Add),
+        );
+    }
     assert_fused_differential(
         KernelDType::F64,
         &[vec![1.0f64, 2.0], vec![3.0, 4.0]],
         binary(FusedOp::Add),
     );
-    assert_fused_differential(
-        KernelDType::I32,
-        &[vec![i32::MAX, 2], vec![1, 4]],
-        binary(FusedOp::Add),
-    );
-    assert_fused_differential(
-        KernelDType::I64,
-        &[vec![i64::MAX, 2], vec![1, 4]],
-        binary(FusedOp::Add),
-    );
-    assert_fused_differential(
-        KernelDType::C32,
-        &[
-            vec![Complex32::new(1.0, 2.0), Complex32::new(2.0, 1.0)],
-            vec![Complex32::new(3.0, 1.0), Complex32::new(4.0, 2.0)],
-        ],
-        binary(FusedOp::Multiply),
-    );
-    assert_fused_differential(
-        KernelDType::C64,
-        &[
-            vec![Complex64::new(1.0, 2.0), Complex64::new(2.0, 1.0)],
-            vec![Complex64::new(3.0, 1.0), Complex64::new(4.0, 2.0)],
-        ],
-        binary(FusedOp::Multiply),
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_fused_differential(
+            KernelDType::I32,
+            &[vec![i32::MAX, 2], vec![1, 4]],
+            binary(FusedOp::Add),
+        );
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_fused_differential(
+            KernelDType::I64,
+            &[vec![i64::MAX, 2], vec![1, 4]],
+            binary(FusedOp::Add),
+        );
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_fused_differential(
+            KernelDType::C32,
+            &[
+                vec![Complex32::new(1.0, 2.0), Complex32::new(2.0, 1.0)],
+                vec![Complex32::new(3.0, 1.0), Complex32::new(4.0, 2.0)],
+            ],
+            binary(FusedOp::Multiply),
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_fused_differential(
+            KernelDType::C64,
+            &[
+                vec![Complex64::new(1.0, 2.0), Complex64::new(2.0, 1.0)],
+                vec![Complex64::new(3.0, 1.0), Complex64::new(4.0, 2.0)],
+            ],
+            binary(FusedOp::Multiply),
+        );
+    }
 
     assert_fused_differential(
         KernelDType::F64,
@@ -495,6 +507,7 @@ fn erased_fused_uninitialized_matches_initialized_for_every_dtype_and_specializa
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn erased_fused_uninitialized_replay_writes_valid_bool_output() {
     let lhs = [true, false, true, false];
     let dims = [4usize];
@@ -550,6 +563,7 @@ fn typed_uninitialized_validation_errors_leave_sentinels_untouched() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_fused_validation_errors_precede_writes_and_overlap_precedes_shared_refs() {
     let dims = [4usize];
     let strides = [1isize];
@@ -712,6 +726,7 @@ fn partial_write_panic_leaves_maybe_uninit_destination_safe_to_drop() {
 
 #[cfg(feature = "parallel")]
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_fused_uninitialized_parallel_replay_preserves_wrapping_integer_semantics() {
     let len = (32 * 1024) + 65;
     let lhs = vec![i32::MAX; len];

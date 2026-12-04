@@ -322,6 +322,7 @@ fn scan_f64_matches_reference_across_layouts_axes_and_options() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn scan_panel_mode_covers_partial_panels() {
     // Axis 1 of a column-major (130, 9) matrix is strided while axis 0 is
     // contiguous: the scan runs in panels of 64, 64 and 2 lines.
@@ -352,6 +353,10 @@ fn scan_panel_mode_covers_partial_panels() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn scan_integer_dtypes_wrap() {
     let dims = [6usize, 3, 2];
     for (src_layout, dest_layout) in layout_pairs(&dims) {
@@ -389,6 +394,10 @@ fn scan_integer_dtypes_wrap() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c64", feature = "dtype-c32")),
+    ignore = "needs dtype-c64, dtype-c32"
+)]
 fn scan_complex_dtypes_match_reference() {
     let dims = [4usize, 3, 2];
     for (src_layout, dest_layout) in layout_pairs(&dims) {
@@ -766,53 +775,59 @@ fn argreduce_real_matches_reference_across_layouts() {
                             0.0,
                             key,
                         );
+                        if cfg!(feature = "dtype-f32") {
+                            check_arg(
+                                KernelDType::F32,
+                                op,
+                                &src_layout,
+                                axis,
+                                salt == 12,
+                                |c| tricky(c, salt, nan) as f32,
+                                0.0,
+                                move |x: f32| key(x as f64),
+                            );
+                        }
+                    }
+                    if cfg!(feature = "dtype-i32") {
                         check_arg(
-                            KernelDType::F32,
+                            KernelDType::I32,
                             op,
                             &src_layout,
                             axis,
-                            salt == 12,
-                            |c| tricky(c, salt, nan) as f32,
-                            0.0,
-                            move |x: f32| key(x as f64),
+                            false,
+                            |c| match (c[0] + c[1] + c[2]) % 5 {
+                                0 => i32::MIN,
+                                1 => i32::MAX,
+                                other => other as i32 - 2,
+                            },
+                            0,
+                            move |x: i32| {
+                                if matches!(op, ArgReduceOp::MaxAbs | ArgReduceOp::MinAbs) {
+                                    x.unsigned_abs() as f64
+                                } else {
+                                    x as f64
+                                }
+                            },
                         );
                     }
-                    check_arg(
-                        KernelDType::I32,
-                        op,
-                        &src_layout,
-                        axis,
-                        false,
-                        |c| match (c[0] + c[1] + c[2]) % 5 {
-                            0 => i32::MIN,
-                            1 => i32::MAX,
-                            other => other as i32 - 2,
-                        },
-                        0,
-                        move |x: i32| {
-                            if matches!(op, ArgReduceOp::MaxAbs | ArgReduceOp::MinAbs) {
-                                x.unsigned_abs() as f64
-                            } else {
-                                x as f64
-                            }
-                        },
-                    );
-                    check_arg(
-                        KernelDType::I64,
-                        op,
-                        &src_layout,
-                        axis,
-                        true,
-                        |c| (c[0] as i64 * 7 + c[1] as i64 * 3 + c[2] as i64) % 5 - 2,
-                        0,
-                        move |x: i64| {
-                            if matches!(op, ArgReduceOp::MaxAbs | ArgReduceOp::MinAbs) {
-                                x.unsigned_abs() as f64
-                            } else {
-                                x as f64
-                            }
-                        },
-                    );
+                    if cfg!(feature = "dtype-i64") {
+                        check_arg(
+                            KernelDType::I64,
+                            op,
+                            &src_layout,
+                            axis,
+                            true,
+                            |c| (c[0] as i64 * 7 + c[1] as i64 * 3 + c[2] as i64) % 5 - 2,
+                            0,
+                            move |x: i64| {
+                                if matches!(op, ArgReduceOp::MaxAbs | ArgReduceOp::MinAbs) {
+                                    x.unsigned_abs() as f64
+                                } else {
+                                    x as f64
+                                }
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -820,6 +835,10 @@ fn argreduce_real_matches_reference_across_layouts() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c64", feature = "dtype-c32")),
+    ignore = "needs dtype-c64, dtype-c32"
+)]
 fn argreduce_complex_magnitude_is_overflow_safe_and_nan_aware() {
     // |1e300 + 1e300 i| and |1e300| differ although their squared moduli
     // both overflow to infinity.
@@ -900,10 +919,12 @@ fn argreduce_rejects_invalid_contracts() {
         compile(Bool, I64, Max, &[2], &[1], &[], &[], 0),
         Err(StridedError::UnsupportedDType { .. })
     ));
-    assert!(matches!(
-        compile(C32, I64, Min, &[2], &[1], &[], &[], 0),
-        Err(StridedError::UnsupportedOp { .. })
-    ));
+    if cfg!(feature = "dtype-c32") {
+        assert!(matches!(
+            compile(C32, I64, Min, &[2], &[1], &[], &[], 0),
+            Err(StridedError::UnsupportedOp { .. })
+        ));
+    }
     assert!(matches!(
         compile(F64, F64, Max, &[2], &[1], &[], &[], 0),
         Err(StridedError::UnsupportedDType { .. })
@@ -1208,15 +1229,17 @@ fn norm_matches_reference_across_layouts_kinds_and_affine() {
                             affine,
                             |c| 3.0 + noise(c, 41) * 2.0,
                         );
-                        check_norm::<f32>(
-                            kind,
-                            &src_layout,
-                            &dest_layout,
-                            axis,
-                            1e-6,
-                            affine,
-                            |c| noise(c, 42),
-                        );
+                        if cfg!(feature = "dtype-f32") {
+                            check_norm::<f32>(
+                                kind,
+                                &src_layout,
+                                &dest_layout,
+                                axis,
+                                1e-6,
+                                affine,
+                                |c| noise(c, 42),
+                            );
+                        }
                     }
                 }
             }
@@ -1225,6 +1248,7 @@ fn norm_matches_reference_across_layouts_kinds_and_affine() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn norm_feature_first_decode_shapes() {
     // The #2006 workload: (d, length, batch) normalized over d.
     for (d, len, batch) in [(1024usize, 8usize, 1usize), (64, 3, 2), (17, 1, 1)] {
@@ -1301,6 +1325,7 @@ fn norm_zero_variance_eps_and_nonfinite_lines() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn norm_empty_axis_and_empty_lines_write_nothing() {
     for dims in [[0usize, 3], [3, 0]] {
         for axis in 0..2 {

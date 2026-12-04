@@ -122,26 +122,40 @@ fn map_uninit_matches_initialized_entry_for_every_dtype_and_op() {
         for op in ops {
             let (got, want) = run_map::<f64, f64>(KernelDType::F64, op, &reals, ctx.reborrow());
             assert_eq!(got, want);
-            let (got, want) = run_map::<i64, i64>(KernelDType::I64, op, &ints, ctx.reborrow());
-            assert_eq!(got, want);
-            if op == ErasedMapOp::Abs {
-                let (got, want) =
-                    run_map::<Complex64, f64>(KernelDType::C64, op, &complex, ctx.reborrow());
-                assert_eq!(got, want);
-            } else {
-                let (got, want) =
-                    run_map::<Complex64, Complex64>(KernelDType::C64, op, &complex, ctx.reborrow());
+            if cfg!(feature = "dtype-i64") {
+                let (got, want) = run_map::<i64, i64>(KernelDType::I64, op, &ints, ctx.reborrow());
                 assert_eq!(got, want);
             }
+            if cfg!(feature = "dtype-c64") {
+                if op == ErasedMapOp::Abs {
+                    let (got, want) =
+                        run_map::<Complex64, f64>(KernelDType::C64, op, &complex, ctx.reborrow());
+                    assert_eq!(got, want);
+                } else {
+                    let (got, want) = run_map::<Complex64, Complex64>(
+                        KernelDType::C64,
+                        op,
+                        &complex,
+                        ctx.reborrow(),
+                    );
+                    assert_eq!(got, want);
+                }
+            }
         }
-        let bools: Vec<bool> = (0..12).map(|i| i % 3 == 0).collect();
-        let (got, want) =
-            run_map::<bool, bool>(KernelDType::Bool, ErasedMapOp::Conj, &bools, ctx.reborrow());
-        assert_eq!(got, want);
+        if cfg!(feature = "dtype-bool") {
+            let bools: Vec<bool> = (0..12).map(|i| i % 3 == 0).collect();
+            let (got, want) =
+                run_map::<bool, bool>(KernelDType::Bool, ErasedMapOp::Conj, &bools, ctx.reborrow());
+            assert_eq!(got, want);
+        }
     }
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c64", feature = "dtype-c32")),
+    ignore = "needs dtype-c64, dtype-c32"
+)]
 fn complex_sign_keeps_unit_phase_for_tiny_magnitudes() {
     let input = [
         Complex64::new(3e-200, 4e-200),
@@ -267,22 +281,28 @@ fn zip_uninit_matches_initialized_entry_including_nan_and_wrapping() {
         for op in ops {
             let (got, want) = run_zip(KernelDType::F64, op, &lhs, &rhs, ctx.reborrow());
             assert!(same_bits(&got.unwrap(), &want.unwrap()), "{op:?}");
-            let (got, want) = run_zip(KernelDType::I64, op, &ints_lhs, &ints_rhs, ctx.reborrow());
-            assert_eq!(got.unwrap(), want.unwrap(), "{op:?}");
+            if cfg!(feature = "dtype-i64") {
+                let (got, want) =
+                    run_zip(KernelDType::I64, op, &ints_lhs, &ints_rhs, ctx.reborrow());
+                assert_eq!(got.unwrap(), want.unwrap(), "{op:?}");
+            }
         }
     }
-    // Wrapping integer semantics, independent of the initialized entry.
-    let (got, _) = run_zip(
-        KernelDType::I64,
-        ErasedZipOp::Multiply,
-        &[i64::MAX; 12],
-        &[2; 12],
-        Exec::serial(),
-    );
-    assert!(got.unwrap().iter().all(|&v| v == -2));
+    if cfg!(feature = "dtype-i64") {
+        // Wrapping integer semantics, independent of the initialized entry.
+        let (got, _) = run_zip(
+            KernelDType::I64,
+            ErasedZipOp::Multiply,
+            &[i64::MAX; 12],
+            &[2; 12],
+            Exec::serial(),
+        );
+        assert!(got.unwrap().iter().all(|&v| v == -2));
+    }
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn zip_uninit_rejects_integer_zero_divisor_before_writes_at_high_rank() {
     // Rank 9 exceeds the fused-rank limit, so the heap odometer is used.
     let dims = [2usize, 1, 2, 1, 2, 1, 2, 1, 2];
@@ -372,30 +392,36 @@ fn compare_uninit_follows_partial_ord_and_rejects_complex_ordering() {
         let want: Vec<bool> = lhs.iter().zip(&rhs).map(|(&a, &b)| f(a, b)).collect();
         assert_eq!(compare(KernelDType::F64, op, &lhs, &rhs).unwrap(), want);
     }
-    assert_eq!(
-        compare(KernelDType::I32, CompareOp::Ge, &[1i32, -5, 9], &[1, 0, 10]).unwrap(),
-        [true, false, false]
-    );
-    assert_eq!(
-        compare(
-            KernelDType::Bool,
-            CompareOp::Lt,
-            &[false, true],
-            &[true, true]
-        )
-        .unwrap(),
-        [true, false]
-    );
-    let a = [Complex32::new(1.0, 2.0), Complex32::new(1.0, 0.0)];
-    let b = [Complex32::new(1.0, 2.0), Complex32::new(1.0, 1.0)];
-    assert_eq!(
-        compare(KernelDType::C32, CompareOp::Eq, &a, &b).unwrap(),
-        [true, false]
-    );
-    assert!(matches!(
-        compare(KernelDType::C32, CompareOp::Lt, &a, &b),
-        Err(StridedError::UnsupportedOp { .. })
-    ));
+    if cfg!(feature = "dtype-i32") {
+        assert_eq!(
+            compare(KernelDType::I32, CompareOp::Ge, &[1i32, -5, 9], &[1, 0, 10]).unwrap(),
+            [true, false, false]
+        );
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_eq!(
+            compare(
+                KernelDType::Bool,
+                CompareOp::Lt,
+                &[false, true],
+                &[true, true]
+            )
+            .unwrap(),
+            [true, false]
+        );
+    }
+    if cfg!(feature = "dtype-c32") {
+        let a = [Complex32::new(1.0, 2.0), Complex32::new(1.0, 0.0)];
+        let b = [Complex32::new(1.0, 2.0), Complex32::new(1.0, 1.0)];
+        assert_eq!(
+            compare(KernelDType::C32, CompareOp::Eq, &a, &b).unwrap(),
+            [true, false]
+        );
+        assert!(matches!(
+            compare(KernelDType::C32, CompareOp::Lt, &a, &b),
+            Err(StridedError::UnsupportedOp { .. })
+        ));
+    }
 }
 
 #[test]
@@ -438,25 +464,37 @@ fn select_uninit_matches_naive_for_every_dtype_with_strided_and_broadcast_operan
             }
         }
     }
-    check(KernelDType::F32, &pred, &pred_ref, &[1.5f32; 12], -2.0);
+    if cfg!(feature = "dtype-f32") {
+        check(KernelDType::F32, &pred, &pred_ref, &[1.5f32; 12], -2.0);
+    }
     check(KernelDType::F64, &pred, &pred_ref, &f64_values(1), -3.25);
-    check(KernelDType::I32, &pred, &pred_ref, &[4i32; 12], -1);
-    check(KernelDType::I64, &pred, &pred_ref, &i64_values(2), 0);
-    check(KernelDType::Bool, &pred, &pred_ref, &[true; 12], false);
-    check(
-        KernelDType::C32,
-        &pred,
-        &pred_ref,
-        &[Complex32::new(1.0, -1.0); 12],
-        Complex32::new(0.0, 2.0),
-    );
-    check(
-        KernelDType::C64,
-        &pred,
-        &pred_ref,
-        &[Complex64::new(1.0, -1.0); 12],
-        Complex64::new(0.0, 2.0),
-    );
+    if cfg!(feature = "dtype-i32") {
+        check(KernelDType::I32, &pred, &pred_ref, &[4i32; 12], -1);
+    }
+    if cfg!(feature = "dtype-i64") {
+        check(KernelDType::I64, &pred, &pred_ref, &i64_values(2), 0);
+    }
+    if cfg!(feature = "dtype-bool") {
+        check(KernelDType::Bool, &pred, &pred_ref, &[true; 12], false);
+    }
+    if cfg!(feature = "dtype-c32") {
+        check(
+            KernelDType::C32,
+            &pred,
+            &pred_ref,
+            &[Complex32::new(1.0, -1.0); 12],
+            Complex32::new(0.0, 2.0),
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        check(
+            KernelDType::C64,
+            &pred,
+            &pred_ref,
+            &[Complex64::new(1.0, -1.0); 12],
+            Complex64::new(0.0, 2.0),
+        );
+    }
 }
 
 fn clamp<T: KernelStorageElement + Copy>(
@@ -492,24 +530,28 @@ fn clamp_uninit_propagates_nan_and_prefers_hi_when_bounds_cross() {
         &[1.0, 1.0, 1.0, 1.0, 1.0, f64::NAN, 1.0],
     )
     .unwrap();
-    assert_eq!(&got[..3], &[0.0, 0.5, 1.0]);
-    assert!(got[3].is_nan() && got[4].is_nan() && got[5].is_nan());
-    assert_eq!(got[6], 1.0);
-    assert_eq!(
-        clamp(
-            KernelDType::I64,
-            &[i64::MIN, 3, i64::MAX],
-            &[-1, -1, -1],
-            &[4, 4, 4]
-        )
-        .unwrap(),
-        [-1, 3, 4]
-    );
-    assert_eq!(
-        clamp(KernelDType::F32, &[-0.0f32], &[0.0], &[1.0]).unwrap()[0].to_bits(),
-        0.0f32.to_bits(),
-        "maximum(lo, x) keeps lo on ties"
-    );
+    if cfg!(feature = "dtype-i64") {
+        assert_eq!(&got[..3], &[0.0, 0.5, 1.0]);
+        assert!(got[3].is_nan() && got[4].is_nan() && got[5].is_nan());
+        assert_eq!(got[6], 1.0);
+        assert_eq!(
+            clamp(
+                KernelDType::I64,
+                &[i64::MIN, 3, i64::MAX],
+                &[-1, -1, -1],
+                &[4, 4, 4]
+            )
+            .unwrap(),
+            [-1, 3, 4]
+        );
+    }
+    if cfg!(feature = "dtype-f32") {
+        assert_eq!(
+            clamp(KernelDType::F32, &[-0.0f32], &[0.0], &[1.0]).unwrap()[0].to_bits(),
+            0.0f32.to_bits(),
+            "maximum(lo, x) keeps lo on ties"
+        );
+    }
     assert!(matches!(
         clamp(KernelDType::Bool, &[true], &[false], &[true]),
         Err(StridedError::UnsupportedDType { .. })
@@ -624,36 +666,42 @@ fn broadcast_mul_uninit_matches_naive_batched_outer_product() {
         .unwrap();
         assert_eq!(got, want);
     }
-    let lhs_c: Vec<Complex64> = lhs.iter().map(|&v| Complex64::new(v, -v)).collect();
-    let rhs_c: Vec<Complex64> = rhs.iter().map(|&v| Complex64::new(0.5, v)).collect();
-    let want = naive_broadcast_mul(
-        &out_dims,
-        &lhs_c,
-        &lhs_strides,
-        &[2, 0],
-        &rhs_c,
-        &rhs_strides,
-        &[1, 2],
-        |a, b| a * b,
-    );
-    let lhs_ref = ErasedRawStridedRef::from_slice(&lhs_c, &[2, 3], &lhs_strides, 0).unwrap();
-    let rhs_ref = ErasedRawStridedRef::from_slice(&rhs_c, &[4, 2], &rhs_strides, 0).unwrap();
-    let got = broadcast_mul::<Complex64>(
-        KernelDType::C64,
-        &out_dims,
-        &out_strides,
-        24,
-        &lhs_ref,
-        &[2, 0],
-        &rhs_ref,
-        &[1, 2],
-        Exec::serial(),
-    )
-    .unwrap();
-    assert_eq!(got, want);
+    if cfg!(feature = "dtype-c64") {
+        let lhs_c: Vec<Complex64> = lhs.iter().map(|&v| Complex64::new(v, -v)).collect();
+        let rhs_c: Vec<Complex64> = rhs.iter().map(|&v| Complex64::new(0.5, v)).collect();
+        let want = naive_broadcast_mul(
+            &out_dims,
+            &lhs_c,
+            &lhs_strides,
+            &[2, 0],
+            &rhs_c,
+            &rhs_strides,
+            &[1, 2],
+            |a, b| a * b,
+        );
+        let lhs_ref = ErasedRawStridedRef::from_slice(&lhs_c, &[2, 3], &lhs_strides, 0).unwrap();
+        let rhs_ref = ErasedRawStridedRef::from_slice(&rhs_c, &[4, 2], &rhs_strides, 0).unwrap();
+        let got = broadcast_mul::<Complex64>(
+            KernelDType::C64,
+            &out_dims,
+            &out_strides,
+            24,
+            &lhs_ref,
+            &[2, 0],
+            &rhs_ref,
+            &[1, 2],
+            Exec::serial(),
+        )
+        .unwrap();
+        assert_eq!(got, want);
+    }
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn broadcast_mul_uninit_wraps_integer_overflow_and_broadcasts_scalars() {
     let lhs = [i32::MAX, 3, i32::MIN];
     let rhs = [2i32];

@@ -2,7 +2,10 @@ mod common;
 use common::Budget;
 use core::fmt::Debug;
 use core::mem::MaybeUninit;
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use strided_basic::Exec;
 use strided_basic::{
     ErasedRawStridedMut, ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut,
@@ -72,6 +75,7 @@ macro_rules! differential {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 differential!(f32_full, f32, KernelDType::F32, vec![1.0, -2.0, 3.0, 4.0]);
 differential!(
     f64_full,
@@ -79,8 +83,11 @@ differential!(
     KernelDType::F64,
     vec![1.0e16, 1.0, 1.0, -1.0e16, -0.0, 0.0]
 );
+#[cfg(feature = "dtype-i32")]
 differential!(i32_full, i32, KernelDType::I32, vec![i32::MAX, 1, -3, 4]);
+#[cfg(feature = "dtype-i64")]
 differential!(i64_full, i64, KernelDType::I64, vec![i64::MAX, 2, -3, 4]);
+#[cfg(feature = "dtype-c32")]
 differential!(
     c32_full,
     Complex32,
@@ -92,6 +99,7 @@ differential!(
         Complex32::new(4.0, 0.5)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 differential!(
     c64_full,
     Complex64,

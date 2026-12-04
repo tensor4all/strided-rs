@@ -95,6 +95,7 @@ fn bounded_one_shot_rejects_noninjective_destination_before_raw_replay() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i64"), ignore = "needs dtype-i64")]
 fn large_erased_copy_matches_serial() {
     const ROWS: usize = 257;
     const COLS: usize = 129;
@@ -119,6 +120,7 @@ fn large_erased_copy_matches_serial() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn large_erased_axis_reduce_matches_serial() {
     let src_dims = [LARGE_LEN, 2usize];
     let src_strides = [1isize, LARGE_LEN as isize];
@@ -292,6 +294,7 @@ fn generic_gather_matches_across_threshold_for_initialized_and_uninit_outputs() 
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn large_erased_dynamic_slice_and_update_match_serial() {
     let operand_dims = [LARGE_LEN + 128];
     let operand_strides = [1isize];
@@ -369,6 +372,7 @@ fn large_erased_dynamic_slice_and_update_match_serial() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn dynamic_slice_and_update_match_serial_at_threshold_boundaries() {
     const THRESHOLD: usize = 1 << 15;
     for len in [THRESHOLD - 2, THRESHOLD, THRESHOLD + 2] {
@@ -443,6 +447,7 @@ fn dynamic_slice_and_update_match_serial_at_threshold_boundaries() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn large_erased_pad_matches_serial() {
     let operand_dims = [LARGE_LEN];
     let operand_strides = [1isize];
@@ -480,6 +485,7 @@ fn large_erased_pad_matches_serial() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn generic_pad_matches_serial_at_threshold_boundaries() {
     for len in [(1usize << 15) - 1, 1usize << 15, (1usize << 15) + 1] {
         let dims = [1usize, len];
@@ -562,6 +568,7 @@ fn large_erased_scatter_matches_serial_with_overlaps() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i64"), ignore = "needs dtype-i64")]
 fn large_erased_concatenate_matches_serial_for_initialized_and_uninit_outputs() {
     // Several segments, one reversed, odd total above the threshold.
     let lens = [LARGE_LEN / 3, 17usize, LARGE_LEN / 2 + 3, 0, 1001];

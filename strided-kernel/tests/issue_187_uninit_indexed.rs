@@ -12,7 +12,10 @@ fn bounded(threads: usize) -> Exec<'static> {
 }
 
 use core::{mem::MaybeUninit, ptr::NonNull};
-use num_complex::{Complex32, Complex64};
+#[cfg(feature = "dtype-c32")]
+use num_complex::Complex32;
+#[cfg(feature = "dtype-c64")]
+use num_complex::Complex64;
 use strided_kernel::{
     ErasedDynamicSlicePlan, ErasedDynamicUpdateSlicePlan, ErasedGatherPlan, ErasedRawStridedMut,
     ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, ErasedReducePlan,
@@ -75,6 +78,7 @@ macro_rules! gather_dtype {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 gather_dtype!(
     gather_f32_i32,
     f32,
@@ -83,6 +87,7 @@ gather_dtype!(
     KernelDType::I32,
     vec![1.0, 2.0, 3.0]
 );
+#[cfg(feature = "dtype-f32")]
 gather_dtype!(
     gather_f32_i64,
     f32,
@@ -107,6 +112,7 @@ gather_dtype!(
     KernelDType::I64,
     vec![1.0, 2.0, 3.0]
 );
+#[cfg(feature = "dtype-i32")]
 gather_dtype!(
     gather_i32_i32,
     i32,
@@ -115,6 +121,7 @@ gather_dtype!(
     KernelDType::I32,
     vec![1, 2, 3]
 );
+#[cfg(feature = "dtype-i32")]
 gather_dtype!(
     gather_i32_i64,
     i32,
@@ -123,6 +130,7 @@ gather_dtype!(
     KernelDType::I64,
     vec![1, 2, 3]
 );
+#[cfg(feature = "dtype-i64")]
 gather_dtype!(
     gather_i64_i32,
     i64,
@@ -131,6 +139,7 @@ gather_dtype!(
     KernelDType::I32,
     vec![1, 2, 3]
 );
+#[cfg(feature = "dtype-i64")]
 gather_dtype!(
     gather_i64_i64,
     i64,
@@ -139,6 +148,7 @@ gather_dtype!(
     KernelDType::I64,
     vec![1, 2, 3]
 );
+#[cfg(feature = "dtype-c32")]
 gather_dtype!(
     gather_c32,
     Complex32,
@@ -151,6 +161,7 @@ gather_dtype!(
         Complex32::new(3.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 gather_dtype!(
     gather_c64,
     Complex64,
@@ -163,6 +174,7 @@ gather_dtype!(
         Complex64::new(3.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-bool")]
 gather_dtype!(
     gather_bool_i32,
     bool,
@@ -171,6 +183,7 @@ gather_dtype!(
     KernelDType::I32,
     vec![true, false, true]
 );
+#[cfg(feature = "dtype-bool")]
 gather_dtype!(
     gather_bool_i64,
     bool,
@@ -179,6 +192,7 @@ gather_dtype!(
     KernelDType::I64,
     vec![true, false, true]
 );
+#[cfg(feature = "dtype-c32")]
 gather_dtype!(
     gather_c32_i64,
     Complex32,
@@ -191,6 +205,7 @@ gather_dtype!(
         Complex32::new(3.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 gather_dtype!(
     gather_c64_i64,
     Complex64,
@@ -267,6 +282,7 @@ fn bool_gather_invalid_operand_rejects_before_mutation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn bool_gather_success_writes_valid_values_over_stale_bytes() {
     let od = [3usize];
     let id = [2usize];
@@ -400,6 +416,7 @@ fn gather_validation_errors_preserve_sentinel() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn dynamic_slice_and_update_differential() {
     let dims = [5usize];
     let starts_dims = [1usize];
@@ -529,6 +546,7 @@ macro_rules! update_dtype {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 update_dtype!(
     update_all_f32_i32,
     f32,
@@ -538,6 +556,7 @@ update_dtype!(
     vec![1.0, 2.0, 3.0, 4.0],
     vec![9.0, 8.0]
 );
+#[cfg(feature = "dtype-f32")]
 update_dtype!(
     update_all_f32_i64,
     f32,
@@ -565,6 +584,7 @@ update_dtype!(
     vec![1.0, 2.0, 3.0, 4.0],
     vec![9.0, 8.0]
 );
+#[cfg(feature = "dtype-i32")]
 update_dtype!(
     update_all_i32_i32,
     i32,
@@ -574,6 +594,7 @@ update_dtype!(
     vec![1, 2, 3, 4],
     vec![9, 8]
 );
+#[cfg(feature = "dtype-i32")]
 update_dtype!(
     update_all_i32_i64,
     i32,
@@ -583,6 +604,7 @@ update_dtype!(
     vec![1, 2, 3, 4],
     vec![9, 8]
 );
+#[cfg(feature = "dtype-i64")]
 update_dtype!(
     update_all_i64_i32,
     i64,
@@ -592,6 +614,7 @@ update_dtype!(
     vec![1, 2, 3, 4],
     vec![9, 8]
 );
+#[cfg(feature = "dtype-i64")]
 update_dtype!(
     update_all_i64_i64,
     i64,
@@ -601,6 +624,7 @@ update_dtype!(
     vec![1, 2, 3, 4],
     vec![9, 8]
 );
+#[cfg(feature = "dtype-bool")]
 update_dtype!(
     update_all_bool_i32,
     bool,
@@ -610,6 +634,7 @@ update_dtype!(
     vec![true, false, true, false],
     vec![false, true]
 );
+#[cfg(feature = "dtype-bool")]
 update_dtype!(
     update_all_bool_i64,
     bool,
@@ -619,6 +644,7 @@ update_dtype!(
     vec![true, false, true, false],
     vec![false, true]
 );
+#[cfg(feature = "dtype-c32")]
 update_dtype!(
     update_all_c32_i32,
     Complex32,
@@ -633,6 +659,7 @@ update_dtype!(
     ],
     vec![Complex32::new(9.0, 0.0), Complex32::new(8.0, 0.0)]
 );
+#[cfg(feature = "dtype-c32")]
 update_dtype!(
     update_all_c32_i64,
     Complex32,
@@ -647,6 +674,7 @@ update_dtype!(
     ],
     vec![Complex32::new(9.0, 0.0), Complex32::new(8.0, 0.0)]
 );
+#[cfg(feature = "dtype-c64")]
 update_dtype!(
     update_all_c64_i32,
     Complex64,
@@ -661,6 +689,7 @@ update_dtype!(
     ],
     vec![Complex64::new(9.0, 0.0), Complex64::new(8.0, 0.0)]
 );
+#[cfg(feature = "dtype-c64")]
 update_dtype!(
     update_all_c64_i64,
     Complex64,
@@ -738,6 +767,7 @@ fn dynamic_update_invalid_bool_update_and_layout_preserve_sentinel() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn dynamic_update_hole_layout_preserves_unreachable_bytes() {
     let dims = [5usize];
     let sd = [1usize];
@@ -839,6 +869,7 @@ macro_rules! dynamic_slice_dtype {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 dynamic_slice_dtype!(
     slice_f32_i32,
     f32,
@@ -847,6 +878,7 @@ dynamic_slice_dtype!(
     KernelDType::I32,
     vec![1.0, 2.0, 3.0, 4.0]
 );
+#[cfg(feature = "dtype-f32")]
 dynamic_slice_dtype!(
     slice_f32_i64,
     f32,
@@ -871,6 +903,7 @@ dynamic_slice_dtype!(
     KernelDType::I64,
     vec![1.0, 2.0, 3.0, 4.0]
 );
+#[cfg(feature = "dtype-i32")]
 dynamic_slice_dtype!(
     slice_i32_i32,
     i32,
@@ -879,6 +912,7 @@ dynamic_slice_dtype!(
     KernelDType::I32,
     vec![1, 2, 3, 4]
 );
+#[cfg(feature = "dtype-i32")]
 dynamic_slice_dtype!(
     slice_i32_i64,
     i32,
@@ -887,6 +921,7 @@ dynamic_slice_dtype!(
     KernelDType::I64,
     vec![1, 2, 3, 4]
 );
+#[cfg(feature = "dtype-i64")]
 dynamic_slice_dtype!(
     slice_i64_i32,
     i64,
@@ -895,6 +930,7 @@ dynamic_slice_dtype!(
     KernelDType::I32,
     vec![1, 2, 3, 4]
 );
+#[cfg(feature = "dtype-i64")]
 dynamic_slice_dtype!(
     slice_i64_i64,
     i64,
@@ -903,6 +939,7 @@ dynamic_slice_dtype!(
     KernelDType::I64,
     vec![1, 2, 3, 4]
 );
+#[cfg(feature = "dtype-bool")]
 dynamic_slice_dtype!(
     slice_bool_i32,
     bool,
@@ -911,6 +948,7 @@ dynamic_slice_dtype!(
     KernelDType::I32,
     vec![true, false, true, false]
 );
+#[cfg(feature = "dtype-bool")]
 dynamic_slice_dtype!(
     slice_bool_i64,
     bool,
@@ -919,6 +957,7 @@ dynamic_slice_dtype!(
     KernelDType::I64,
     vec![true, false, true, false]
 );
+#[cfg(feature = "dtype-c32")]
 dynamic_slice_dtype!(
     slice_c32_i32,
     Complex32,
@@ -932,6 +971,7 @@ dynamic_slice_dtype!(
         Complex32::new(4.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c32")]
 dynamic_slice_dtype!(
     slice_c32_i64,
     Complex32,
@@ -945,6 +985,7 @@ dynamic_slice_dtype!(
         Complex32::new(4.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 dynamic_slice_dtype!(
     slice_c64_i32,
     Complex64,
@@ -958,6 +999,7 @@ dynamic_slice_dtype!(
         Complex64::new(4.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 dynamic_slice_dtype!(
     slice_c64_i64,
     Complex64,
@@ -973,6 +1015,7 @@ dynamic_slice_dtype!(
 );
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn scatter_wrapping_and_serial_overlap_order() {
     let dims = [3usize];
     let ids = [3usize, 1];
@@ -1083,6 +1126,7 @@ macro_rules! scatter_dtype {
     };
 }
 
+#[cfg(feature = "dtype-f32")]
 scatter_dtype!(
     scatter_f32_i32,
     f32,
@@ -1092,6 +1136,7 @@ scatter_dtype!(
     vec![1.0, 2.0, 3.0],
     vec![10.0, 20.0, 30.0]
 );
+#[cfg(feature = "dtype-f32")]
 scatter_dtype!(
     scatter_f32_i64,
     f32,
@@ -1119,6 +1164,7 @@ scatter_dtype!(
     vec![1.0, 2.0, 3.0],
     vec![10.0, 20.0, 30.0]
 );
+#[cfg(feature = "dtype-c32")]
 scatter_dtype!(
     scatter_c32_i32,
     Complex32,
@@ -1136,6 +1182,7 @@ scatter_dtype!(
         Complex32::new(30.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c32")]
 scatter_dtype!(
     scatter_c32_i64,
     Complex32,
@@ -1153,6 +1200,7 @@ scatter_dtype!(
         Complex32::new(30.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 scatter_dtype!(
     scatter_c64_i32,
     Complex64,
@@ -1170,6 +1218,7 @@ scatter_dtype!(
         Complex64::new(30.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-c64")]
 scatter_dtype!(
     scatter_c64_i64,
     Complex64,
@@ -1187,6 +1236,7 @@ scatter_dtype!(
         Complex64::new(30.0, 0.0)
     ]
 );
+#[cfg(feature = "dtype-i32")]
 scatter_dtype!(
     scatter_i32_i32,
     i32,
@@ -1196,6 +1246,7 @@ scatter_dtype!(
     vec![1, 2, 3],
     vec![10, 20, 30]
 );
+#[cfg(feature = "dtype-i32")]
 scatter_dtype!(
     scatter_i32_i64,
     i32,
@@ -1205,6 +1256,7 @@ scatter_dtype!(
     vec![1, 2, 3],
     vec![10, 20, 30]
 );
+#[cfg(feature = "dtype-i64")]
 scatter_dtype!(
     scatter_i64_i32,
     i64,
@@ -1214,6 +1266,7 @@ scatter_dtype!(
     vec![1, 2, 3],
     vec![10, 20, 30]
 );
+#[cfg(feature = "dtype-i64")]
 scatter_dtype!(
     scatter_i64_i64,
     i64,
@@ -1225,6 +1278,10 @@ scatter_dtype!(
 );
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn scatter_integer_extrema_wrap_in_uninit_path() {
     macro_rules! case {
         ($ty:ty, $dtype:expr, $ity:ty, $idtype:expr) => {{
@@ -1372,6 +1429,7 @@ fn aligned_uninit_lifecycle_all_indexed_families() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn uninit_lifecycle_executes_dynamic_and_scatter_families() {
     let dims = [4usize];
     let source_values = [1i32, 2, 3, 4];
@@ -1473,6 +1531,7 @@ fn uninit_lifecycle_executes_dynamic_and_scatter_families() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn dynamic_update_uninitialized_holes_are_never_read() {
     let dims = [3usize];
     let source_values = [1i32, 0, 2, 0, 3];

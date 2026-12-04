@@ -91,16 +91,18 @@ fn float_max_min_propagate_nan_in_any_position() {
         assert!(max.is_nan());
         assert!(min.is_nan());
     }
-    let input = [1.0f32, f32::NAN, -3.0];
-    let max = full_reduce(
-        KernelDType::F32,
-        ReduceOp::Max,
-        &input,
-        &[3],
-        &[1],
-        &Budget::Serial,
-    );
-    assert!(max.is_nan());
+    if cfg!(feature = "dtype-f32") {
+        let input = [1.0f32, f32::NAN, -3.0];
+        let max = full_reduce(
+            KernelDType::F32,
+            ReduceOp::Max,
+            &input,
+            &[3],
+            &[1],
+            &Budget::Serial,
+        );
+        assert!(max.is_nan());
+    }
 }
 
 #[test]
@@ -118,6 +120,10 @@ fn float_max_min_handle_infinities() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn integer_max_min_use_ordered_extremes() {
     let input = [3i64, i64::MIN, 7, i64::MAX, -2];
     let ctx = Budget::Serial;
@@ -166,15 +172,17 @@ fn empty_max_min_write_identities() {
         full_reduce(KernelDType::F64, ReduceOp::Min, &input, &[0], &[1], &ctx),
         f64::INFINITY
     );
-    let input: [i32; 0] = [];
-    assert_eq!(
-        full_reduce(KernelDType::I32, ReduceOp::Max, &input, &[0], &[1], &ctx),
-        i32::MIN
-    );
-    assert_eq!(
-        full_reduce(KernelDType::I32, ReduceOp::Min, &input, &[0], &[1], &ctx),
-        i32::MAX
-    );
+    if cfg!(feature = "dtype-i32") {
+        let input: [i32; 0] = [];
+        assert_eq!(
+            full_reduce(KernelDType::I32, ReduceOp::Max, &input, &[0], &[1], &ctx),
+            i32::MIN
+        );
+        assert_eq!(
+            full_reduce(KernelDType::I32, ReduceOp::Min, &input, &[0], &[1], &ctx),
+            i32::MAX
+        );
+    }
 }
 
 #[test]
@@ -245,6 +253,7 @@ fn axes_max_min_match_per_output_fold() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn axes_max_propagates_nan_only_into_affected_outputs() {
     let src_dims = [2usize, 3];
     let src_strides = [1isize, 2];

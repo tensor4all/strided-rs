@@ -69,19 +69,31 @@ where
 
 #[test]
 fn erased_copy_plan_executes_supported_scalar_set() {
-    assert_supported_copy(KernelDType::F32, &[1.0f32, -2.0, 3.5]);
+    if cfg!(feature = "dtype-f32") {
+        assert_supported_copy(KernelDType::F32, &[1.0f32, -2.0, 3.5]);
+    }
     assert_supported_copy(KernelDType::F64, &[1.0f64, -2.0, 3.5]);
-    assert_supported_copy(KernelDType::I32, &[1i32, -2, 3]);
-    assert_supported_copy(KernelDType::I64, &[1i64, -2, 3]);
-    assert_supported_copy(KernelDType::Bool, &[true, false, true]);
-    assert_supported_copy(
-        KernelDType::C32,
-        &[Complex32::new(1.0, -2.0), Complex32::new(3.5, 4.0)],
-    );
-    assert_supported_copy(
-        KernelDType::C64,
-        &[Complex64::new(1.0, -2.0), Complex64::new(3.5, 4.0)],
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_supported_copy(KernelDType::I32, &[1i32, -2, 3]);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_supported_copy(KernelDType::I64, &[1i64, -2, 3]);
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_supported_copy(KernelDType::Bool, &[true, false, true]);
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_supported_copy(
+            KernelDType::C32,
+            &[Complex32::new(1.0, -2.0), Complex32::new(3.5, 4.0)],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_supported_copy(
+            KernelDType::C64,
+            &[Complex64::new(1.0, -2.0), Complex64::new(3.5, 4.0)],
+        );
+    }
 }
 
 #[test]

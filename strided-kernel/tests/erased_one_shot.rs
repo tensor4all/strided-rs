@@ -266,28 +266,30 @@ fn fused_maximum_minimum_and_clamp_agree_with_the_ordinary_kernels_on_nan() {
         &[3.0, 1.0, 2.0, 1.0, 1.0, f64::NAN, 1.0],
     );
 
-    let f32_lhs = [f32::NAN, 3.0, f32::NAN, 0.0, -0.0];
-    let f32_rhs = [3.0, f32::NAN, f32::NAN, -0.0, 0.0];
-    assert_binary_bits_match(
-        KernelDType::F32,
-        &f32_lhs,
-        &f32_rhs,
-        ErasedZipOp::Maximum,
-        FusedOp::Maximum,
-    );
-    assert_binary_bits_match(
-        KernelDType::F32,
-        &f32_lhs,
-        &f32_rhs,
-        ErasedZipOp::Minimum,
-        FusedOp::Minimum,
-    );
-    assert_clamp_bits_match(
-        KernelDType::F32,
-        &[1.0, 2.0, 3.0, f32::NAN],
-        &[0.0, 4.0, f32::NAN, 0.0],
-        &[3.0, 1.0, 2.0, 1.0],
-    );
+    if cfg!(feature = "dtype-f32") {
+        let f32_lhs = [f32::NAN, 3.0, f32::NAN, 0.0, -0.0];
+        let f32_rhs = [3.0, f32::NAN, f32::NAN, -0.0, 0.0];
+        assert_binary_bits_match(
+            KernelDType::F32,
+            &f32_lhs,
+            &f32_rhs,
+            ErasedZipOp::Maximum,
+            FusedOp::Maximum,
+        );
+        assert_binary_bits_match(
+            KernelDType::F32,
+            &f32_lhs,
+            &f32_rhs,
+            ErasedZipOp::Minimum,
+            FusedOp::Minimum,
+        );
+        assert_clamp_bits_match(
+            KernelDType::F32,
+            &[1.0, 2.0, 3.0, f32::NAN],
+            &[0.0, 4.0, f32::NAN, 0.0],
+            &[3.0, 1.0, 2.0, 1.0],
+        );
+    }
 }
 
 #[test]
@@ -298,26 +300,38 @@ fn one_shot_matches_plan_for_every_kernel_dtype() {
         };
     }
 
-    assert_add!(KernelDType::F32, &[1.0f32, -2.0], &[3.0, 4.0]);
+    if cfg!(feature = "dtype-f32") {
+        assert_add!(KernelDType::F32, &[1.0f32, -2.0], &[3.0, 4.0]);
+    }
     assert_add!(KernelDType::F64, &[1.0f64, -2.0], &[3.0, 4.0]);
-    assert_add!(KernelDType::I32, &[1i32, -2], &[3, 4]);
-    assert_add!(KernelDType::I64, &[1i64, -2], &[3, 4]);
-    assert_add!(
-        KernelDType::C32,
-        &[Complex32::new(1.0, 2.0), Complex32::new(-2.0, 1.0)],
-        &[Complex32::new(3.0, -1.0), Complex32::new(4.0, 2.0)]
-    );
-    assert_add!(
-        KernelDType::C64,
-        &[Complex64::new(1.0, 2.0), Complex64::new(-2.0, 1.0)],
-        &[Complex64::new(3.0, -1.0), Complex64::new(4.0, 2.0)]
-    );
-    assert_unary_matches_plan(
-        KernelDType::Bool,
-        &[true, false],
-        ErasedMapOp::Conj,
-        FusedOp::Conj,
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_add!(KernelDType::I32, &[1i32, -2], &[3, 4]);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_add!(KernelDType::I64, &[1i64, -2], &[3, 4]);
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_add!(
+            KernelDType::C32,
+            &[Complex32::new(1.0, 2.0), Complex32::new(-2.0, 1.0)],
+            &[Complex32::new(3.0, -1.0), Complex32::new(4.0, 2.0)]
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_add!(
+            KernelDType::C64,
+            &[Complex64::new(1.0, 2.0), Complex64::new(-2.0, 1.0)],
+            &[Complex64::new(3.0, -1.0), Complex64::new(4.0, 2.0)]
+        );
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_unary_matches_plan(
+            KernelDType::Bool,
+            &[true, false],
+            ErasedMapOp::Conj,
+            FusedOp::Conj,
+        );
+    }
 }
 
 #[test]
@@ -436,6 +450,7 @@ fn one_shot_empty_output_is_a_noop_for_degenerate_strides() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn one_shot_rejects_unsupported_ops_before_writing() {
     let dims = [2usize];
     let strides = [1isize];
@@ -467,6 +482,10 @@ fn one_shot_rejects_unsupported_ops_before_writing() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c64", feature = "dtype-c32")),
+    ignore = "needs dtype-c64, dtype-c32"
+)]
 fn one_shot_complex_abs_uses_real_output_dtype() {
     macro_rules! check {
         ($input_ty:ty, $output_ty:ty, $input_dtype:expr, $output_dtype:expr) => {{
@@ -494,6 +513,10 @@ fn one_shot_complex_abs_uses_real_output_dtype() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn one_shot_integer_division_is_wrapping_and_zero_is_preflighted() {
     macro_rules! check {
         ($ty:ty, $dtype:expr) => {{
@@ -549,6 +572,10 @@ fn one_shot_integer_division_is_wrapping_and_zero_is_preflighted() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn one_shot_integer_preflight_covers_rank_zero_empty_compact_and_fallback() {
     let dims: &[usize] = &[];
     let strides: &[isize] = &[];
@@ -717,21 +744,24 @@ fn one_shot_preserves_tenferro_numeric_edge_semantics() {
         assert_eq!(actual[1].to_bits(), lhs[1].to_bits());
     }
 
-    let input = [Complex64::new(-0.0, 0.0), Complex64::new(3.0, 4.0)];
-    let input = ErasedRawStridedRef::from_slice(&input, &dims, &strides, 0).unwrap();
-    let mut actual = [Complex64::new(1.0, 1.0); 2];
-    let mut output = ErasedRawStridedMut::from_slice_mut(&mut actual, &dims, &strides, 0).unwrap();
-    erased_map_into(
-        KernelDType::C64,
-        ErasedMapOp::Sign,
-        &mut output,
-        &ErasedRawStridedPtr::from_ref(&input),
-        Exec::serial(),
-    )
-    .unwrap();
-    assert_eq!(actual[0].re.to_bits(), 0.0f64.to_bits());
-    assert_eq!(actual[0].im.to_bits(), 0.0f64.to_bits());
-    assert_eq!(actual[1], Complex64::new(0.6, 0.8));
+    if cfg!(feature = "dtype-c64") {
+        let input = [Complex64::new(-0.0, 0.0), Complex64::new(3.0, 4.0)];
+        let input = ErasedRawStridedRef::from_slice(&input, &dims, &strides, 0).unwrap();
+        let mut actual = [Complex64::new(1.0, 1.0); 2];
+        let mut output =
+            ErasedRawStridedMut::from_slice_mut(&mut actual, &dims, &strides, 0).unwrap();
+        erased_map_into(
+            KernelDType::C64,
+            ErasedMapOp::Sign,
+            &mut output,
+            &ErasedRawStridedPtr::from_ref(&input),
+            Exec::serial(),
+        )
+        .unwrap();
+        assert_eq!(actual[0].re.to_bits(), 0.0f64.to_bits());
+        assert_eq!(actual[0].im.to_bits(), 0.0f64.to_bits());
+        assert_eq!(actual[1], Complex64::new(0.6, 0.8));
+    }
 }
 
 #[test]
@@ -820,6 +850,7 @@ fn one_shot_rejects_noninjective_destination_before_raw_replay() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn integer_division_preflight_handles_high_rank_iteratively() {
     const RANK: usize = 20_000;
     let dims = vec![1usize; RANK];
@@ -845,6 +876,7 @@ fn integer_division_preflight_handles_high_rank_iteratively() {
 /// Scale-robust complex division: the textbook `|b|²` denominator overflows
 /// here, so the Baudin–Smith path must keep the representable quotient.
 #[test]
+#[cfg_attr(not(feature = "dtype-c64"), ignore = "needs dtype-c64")]
 fn one_shot_complex_divide_is_scale_robust() {
     fn divide_once(lhs: &[Complex64], rhs: &[Complex64]) -> Complex64 {
         let dims = [lhs.len()];

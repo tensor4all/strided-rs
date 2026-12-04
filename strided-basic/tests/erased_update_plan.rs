@@ -180,55 +180,60 @@ fn erased_update_plan_beta_zero_never_reads_nan_destination() {
         -0.0,
     );
 
-    let f32_src = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    assert_beta_zero_case(
-        KernelDType::F32,
-        &dims,
-        &contiguous,
-        &contiguous,
-        &f32_src,
-        f32::NAN,
-        2.0,
-        0.0,
-    );
-    assert_beta_zero_case(
-        KernelDType::F32,
-        &dims,
-        &dst_permuted,
-        &src_permuted,
-        &f32_src,
-        f32::NAN,
-        1.0,
-        0.0,
-    );
+    if cfg!(feature = "dtype-f32") {
+        let f32_src = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_beta_zero_case(
+            KernelDType::F32,
+            &dims,
+            &contiguous,
+            &contiguous,
+            &f32_src,
+            f32::NAN,
+            2.0,
+            0.0,
+        );
+        assert_beta_zero_case(
+            KernelDType::F32,
+            &dims,
+            &dst_permuted,
+            &src_permuted,
+            &f32_src,
+            f32::NAN,
+            1.0,
+            0.0,
+        );
+    }
 
-    let c64_src: Vec<Complex64> = (0..6)
-        .map(|value| Complex64::new(value as f64, -(value as f64)))
-        .collect();
-    let c64_nan = Complex64::new(f64::NAN, f64::NAN);
-    assert_beta_zero_case(
-        KernelDType::C64,
-        &dims,
-        &contiguous,
-        &contiguous,
-        &c64_src,
-        c64_nan,
-        Complex64::new(2.0, 0.0),
-        Complex64::new(0.0, 0.0),
-    );
-    assert_beta_zero_case(
-        KernelDType::C64,
-        &dims,
-        &dst_permuted,
-        &src_permuted,
-        &c64_src,
-        c64_nan,
-        Complex64::new(1.0, 0.0),
-        Complex64::new(0.0, 0.0),
-    );
+    if cfg!(feature = "dtype-c64") {
+        let c64_src: Vec<Complex64> = (0..6)
+            .map(|value| Complex64::new(value as f64, -(value as f64)))
+            .collect();
+        let c64_nan = Complex64::new(f64::NAN, f64::NAN);
+        assert_beta_zero_case(
+            KernelDType::C64,
+            &dims,
+            &contiguous,
+            &contiguous,
+            &c64_src,
+            c64_nan,
+            Complex64::new(2.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        );
+        assert_beta_zero_case(
+            KernelDType::C64,
+            &dims,
+            &dst_permuted,
+            &src_permuted,
+            &c64_src,
+            c64_nan,
+            Complex64::new(1.0, 0.0),
+            Complex64::new(0.0, 0.0),
+        );
+    }
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-c32"), ignore = "needs dtype-c32")]
 fn erased_update_plan_conj_beta_zero_ignores_nan_destination() {
     let dims = [2usize, 3];
     let src_strides = [3isize, 1];
@@ -338,48 +343,52 @@ fn erased_update_plan_execute_uninit_initializes_every_reachable_slot() {
         1.0,
     );
 
-    let f32_src = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
-    assert_uninit_case(
-        KernelDType::F32,
-        &dims,
-        &contiguous,
-        &contiguous,
-        &f32_src,
-        f32::NAN,
-        2.0,
-    );
-    assert_uninit_case(
-        KernelDType::F32,
-        &dims,
-        &dst_permuted,
-        &src_permuted,
-        &f32_src,
-        f32::NAN,
-        1.0,
-    );
+    if cfg!(feature = "dtype-f32") {
+        let f32_src = [1.0f32, 2.0, 3.0, 4.0, 5.0, 6.0];
+        assert_uninit_case(
+            KernelDType::F32,
+            &dims,
+            &contiguous,
+            &contiguous,
+            &f32_src,
+            f32::NAN,
+            2.0,
+        );
+        assert_uninit_case(
+            KernelDType::F32,
+            &dims,
+            &dst_permuted,
+            &src_permuted,
+            &f32_src,
+            f32::NAN,
+            1.0,
+        );
+    }
 
-    let c64_src: Vec<Complex64> = (0..6)
-        .map(|value| Complex64::new(value as f64, -(value as f64)))
-        .collect();
-    let c64_nan = Complex64::new(f64::NAN, f64::NAN);
-    assert_uninit_case(
-        KernelDType::C64,
-        &dims,
-        &contiguous,
-        &contiguous,
-        &c64_src,
-        c64_nan,
-        Complex64::new(2.0, 0.0),
-    );
-    assert_uninit_case(
-        KernelDType::C64,
-        &dims,
-        &dst_permuted,
-        &src_permuted,
-        &c64_src,
-        c64_nan,
-        Complex64::new(1.0, 0.0),
-    );
+    if cfg!(feature = "dtype-c64") {
+        let c64_src: Vec<Complex64> = (0..6)
+            .map(|value| Complex64::new(value as f64, -(value as f64)))
+            .collect();
+        let c64_nan = Complex64::new(f64::NAN, f64::NAN);
+        assert_uninit_case(
+            KernelDType::C64,
+            &dims,
+            &contiguous,
+            &contiguous,
+            &c64_src,
+            c64_nan,
+            Complex64::new(2.0, 0.0),
+        );
+        assert_uninit_case(
+            KernelDType::C64,
+            &dims,
+            &dst_permuted,
+            &src_permuted,
+            &c64_src,
+            c64_nan,
+            Complex64::new(1.0, 0.0),
+        );
+    }
 }
 
 #[test]

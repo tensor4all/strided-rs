@@ -7,6 +7,7 @@ use strided_kernel::{
 };
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn concatenate_checks_all_overlaps_before_deferred_bool_validation() {
     let input_dims: [&[usize]; 2] = [&[1], &[1]];
     let input_strides: [&[isize]; 2] = [&[1], &[1]];
@@ -88,6 +89,7 @@ fn concatenate_checks_all_overlaps_before_deferred_bool_validation() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn bool_mutation_after_raw_pointer_handoff_is_validated_before_writes() {
     let dims = [&[1usize][..]];
     let strides = [&[1isize][..]];
@@ -152,6 +154,7 @@ fn bool_mutation_after_raw_pointer_handoff_is_validated_before_writes() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-bool"), ignore = "needs dtype-bool")]
 fn bool_uninitialized_replay_does_not_read_strided_holes() {
     let input_dims = [&[2usize][..]];
     let input_strides = [&[1isize][..]];

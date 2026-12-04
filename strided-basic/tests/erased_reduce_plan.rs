@@ -25,6 +25,7 @@ fn erased_reduce_plan_executes_f64_sum_transposed_layout() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-c64"), ignore = "needs dtype-c64")]
 fn erased_reduce_plan_executes_c64_product() {
     let dims = [3usize];
     let strides = [1isize];
@@ -47,6 +48,7 @@ fn erased_reduce_plan_executes_c64_product() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_reduce_plan_executes_i32_sum_with_ambient_context() {
     let dims = [4usize];
     let strides = [1isize];
@@ -63,6 +65,10 @@ fn erased_reduce_plan_executes_i32_sum_with_ambient_context() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn erased_reduce_plan_integer_full_reductions_use_wrapping_arithmetic() {
     let dims = [2usize];
     let strides = [1isize];
@@ -198,23 +204,26 @@ fn erased_sum_squares_fixed_bounded_context_is_bitwise_repeatable() {
 
 #[test]
 fn erased_reduce_plan_preserves_noncompact_and_nonfinite_semantics() {
-    let dims = [2usize, 2];
-    let strides = [1isize, 3];
-    let input = [
-        Complex64::new(1.0, 2.0),
-        Complex64::new(3.0, -1.0),
-        Complex64::new(99.0, 99.0),
-        Complex64::new(-2.0, 0.5),
-        Complex64::new(4.0, 1.5),
-    ];
-    let plan = ErasedReducePlan::compile(KernelDType::C64, ReduceOp::Sum, &dims, &strides).unwrap();
-    let source = ErasedRawStridedRef::from_slice(&input, &dims, &strides, 0).unwrap();
-    let mut output = [Complex64::new(0.0, 0.0)];
-    let mut dest = ErasedRawStridedMut::from_slice_mut(&mut output, &[], &[], 0).unwrap();
+    if cfg!(feature = "dtype-c64") {
+        let dims = [2usize, 2];
+        let strides = [1isize, 3];
+        let input = [
+            Complex64::new(1.0, 2.0),
+            Complex64::new(3.0, -1.0),
+            Complex64::new(99.0, 99.0),
+            Complex64::new(-2.0, 0.5),
+            Complex64::new(4.0, 1.5),
+        ];
+        let plan =
+            ErasedReducePlan::compile(KernelDType::C64, ReduceOp::Sum, &dims, &strides).unwrap();
+        let source = ErasedRawStridedRef::from_slice(&input, &dims, &strides, 0).unwrap();
+        let mut output = [Complex64::new(0.0, 0.0)];
+        let mut dest = ErasedRawStridedMut::from_slice_mut(&mut output, &[], &[], 0).unwrap();
 
-    plan.execute(&mut dest, &source, Exec::serial()).unwrap();
+        plan.execute(&mut dest, &source, Exec::serial()).unwrap();
 
-    assert_eq!(output, [input[0] + input[1] + input[3] + input[4]]);
+        assert_eq!(output, [input[0] + input[1] + input[3] + input[4]]);
+    }
 
     let nonfinite_input = [f64::INFINITY, 2.0, f64::NEG_INFINITY];
     let nonfinite_dims = [nonfinite_input.len()];
@@ -451,6 +460,10 @@ fn erased_reduce_plan_axis_stable_product_carries_one_accumulator_across_runs() 
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-c32", feature = "dtype-i64")),
+    ignore = "needs dtype-c32, dtype-i64"
+)]
 fn erased_reduce_plan_executes_remaining_supported_dtype_set() {
     let dims = [2usize];
     let strides = [1isize];
@@ -539,6 +552,7 @@ fn erased_reduce_plan_executes_single_axis_sum_into_strided_output() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_reduce_plan_integer_axis_reductions_use_wrapping_arithmetic() {
     let src_dims = [2usize, 2];
     let src_strides = [1isize, 2];
@@ -666,6 +680,7 @@ fn erased_reduce_plan_rank8_reordered_axes_preserve_fold_order() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_reduce_plan_fused_rank8_axes_match_contiguous_order() {
     let src_dims = [2usize; 8];
     let src_strides = [1isize, 2, 4, 8, 16, 32, 64, 128];
@@ -991,6 +1006,7 @@ fn erased_reduce_plan_sum_squares_is_bitwise_materialized_sum() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-f32"), ignore = "needs dtype-f32")]
 fn erased_reduce_plan_sum_squares_matches_materialized_axis_reduction() {
     let src_dims = [2usize, 3, 2];
     let src_strides = [1isize, 2, 6];

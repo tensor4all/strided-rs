@@ -122,35 +122,60 @@ where
 
 #[test]
 fn erased_slice_uninit_executes_every_kernel_dtype() {
-    assert_uninit_slice(KernelDType::F32, vec![1.0f32, -2.0], vec![1.0, -2.0]);
+    if cfg!(feature = "dtype-f32") {
+        assert_uninit_slice(KernelDType::F32, vec![1.0f32, -2.0], vec![1.0, -2.0]);
+    }
     assert_uninit_slice(KernelDType::F64, vec![1.0f64, -2.0], vec![1.0, -2.0]);
-    assert_uninit_slice(KernelDType::I32, vec![1i32, -2], vec![1, -2]);
-    assert_uninit_slice(KernelDType::I64, vec![1i64, -2], vec![1, -2]);
-    assert_uninit_slice(KernelDType::Bool, vec![true, false], vec![true, false]);
-    assert_uninit_slice(
-        KernelDType::C32,
-        vec![Complex32::new(1.0, 2.0), Complex32::new(-2.0, 3.0)],
-        vec![Complex32::new(1.0, 2.0), Complex32::new(-2.0, 3.0)],
-    );
-    assert_uninit_slice(
-        KernelDType::C64,
-        vec![Complex64::new(1.0, 2.0), Complex64::new(-2.0, 3.0)],
-        vec![Complex64::new(1.0, 2.0), Complex64::new(-2.0, 3.0)],
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_uninit_slice(KernelDType::I32, vec![1i32, -2], vec![1, -2]);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_uninit_slice(KernelDType::I64, vec![1i64, -2], vec![1, -2]);
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_uninit_slice(KernelDType::Bool, vec![true, false], vec![true, false]);
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_uninit_slice(
+            KernelDType::C32,
+            vec![Complex32::new(1.0, 2.0), Complex32::new(-2.0, 3.0)],
+            vec![Complex32::new(1.0, 2.0), Complex32::new(-2.0, 3.0)],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_uninit_slice(
+            KernelDType::C64,
+            vec![Complex64::new(1.0, 2.0), Complex64::new(-2.0, 3.0)],
+            vec![Complex64::new(1.0, 2.0), Complex64::new(-2.0, 3.0)],
+        );
+    }
 }
 
 #[test]
 fn erased_slice_uninit_accepts_aligned_empty_storage_for_every_kernel_dtype() {
-    assert_empty_uninit_slice::<f32>(KernelDType::F32);
+    if cfg!(feature = "dtype-f32") {
+        assert_empty_uninit_slice::<f32>(KernelDType::F32);
+    }
     assert_empty_uninit_slice::<f64>(KernelDType::F64);
-    assert_empty_uninit_slice::<i32>(KernelDType::I32);
-    assert_empty_uninit_slice::<i64>(KernelDType::I64);
-    assert_empty_uninit_slice::<bool>(KernelDType::Bool);
-    assert_empty_uninit_slice::<Complex32>(KernelDType::C32);
-    assert_empty_uninit_slice::<Complex64>(KernelDType::C64);
+    if cfg!(feature = "dtype-i32") {
+        assert_empty_uninit_slice::<i32>(KernelDType::I32);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_empty_uninit_slice::<i64>(KernelDType::I64);
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_empty_uninit_slice::<bool>(KernelDType::Bool);
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_empty_uninit_slice::<Complex32>(KernelDType::C32);
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_empty_uninit_slice::<Complex64>(KernelDType::C64);
+    }
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_reverse_uninit_handles_rank_above_inline_limit() {
     let dims = [2usize; 9];
     let strides = [1isize, 2, 4, 8, 16, 32, 64, 128, 256];
@@ -173,6 +198,7 @@ fn erased_reverse_uninit_handles_rank_above_inline_limit() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_and_concatenate_uninit_cover_noncontiguous_and_multi_input_outputs() {
     let operand_dims = [2usize];
     let operand_strides = [1isize];
@@ -251,6 +277,7 @@ fn erased_pad_and_concatenate_uninit_cover_noncontiguous_and_multi_input_outputs
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_uninit_static_replay_rejects_input_output_overlap_before_writing() {
     let dims = [2usize];
     let strides = [1isize];
@@ -310,6 +337,7 @@ fn erased_uninit_static_replay_rejects_input_output_overlap_before_writing() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_concatenate_validates_all_segment_offsets_before_writing() {
     let first_dims = [1usize];
     let empty_dims = [0usize];
@@ -395,6 +423,7 @@ fn erased_slice_plan_executes_strided_static_slice() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_reverse_plan_executes_multi_axis_reverse() {
     let dims = [2usize, 3, 2];
     let strides = [1isize, 2, 6];
@@ -414,6 +443,7 @@ fn erased_reverse_plan_executes_multi_axis_reverse() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_plan_fills_output_and_copies_cropped_interior_padded_input() {
     let operand_dims = [3usize];
     let operand_strides = [1isize];
@@ -485,53 +515,66 @@ where
 
 #[test]
 fn erased_pad_contiguous_run_matches_expected_for_every_kernel_dtype() {
-    assert_dense_edge_pad(
-        KernelDType::F32,
-        &[1.0f32, 2.0],
-        -1.0,
-        &[-1.0, -1.0, 1.0, 2.0, -1.0],
-    );
+    if cfg!(feature = "dtype-f32") {
+        assert_dense_edge_pad(
+            KernelDType::F32,
+            &[1.0f32, 2.0],
+            -1.0,
+            &[-1.0, -1.0, 1.0, 2.0, -1.0],
+        );
+    }
     assert_dense_edge_pad(
         KernelDType::F64,
         &[1.0f64, 2.0],
         -1.0,
         &[-1.0, -1.0, 1.0, 2.0, -1.0],
     );
-    assert_dense_edge_pad(KernelDType::I32, &[1i32, 2], -1, &[-1, -1, 1, 2, -1]);
-    assert_dense_edge_pad(KernelDType::I64, &[1i64, 2], -1, &[-1, -1, 1, 2, -1]);
-    assert_dense_edge_pad(
-        KernelDType::Bool,
-        &[true, false],
-        false,
-        &[false, false, true, false, false],
-    );
-    assert_dense_edge_pad(
-        KernelDType::C32,
-        &[Complex32::new(1.0, 2.0), Complex32::new(3.0, 4.0)],
-        Complex32::new(-1.0, 0.0),
-        &[
+    if cfg!(feature = "dtype-i32") {
+        assert_dense_edge_pad(KernelDType::I32, &[1i32, 2], -1, &[-1, -1, 1, 2, -1]);
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_dense_edge_pad(KernelDType::I64, &[1i64, 2], -1, &[-1, -1, 1, 2, -1]);
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_dense_edge_pad(
+            KernelDType::Bool,
+            &[true, false],
+            false,
+            &[false, false, true, false, false],
+        );
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_dense_edge_pad(
+            KernelDType::C32,
+            &[Complex32::new(1.0, 2.0), Complex32::new(3.0, 4.0)],
             Complex32::new(-1.0, 0.0),
-            Complex32::new(-1.0, 0.0),
-            Complex32::new(1.0, 2.0),
-            Complex32::new(3.0, 4.0),
-            Complex32::new(-1.0, 0.0),
-        ],
-    );
-    assert_dense_edge_pad(
-        KernelDType::C64,
-        &[Complex64::new(1.0, 2.0), Complex64::new(3.0, 4.0)],
-        Complex64::new(-1.0, 0.0),
-        &[
+            &[
+                Complex32::new(-1.0, 0.0),
+                Complex32::new(-1.0, 0.0),
+                Complex32::new(1.0, 2.0),
+                Complex32::new(3.0, 4.0),
+                Complex32::new(-1.0, 0.0),
+            ],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_dense_edge_pad(
+            KernelDType::C64,
+            &[Complex64::new(1.0, 2.0), Complex64::new(3.0, 4.0)],
             Complex64::new(-1.0, 0.0),
-            Complex64::new(-1.0, 0.0),
-            Complex64::new(1.0, 2.0),
-            Complex64::new(3.0, 4.0),
-            Complex64::new(-1.0, 0.0),
-        ],
-    );
+            &[
+                Complex64::new(-1.0, 0.0),
+                Complex64::new(-1.0, 0.0),
+                Complex64::new(1.0, 2.0),
+                Complex64::new(3.0, 4.0),
+                Complex64::new(-1.0, 0.0),
+            ],
+        );
+    }
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_handles_empty_rank_zero_and_noncontiguous_fallbacks() {
     let empty_dims = [0usize];
     let empty_strides = [1isize];
@@ -607,6 +650,7 @@ fn erased_pad_handles_empty_rank_zero_and_noncontiguous_fallbacks() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_generic_cursor_matches_rank_scaling_ground_truth() {
     for rank in [2usize, 4, 8] {
         let operand_dims = vec![2usize; rank];
@@ -673,6 +717,7 @@ fn erased_pad_generic_cursor_matches_rank_scaling_ground_truth() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_generic_cursor_handles_crops_negative_strides_offsets_and_holes() {
     let operand_dims = [2usize, 3];
     let operand_strides = [-1isize, 3];
@@ -727,6 +772,7 @@ fn erased_pad_generic_cursor_handles_crops_negative_strides_offsets_and_holes() 
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_pad_contiguous_runs_honor_offsets_and_outer_axis_cropping() {
     let dims = [3usize];
     let strides = [1isize];
@@ -784,6 +830,7 @@ fn erased_pad_contiguous_runs_honor_offsets_and_outer_axis_cropping() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i64"), ignore = "needs dtype-i64")]
 fn erased_concatenate_plan_executes_three_input_axis_concatenate() {
     let input0_dims = [2usize, 1];
     let input1_dims = [2usize, 2];
@@ -825,6 +872,10 @@ fn erased_concatenate_plan_executes_three_input_axis_concatenate() {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-f64", feature = "dtype-c32", feature = "dtype-bool")),
+    ignore = "needs dtype-f64, dtype-c32, dtype-bool"
+)]
 fn erased_static_indexing_plans_expose_dtype_and_inner_plan() {
     let dims = [2usize];
     let strides = [1isize];
@@ -912,30 +963,33 @@ fn erased_static_indexing_plans_reject_mismatches_before_writing() {
     assert!(matches!(err, StridedError::DTypeMismatch { .. }));
     assert_eq!(f32_dest, [9.0, 9.0]);
 
-    let edge = [0i64];
-    let interior = [0i64];
-    let pad = ErasedPadPlan::compile(
-        KernelDType::Bool,
-        &dims,
-        &strides,
-        &dims,
-        &strides,
-        &edge,
-        &edge,
-        &interior,
-    )
-    .unwrap();
-    let bool_operand = [true, false];
-    let mut bool_dest = [false, false];
-    let operand_ref = ErasedRawStridedRef::from_slice(&bool_operand, &dims, &strides, 0).unwrap();
-    let mut dest_ref =
-        ErasedRawStridedMut::from_slice_mut(&mut bool_dest, &dims, &strides, 0).unwrap();
+    if cfg!(feature = "dtype-bool") {
+        let edge = [0i64];
+        let interior = [0i64];
+        let pad = ErasedPadPlan::compile(
+            KernelDType::Bool,
+            &dims,
+            &strides,
+            &dims,
+            &strides,
+            &edge,
+            &edge,
+            &interior,
+        )
+        .unwrap();
+        let bool_operand = [true, false];
+        let mut bool_dest = [false, false];
+        let operand_ref =
+            ErasedRawStridedRef::from_slice(&bool_operand, &dims, &strides, 0).unwrap();
+        let mut dest_ref =
+            ErasedRawStridedMut::from_slice_mut(&mut bool_dest, &dims, &strides, 0).unwrap();
 
-    let err = pad
-        .execute(&mut dest_ref, &operand_ref, &[2u8], Exec::serial())
-        .unwrap_err();
-    assert!(matches!(err, StridedError::InvalidBoolByte { value: 2 }));
-    assert_eq!(bool_dest, [false, false]);
+        let err = pad
+            .execute(&mut dest_ref, &operand_ref, &[2u8], Exec::serial())
+            .unwrap_err();
+        assert!(matches!(err, StridedError::InvalidBoolByte { value: 2 }));
+        assert_eq!(bool_dest, [false, false]);
+    }
 }
 
 #[test]

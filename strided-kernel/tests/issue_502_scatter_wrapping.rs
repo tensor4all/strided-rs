@@ -25,6 +25,10 @@ fn bounded(threads: usize) -> Exec<'static> {
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn initialized_scatter_wraps_integer_extrema_like_uninit() {
     macro_rules! case {
         ($ty:ty, $dtype:expr, $ity:ty, $idtype:expr) => {{
@@ -185,6 +189,10 @@ fn assert_entries_agree<T, I>(
 }
 
 #[test]
+#[cfg_attr(
+    not(all(feature = "dtype-i32", feature = "dtype-i64")),
+    ignore = "needs dtype-i32, dtype-i64"
+)]
 fn typed_scatter_execute_wraps_integer_extrema_like_erased_and_uninit() {
     macro_rules! case {
         ($ty:ty, $dtype:expr, $ity:ty, $idtype:expr) => {{
@@ -208,14 +216,16 @@ fn typed_scatter_execute_wraps_integer_extrema_like_erased_and_uninit() {
 
 #[test]
 fn typed_scatter_execute_adds_floats_and_complex_like_erased_and_uninit() {
-    assert_entries_agree::<f32, i64>(
-        KernelDType::F32,
-        KernelDType::I64,
-        [1.0, 2.0, 3.0],
-        [2, 0, 2],
-        [0.5, 4.0, 0.25],
-        [5.0, 2.0, 3.75],
-    );
+    if cfg!(feature = "dtype-f32") {
+        assert_entries_agree::<f32, i64>(
+            KernelDType::F32,
+            KernelDType::I64,
+            [1.0, 2.0, 3.0],
+            [2, 0, 2],
+            [0.5, 4.0, 0.25],
+            [5.0, 2.0, 3.75],
+        );
+    }
     assert_entries_agree::<f64, i32>(
         KernelDType::F64,
         KernelDType::I32,
@@ -224,22 +234,26 @@ fn typed_scatter_execute_adds_floats_and_complex_like_erased_and_uninit() {
         [f64::MAX, -1.0, 0.5],
         [f64::INFINITY, 2.5, 3.0],
     );
-    let c32 = Complex32::new;
-    assert_entries_agree::<Complex32, i64>(
-        KernelDType::C32,
-        KernelDType::I64,
-        [c32(1.0, 1.0), c32(0.0, 0.0), c32(2.0, -2.0)],
-        [1, 1, 2],
-        [c32(1.0, 0.0), c32(0.0, 1.0), c32(-2.0, 2.0)],
-        [c32(1.0, 1.0), c32(1.0, 1.0), c32(0.0, 0.0)],
-    );
-    let c64 = Complex64::new;
-    assert_entries_agree::<Complex64, i32>(
-        KernelDType::C64,
-        KernelDType::I32,
-        [c64(1.0, 1.0), c64(0.0, 0.0), c64(2.0, -2.0)],
-        [0, 2, 0],
-        [c64(0.5, 0.5), c64(1.0, 1.0), c64(0.5, -0.5)],
-        [c64(2.0, 1.0), c64(0.0, 0.0), c64(3.0, -1.0)],
-    );
+    if cfg!(feature = "dtype-c32") {
+        let c32 = Complex32::new;
+        assert_entries_agree::<Complex32, i64>(
+            KernelDType::C32,
+            KernelDType::I64,
+            [c32(1.0, 1.0), c32(0.0, 0.0), c32(2.0, -2.0)],
+            [1, 1, 2],
+            [c32(1.0, 0.0), c32(0.0, 1.0), c32(-2.0, 2.0)],
+            [c32(1.0, 1.0), c32(1.0, 1.0), c32(0.0, 0.0)],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        let c64 = Complex64::new;
+        assert_entries_agree::<Complex64, i32>(
+            KernelDType::C64,
+            KernelDType::I32,
+            [c64(1.0, 1.0), c64(0.0, 0.0), c64(2.0, -2.0)],
+            [0, 2, 0],
+            [c64(0.5, 0.5), c64(1.0, 1.0), c64(0.5, -0.5)],
+            [c64(2.0, 1.0), c64(0.0, 0.0), c64(3.0, -1.0)],
+        );
+    }
 }

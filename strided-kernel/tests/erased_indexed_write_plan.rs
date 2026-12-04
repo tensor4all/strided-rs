@@ -60,6 +60,7 @@ fn erased_dynamic_slice_plan_executes_fixed_window_with_clamped_starts() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_dynamic_update_slice_plan_overwrites_clamped_window_after_copy() {
     let operand_dims = [5usize];
     let operand_strides = [1isize];
@@ -384,67 +385,79 @@ where
 
 #[test]
 fn erased_dynamic_fast_paths_match_generic_replay_for_every_value_dtype() {
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::F32,
-        &[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
-        &[10.0f32, 11.0, 12.0],
-    );
+    if cfg!(feature = "dtype-f32") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::F32,
+            &[0.0f32, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
+            &[10.0f32, 11.0, 12.0],
+        );
+    }
     assert_dynamic_fast_paths_match_generic(
         KernelDType::F64,
         &[0.0f64, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0],
         &[10.0f64, 11.0, 12.0],
     );
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::I32,
-        &[0i32, 1, 2, 3, 4, 5, 6, 7],
-        &[10i32, 11, 12],
-    );
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::I64,
-        &[0i64, 1, 2, 3, 4, 5, 6, 7],
-        &[10i64, 11, 12],
-    );
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::Bool,
-        &[false, true, false, true, true, false, true, false],
-        &[true, true, false],
-    );
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::C32,
-        &[
-            Complex32::new(0.0, 0.0),
-            Complex32::new(1.0, -1.0),
-            Complex32::new(2.0, -2.0),
-            Complex32::new(3.0, -3.0),
-            Complex32::new(4.0, -4.0),
-            Complex32::new(5.0, -5.0),
-            Complex32::new(6.0, -6.0),
-            Complex32::new(7.0, -7.0),
-        ],
-        &[
-            Complex32::new(10.0, 1.0),
-            Complex32::new(11.0, 2.0),
-            Complex32::new(12.0, 3.0),
-        ],
-    );
-    assert_dynamic_fast_paths_match_generic(
-        KernelDType::C64,
-        &[
-            Complex64::new(0.0, 0.0),
-            Complex64::new(1.0, -1.0),
-            Complex64::new(2.0, -2.0),
-            Complex64::new(3.0, -3.0),
-            Complex64::new(4.0, -4.0),
-            Complex64::new(5.0, -5.0),
-            Complex64::new(6.0, -6.0),
-            Complex64::new(7.0, -7.0),
-        ],
-        &[
-            Complex64::new(10.0, 1.0),
-            Complex64::new(11.0, 2.0),
-            Complex64::new(12.0, 3.0),
-        ],
-    );
+    if cfg!(feature = "dtype-i32") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::I32,
+            &[0i32, 1, 2, 3, 4, 5, 6, 7],
+            &[10i32, 11, 12],
+        );
+    }
+    if cfg!(feature = "dtype-i64") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::I64,
+            &[0i64, 1, 2, 3, 4, 5, 6, 7],
+            &[10i64, 11, 12],
+        );
+    }
+    if cfg!(feature = "dtype-bool") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::Bool,
+            &[false, true, false, true, true, false, true, false],
+            &[true, true, false],
+        );
+    }
+    if cfg!(feature = "dtype-c32") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::C32,
+            &[
+                Complex32::new(0.0, 0.0),
+                Complex32::new(1.0, -1.0),
+                Complex32::new(2.0, -2.0),
+                Complex32::new(3.0, -3.0),
+                Complex32::new(4.0, -4.0),
+                Complex32::new(5.0, -5.0),
+                Complex32::new(6.0, -6.0),
+                Complex32::new(7.0, -7.0),
+            ],
+            &[
+                Complex32::new(10.0, 1.0),
+                Complex32::new(11.0, 2.0),
+                Complex32::new(12.0, 3.0),
+            ],
+        );
+    }
+    if cfg!(feature = "dtype-c64") {
+        assert_dynamic_fast_paths_match_generic(
+            KernelDType::C64,
+            &[
+                Complex64::new(0.0, 0.0),
+                Complex64::new(1.0, -1.0),
+                Complex64::new(2.0, -2.0),
+                Complex64::new(3.0, -3.0),
+                Complex64::new(4.0, -4.0),
+                Complex64::new(5.0, -5.0),
+                Complex64::new(6.0, -6.0),
+                Complex64::new(7.0, -7.0),
+            ],
+            &[
+                Complex64::new(10.0, 1.0),
+                Complex64::new(11.0, 2.0),
+                Complex64::new(12.0, 3.0),
+            ],
+        );
+    }
 }
 
 #[test]
@@ -774,6 +787,7 @@ where
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_dynamic_generic_rank_layouts_clamp_and_preserve_updates() {
     for &rank in &[2usize, 4, 8] {
         run_dynamic_layout_case::<i32>(rank, KernelDType::I32, -1);
@@ -782,6 +796,7 @@ fn erased_dynamic_generic_rank_layouts_clamp_and_preserve_updates() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_dynamic_update_zero_window_still_copies_operand() {
     let operand_dims = [2usize, 2];
     let zero_dims = [0usize, 2];
@@ -931,12 +946,14 @@ where
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_scatter_windowed_compact_ranks_match_exact_clamped_replay() {
     run_compact_windowed_scatter::<i32>();
     run_compact_windowed_scatter::<i64>();
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_scatter_replays_imaginary_vector_axis_and_reordered_windows() {
     let operand_dims = [2usize, 3, 2];
     let operand_strides = [1isize, 2, 6];
@@ -1100,6 +1117,7 @@ fn run_rank2_layout_scatter<I>(
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_scatter_windowed_negative_nonunit_and_hole_layouts_match() {
     run_rank2_layout_scatter::<i32>([-1, 4], 3, 8, [1, 4], 0, 8);
     run_rank2_layout_scatter::<i64>([-1, 4], 3, 8, [1, 4], 0, 8);
@@ -1108,6 +1126,7 @@ fn erased_scatter_windowed_negative_nonunit_and_hole_layouts_match() {
 }
 
 #[test]
+#[cfg_attr(not(feature = "dtype-i32"), ignore = "needs dtype-i32")]
 fn erased_scatter_empty_domain_is_a_noop_for_initialized_and_uninitialized() {
     let dims = [4usize, 0];
     let strides = [1isize, 4];
