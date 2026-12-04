@@ -143,8 +143,8 @@ The library automatically optimizes iteration order for cache efficiency:
 
 ```toml
 [dependencies]
-# 0.17 carries the `*_acc` / `*_into` names and the sealed `ScatterScalar` bound (introduced in 0.16.0).
-strided-kernel = { version = "0.17", features = ["parallel"] }
+# 0.18 carries the `*_acc` / `*_into` names and the sealed `ScatterScalar` bound (introduced in 0.16.0).
+strided-kernel = { version = "0.18", features = ["parallel"] }
 ```
 
 Every operation that can fan out takes a `threadteam::Exec` placement token as

@@ -6,13 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
-`strided-basic` moves to **0.17.1** (patch): #545 added `RunIndex::rebuild_from_dest` after 0.17.0 was published
-from `d5864af`, so 0.17.0 no longer identified the published archive. At `6863129`,
-`python3 scripts/published_identity.py . --ref 6863129` reports `MISMATCH strided-basic 0.17.0`
-(`src/run_sum.rs`, `src/run_sum/tests/tests.rs`). The other published crates are byte-identical to their 0.17.0
-archives and keep that version; `strided-multilinear` is `publish = false`, so its #544 entry needs no version.
-`[workspace.dependencies]` keeps the `^0.17.0` requirement: 0.17.1 is additive, and dependents do not need it, so
-their `.crate` jobs still resolve the published 0.17.0 before 0.17.1 is released.
+## 0.18.0 (2026-12-05) — breaking
+
+All seven crates move to 0.18.0 together; the intra-family pins are `0.18.0`. `strided-traits` and `strided-view` are
+byte-identical to their published 0.17.0 archives and change only their version. `strided-perm` changes only its README
+(the `0.17` pin, #550), which `scripts/published_identity.py` reports as a MISMATCH against 0.17.0. `strided-basic`
+0.17.1 was never published: the #545 change (`RunIndex::rebuild_from_dest`) ships in 0.18.0, so 0.17.0 stays the
+published line. The breaking change is the `dtype-*` features (#553, below): a dependency declared with
+`default-features = false` has to name the dtypes it uses. `strided-multilinear` is `publish = false` and keeps 0.1.0.
 
 ### `strided-basic` / `strided-kernel` / `strided-fused`: `dtype-*` features (#553)
 
@@ -21,7 +22,7 @@ their `.crate` jobs still resolve the published 0.17.0 before 0.17.1 is released
 `default` enables every dtype (plus `simd`), so default-feature callers see no change. A dependency declared with
 `default-features = false` now has to name the dtypes it uses. The features gate the per-dtype arms of the erased executors; a
 call on a compiled-out dtype returns `StridedError::UnsupportedDType`, the error those executors already return for an
-unimplemented tag. No version bump yet.
+unimplemented tag.
 
 ### `strided-multilinear`: the graph topology is a call argument; a plan compiles once per shape class (#544) — breaking
 
