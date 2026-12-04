@@ -1,3 +1,14 @@
+// Exercises every dtype; a reduced set (tensor4all/strided-rs#553) is covered
+// by `strided-basic/tests/dtype_features.rs`.
+#![cfg(all(
+    feature = "dtype-f64",
+    feature = "dtype-f32",
+    feature = "dtype-c64",
+    feature = "dtype-c32",
+    feature = "dtype-i32",
+    feature = "dtype-i64",
+    feature = "dtype-bool"
+))]
 //! P6 counting-allocator matrix for the strided-basic planner and fast paths
 //! (tensor4all/strided-rs#306 items 2-4, tensor4all/strided-rs#312).
 //!

@@ -155,21 +155,42 @@ jobs:
             flags: --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
             test_flags: --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
             test_extra: -p strided-kernel
-            basic: default parallel simd
+            basic: default parallel simd dtype-f64 dtype-f32 dtype-c64 dtype-c32 dtype-i32 dtype-i64 dtype-bool
             pulp: yes
           - lane: no-default-features
             os: ubuntu-latest
-            flags: --no-default-features
-            test_flags: --no-default-features
+            flags: --no-default-features --features strided-basic/dtype-f64,strided-basic/dtype-f32,strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-f64,strided-fused/dtype-f32,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
+            # `strided-kernel/dtype-*` cannot be named here: kernel is not a test package (see
+            # LANE_TEST_PACKAGES), and cargo rejects a feature of an unselected package.
+            test_flags: --no-default-features --features strided-basic/dtype-f64,strided-basic/dtype-f32,strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-f64,strided-fused/dtype-f32,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
             test_extra: ""
-            basic: ""
+            basic: "dtype-f64 dtype-f32 dtype-c64 dtype-c32 dtype-i32 dtype-i64 dtype-bool"
             pulp: no
           - lane: parallel-no-simd
             os: ubuntu-latest
-            flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel
-            test_flags: --no-default-features --features strided-basic/parallel,strided-fused/parallel,strided-perm/parallel
+            flags: --no-default-features --features strided-basic/parallel,strided-kernel/parallel,strided-fused/parallel,strided-perm/parallel,strided-basic/dtype-f64,strided-basic/dtype-f32,strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-f64,strided-fused/dtype-f32,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
+            test_flags: --no-default-features --features strided-basic/parallel,strided-fused/parallel,strided-perm/parallel,strided-basic/dtype-f64,strided-basic/dtype-f32,strided-basic/dtype-c64,strided-basic/dtype-c32,strided-basic/dtype-i32,strided-basic/dtype-i64,strided-basic/dtype-bool,strided-fused/dtype-f64,strided-fused/dtype-f32,strided-fused/dtype-c64,strided-fused/dtype-c32,strided-fused/dtype-i32,strided-fused/dtype-i64,strided-fused/dtype-bool
             test_extra: ""
-            basic: parallel
+            basic: "parallel dtype-f64 dtype-f32 dtype-c64 dtype-c32 dtype-i32 dtype-i64 dtype-bool"
+            pulp: no
+          # The dtype gating of strided-rs#553 must not rot: only the f64 kernels
+          # are compiled, the f32 / c32 / integer / bool arms are cfg'd out.
+          # Doctests are skipped (`--lib --tests`): the examples use every dtype.
+          # A second reduced set without f64 / i64: a kernel arm left on the
+          # `_` fallthrough of an f64 / i64 dispatch cannot hide here.
+          - lane: dtype-f32-i32-only
+            os: ubuntu-latest
+            flags: --no-default-features --features strided-basic/dtype-f32,strided-kernel/dtype-f32,strided-fused/dtype-f32,strided-basic/dtype-i32,strided-kernel/dtype-i32,strided-fused/dtype-i32
+            test_flags: --no-default-features --features strided-basic/dtype-f32,strided-fused/dtype-f32,strided-basic/dtype-i32,strided-fused/dtype-i32 --lib --tests
+            test_extra: ""
+            basic: "dtype-f32 dtype-i32"
+            pulp: no
+          - lane: dtype-f64-only
+            os: ubuntu-latest
+            flags: --no-default-features --features strided-basic/dtype-f64,strided-kernel/dtype-f64,strided-fused/dtype-f64
+            test_flags: --no-default-features --features strided-basic/dtype-f64,strided-fused/dtype-f64 --lib --tests
+            test_extra: ""
+            basic: "dtype-f64"
             pulp: no
     steps:
       - uses: actions/checkout@v4

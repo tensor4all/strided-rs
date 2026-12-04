@@ -1,3 +1,14 @@
+// Exercises every dtype; a reduced set (tensor4all/strided-rs#553) is covered
+// by `tests/dtype_features.rs`.
+#![cfg(all(
+    feature = "dtype-f64",
+    feature = "dtype-f32",
+    feature = "dtype-c64",
+    feature = "dtype-c32",
+    feature = "dtype-i32",
+    feature = "dtype-i64",
+    feature = "dtype-bool"
+))]
 //! Asserts the zero-allocation contract of prepared erased/raw replay for ranks
 //! at most `RAW_FUSED_RANK_LIMIT`, and of serial prepared execution above it.
 //!

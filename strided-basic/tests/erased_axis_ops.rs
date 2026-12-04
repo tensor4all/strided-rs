@@ -1,3 +1,14 @@
+// Exercises every dtype; a reduced set (tensor4all/strided-rs#553) is covered
+// by `tests/dtype_features.rs`.
+#![cfg(all(
+    feature = "dtype-f64",
+    feature = "dtype-f32",
+    feature = "dtype-c64",
+    feature = "dtype-c32",
+    feature = "dtype-i32",
+    feature = "dtype-i64",
+    feature = "dtype-bool"
+))]
 //! Scan, arg-reduction and fused norm plans against naive references.
 //!
 //! Every case builds a logical tensor in one of several physical layouts

@@ -1,3 +1,14 @@
+// Exercises every dtype; a reduced set (tensor4all/strided-rs#553) is covered
+// by `tests/dtype_features.rs`.
+#![cfg(all(
+    feature = "dtype-f64",
+    feature = "dtype-f32",
+    feature = "dtype-c64",
+    feature = "dtype-c32",
+    feature = "dtype-i32",
+    feature = "dtype-i64",
+    feature = "dtype-bool"
+))]
 //! Per-op elementwise kernels against a naive reference.
 //!
 //! The erased map, zip, compare, select and clamp entries match their op once

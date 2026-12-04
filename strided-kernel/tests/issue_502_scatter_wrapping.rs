@@ -1,3 +1,14 @@
+// Exercises every dtype; a reduced set (tensor4all/strided-rs#553) is covered
+// by `tests/dtype_features.rs`.
+#![cfg(all(
+    feature = "dtype-f64",
+    feature = "dtype-f32",
+    feature = "dtype-c64",
+    feature = "dtype-c32",
+    feature = "dtype-i32",
+    feature = "dtype-i64",
+    feature = "dtype-bool"
+))]
 //! The initialized additive-scatter entry must use the same integer combine as
 //! its uninitialized sibling (`wrapping_add`, not `+`), so a value at the dtype
 //! extrema cannot panic in debug/test builds and wrap in release.

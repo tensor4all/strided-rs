@@ -25,6 +25,7 @@ fn data(len: usize) -> Vec<f64> {
 /// (axis 1, with a contiguous leading axis wider than one panel).
 const CASES: [([usize; 2], usize); 3] = [([4096, 16], 0), ([130, 512], 1), ([600, 70], 1)];
 
+#[cfg(feature = "dtype-f64")]
 #[test]
 fn scan_parallel_matches_serial() {
     for (dims, axis) in CASES {
@@ -51,6 +52,7 @@ fn scan_parallel_matches_serial() {
     }
 }
 
+#[cfg(all(feature = "dtype-f64", feature = "dtype-i64"))]
 #[test]
 fn argreduce_parallel_matches_serial() {
     for (dims, axis) in CASES {
@@ -81,6 +83,7 @@ fn argreduce_parallel_matches_serial() {
     }
 }
 
+#[cfg(feature = "dtype-f64")]
 #[test]
 fn norm_parallel_matches_serial() {
     for (dims, axis) in CASES {
