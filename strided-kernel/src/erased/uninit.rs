@@ -28,6 +28,10 @@ use strided_basic::execution::{
 /// # Examples
 ///
 /// ```
+/// # // The entry point compiles without the dtype feature, but execution
+/// # // rejects a dtype whose feature is off.
+/// # #[cfg(feature = "dtype-f64")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_map_into_uninit, ErasedMapOp, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -48,6 +52,7 @@ use strided_basic::execution::{
 /// .unwrap();
 /// // SAFETY: a successful call initializes every reachable element.
 /// assert_eq!(unsafe { [out[0].assume_init(), out[1].assume_init()] }, [1.5, 2.0]);
+/// # }
 /// ```
 ///
 /// # Errors
@@ -123,6 +128,8 @@ pub fn erased_map_into_uninit(
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "dtype-i32")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_zip_into_uninit, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -146,6 +153,7 @@ pub fn erased_map_into_uninit(
 /// .unwrap();
 /// // SAFETY: a successful call initializes every reachable element.
 /// assert_eq!(unsafe { [out[0].assume_init(), out[1].assume_init()] }, [i32::MIN, 9]);
+/// # }
 /// ```
 ///
 /// # Errors
@@ -222,6 +230,8 @@ pub fn erased_zip_into_uninit(
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "dtype-f64")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_compare_into_uninit, CompareOp, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -245,6 +255,7 @@ pub fn erased_zip_into_uninit(
 /// .unwrap();
 /// // SAFETY: a successful call initializes every reachable element.
 /// assert_eq!(unsafe { [out[0].assume_init(), out[1].assume_init()] }, [true, false]);
+/// # }
 /// ```
 ///
 /// # Errors
@@ -317,6 +328,8 @@ pub fn erased_compare_into_uninit(
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "dtype-i64")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_select_into_uninit, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -342,6 +355,7 @@ pub fn erased_compare_into_uninit(
 /// .unwrap();
 /// // SAFETY: a successful call initializes every reachable element.
 /// assert_eq!(unsafe { [out[0].assume_init(), out[1].assume_init()] }, [1, 20]);
+/// # }
 /// ```
 ///
 /// # Errors
@@ -421,6 +435,8 @@ pub fn erased_select_into_uninit(
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "dtype-f32")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_clamp_into_uninit, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -448,6 +464,7 @@ pub fn erased_select_into_uninit(
 /// // SAFETY: a successful call initializes every reachable element.
 /// let out = unsafe { out.map(|value| value.assume_init()) };
 /// assert_eq!(out, [0.0, 0.5, 1.0]);
+/// # }
 /// ```
 ///
 /// # Errors
@@ -521,6 +538,8 @@ pub fn erased_clamp_into_uninit(
 /// # Examples
 ///
 /// ```
+/// # #[cfg(feature = "dtype-f64")]
+/// # {
 /// use core::mem::MaybeUninit;
 /// use strided_kernel::{
 ///     erased_broadcast_mul_into_uninit, ErasedRawStridedPtr, ErasedRawStridedRef,
@@ -548,6 +567,7 @@ pub fn erased_clamp_into_uninit(
 /// // SAFETY: a successful call initializes every reachable element.
 /// let out = unsafe { out.map(|value| value.assume_init()) };
 /// assert_eq!(out, [10.0, 20.0, 20.0, 40.0, 30.0, 60.0]);
+/// # }
 /// ```
 ///
 /// # Errors

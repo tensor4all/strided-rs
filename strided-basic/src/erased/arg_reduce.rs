@@ -75,6 +75,10 @@ impl ArgReduceOp {
 /// # Examples
 ///
 /// ```
+/// # // The plan compiles without the dtype feature, but `execute` rejects a
+/// # // dtype whose feature is off; run the example with the dtypes it uses.
+/// # #[cfg(all(feature = "dtype-f64", feature = "dtype-i64"))]
+/// # {
 /// use strided_basic::{
 ///     Exec, ArgReduceOp, ErasedArgReducePlan, ErasedRawStridedMut, ErasedRawStridedRef,
 ///     KernelDType,
@@ -98,6 +102,7 @@ impl ArgReduceOp {
 /// let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[2], &[1], 0).unwrap();
 /// plan.execute(&mut dest, &src_ref, Exec::serial()).unwrap();
 /// assert_eq!(out, [1, 2]); // lowest index wins the 5.0 tie
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct ErasedArgReducePlan {
@@ -282,6 +287,8 @@ impl ErasedArgReducePlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-i32")]
+    /// # {
     /// use strided_basic::{
     ///     Exec, ArgReduceOp, ErasedArgReducePlan, ErasedRawStridedMut, ErasedRawStridedRef,
     ///     KernelDType,
@@ -296,6 +303,7 @@ impl ErasedArgReducePlan {
     /// let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[], &[], 0).unwrap();
     /// plan.execute(&mut dest, &src_ref, Exec::serial()).unwrap();
     /// assert_eq!(out, [1]);
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -336,6 +344,8 @@ impl ErasedArgReducePlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(all(feature = "dtype-c64", feature = "dtype-i64"))]
+    /// # {
     /// use core::mem::MaybeUninit;
     /// use num_complex::Complex64;
     /// use strided_basic::{
@@ -353,6 +363,7 @@ impl ErasedArgReducePlan {
     /// let mut dest = ErasedRawStridedUninitMut::from_uninit_slice(&mut out, &[], &[], 0).unwrap();
     /// plan.execute_uninit(&mut dest, &src_ptr, Exec::serial()).unwrap();
     /// assert_eq!(unsafe { out[0].assume_init() }, 0);
+    /// # }
     /// ```
     ///
     /// # Errors
