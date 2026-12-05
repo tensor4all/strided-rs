@@ -139,6 +139,10 @@ impl ScanOptions {
 /// # Examples
 ///
 /// ```
+/// # // The plan compiles without the dtype feature, but `execute` rejects a
+/// # // dtype whose feature is off; run the example with the dtype it uses.
+/// # #[cfg(feature = "dtype-f64")]
+/// # {
 /// use strided_basic::{
 ///     Exec, ErasedRawStridedMut, ErasedRawStridedRef, ErasedScanPlan, KernelDType,
 ///     ScanOp, ScanOptions,
@@ -161,6 +165,7 @@ impl ScanOptions {
 /// let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[3, 2], &[1, 3], 0).unwrap();
 /// plan.execute(&mut dest, &src_ref, Exec::serial()).unwrap();
 /// assert_eq!(out, [1.0, 3.0, 6.0, 10.0, 30.0, 60.0]);
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct ErasedScanPlan {
@@ -320,6 +325,8 @@ impl ErasedScanPlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-i32")]
+    /// # {
     /// use strided_basic::{
     ///     Exec, ErasedRawStridedMut, ErasedRawStridedRef, ErasedScanPlan, KernelDType,
     ///     ScanOp, ScanOptions,
@@ -334,6 +341,7 @@ impl ErasedScanPlan {
     /// let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[4], &[1], 0).unwrap();
     /// plan.execute(&mut dest, &src_ref, Exec::serial()).unwrap();
     /// assert_eq!(out, [9, 7, 4, 0]);
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -380,6 +388,8 @@ impl ErasedScanPlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-f32")]
+    /// # {
     /// use core::mem::MaybeUninit;
     /// use strided_basic::{
     ///     Exec, ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, ErasedScanPlan,
@@ -398,6 +408,7 @@ impl ErasedScanPlan {
     /// plan.execute_uninit(&mut dest, &src_ptr, Exec::serial()).unwrap();
     /// let out: Vec<f32> = out.iter().map(|v| unsafe { v.assume_init() }).collect();
     /// assert_eq!(out, [2.0, 6.0, 24.0]);
+    /// # }
     /// ```
     ///
     /// # Errors

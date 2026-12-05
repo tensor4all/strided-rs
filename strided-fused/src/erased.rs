@@ -106,6 +106,10 @@ impl ErasedFusedPlan {
     /// # Examples
     ///
     /// ```
+    /// # // The plan compiles without the dtype feature, but execution
+    /// # // rejects a dtype whose feature is off.
+    /// # #[cfg(feature = "dtype-f64")]
+    /// # {
     /// use strided_basic::{
     ///     ErasedRawStridedMut, ErasedRawStridedRef, Exec, KernelDType,
     /// };
@@ -136,6 +140,7 @@ impl ErasedFusedPlan {
     /// }
     /// assert_eq!(pass_through, [1.0, -2.0]);
     /// assert_eq!(negated, [-1.0, 2.0]);
+    /// # }
     /// ```
     pub fn execute_outputs(
         &self,
@@ -248,6 +253,8 @@ impl ErasedFusedPlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-f32")]
+    /// # {
     /// use core::mem::MaybeUninit;
     /// use strided_basic::{
     ///     ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut,
@@ -289,6 +296,7 @@ impl ErasedFusedPlan {
     /// assert_eq!(unsafe { pass_through[1].assume_init() }, -2.0);
     /// // SAFETY: as above.
     /// assert_eq!(unsafe { negated[1].assume_init() }, 2.0);
+    /// # }
     /// ```
     pub fn execute_outputs_uninit(
         &self,

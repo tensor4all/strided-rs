@@ -215,6 +215,10 @@ impl NormSpec {
 /// # Examples
 ///
 /// ```
+/// # // The plan compiles without the dtype feature, but `execute` rejects a
+/// # // dtype whose feature is off; run the example with the dtype it uses.
+/// # #[cfg(feature = "dtype-f64")]
+/// # {
 /// use strided_basic::{
 ///     Exec, ErasedNormPlan, ErasedRawStridedMut, ErasedRawStridedRef, KernelDType,
 ///     NormSpec,
@@ -232,6 +236,7 @@ impl NormSpec {
 /// let mut out = ErasedRawStridedMut::from_slice_mut(&mut y, &[2, 2], &[1, 2], 0).unwrap();
 /// plan.execute(&mut out, &x, Some(&w), None, Exec::serial()).unwrap();
 /// assert_eq!(y, [-2.0, 2.0, -2.0, 2.0]);
+/// # }
 /// ```
 #[derive(Clone, Debug)]
 pub struct ErasedNormPlan {
@@ -402,6 +407,8 @@ impl ErasedNormPlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-f32")]
+    /// # {
     /// use strided_basic::{
     ///     Exec, ErasedNormPlan, ErasedRawStridedMut, ErasedRawStridedRef, KernelDType,
     ///     NormSpec,
@@ -419,6 +426,7 @@ impl ErasedNormPlan {
     /// // Row 0: rms = sqrt(12.5); the all-zero row 1 is 0 * inf = NaN with eps = 0.
     /// assert!((y[0] - (1.0 + 3.0 / 12.5f32.sqrt())).abs() < 1e-6);
     /// assert!(y[2].is_nan() && y[3].is_nan());
+    /// # }
     /// ```
     ///
     /// # Errors
@@ -462,6 +470,8 @@ impl ErasedNormPlan {
     /// # Examples
     ///
     /// ```
+    /// # #[cfg(feature = "dtype-f64")]
+    /// # {
     /// use core::mem::MaybeUninit;
     /// use strided_basic::{
     ///     Exec, ErasedNormPlan, ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut,
@@ -479,6 +489,7 @@ impl ErasedNormPlan {
     /// plan.execute_uninit(&mut out, &x, None, None, Exec::serial()).unwrap();
     /// // Zero variance with eps > 0 normalizes to exactly zero.
     /// assert!(y.iter().all(|v| unsafe { v.assume_init() } == 0.0));
+    /// # }
     /// ```
     ///
     /// # Errors
