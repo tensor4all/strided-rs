@@ -3,7 +3,9 @@ use num_complex::{Complex32, Complex64};
 use strided_basic::execution::check_static_indexing_dtype;
 use strided_basic::execution::{check_dtype, validate_uninit_no_overlap};
 
+mod elementwise_plan;
 mod uninit;
+pub use elementwise_plan::{ErasedMapPlan, ErasedZipPlan};
 pub use uninit::{
     erased_broadcast_mul_into_uninit, erased_clamp_into_uninit, erased_compare_into_uninit,
     erased_map_into_uninit, erased_select_into_uninit, erased_zip_into_uninit,
