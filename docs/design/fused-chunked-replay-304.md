@@ -77,14 +77,14 @@ Boundaries"), so LLVM can vectorize it.
 
 | op class | ops | chunk kernel |
 |---|---|---|
-| analytic unary | `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Expm1` | `elem_simd_math::{f32,f64}` slice kernel |
+| analytic unary | `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Expm1`, `Log1p` | `elem_simd_math::{f32,f64}` slice kernel |
 | exact unary | `Negate`, `Conj`, `Abs`, `Sqrt`, `Rsqrt` | monomorphized chunk loop |
 | binary | `Add`, `Multiply`, `Divide`, `Maximum`, `Minimum`, `Pow` | monomorphized chunk loop |
 | ternary | `Clamp` | monomorphized chunk loop |
 
-`Log1p` is excluded after measuring the kernel: `elem-simd-math 0.1.0` returns
-`inf` at `f64::MAX` where `f64::ln_1p` returns `709.78` (reported upstream as
-elem-simd-math-rs#6), so it keeps the scalar chunk loop and stays bit-identical.
+`Log1p` initially stayed on the scalar chunk loop because `elem-simd-math <= 0.1.2`
+returned `inf` at the top of the range where `f64::ln_1p` is finite (elem-simd-math-rs#6).
+0.1.3 fixes that, so `Log1p` now uses the slice kernel and 0.1.3 is the minimum version.
 `Maximum`/`Minimum` keep `f32`/`f64` `max`/`min` semantics by calling those
 methods; the loop only needs to be vectorizable, not reassociated. `Sqrt` uses
 std's correctly rounded `sqrt`, not the elem-simd kernel (whose documented bound
