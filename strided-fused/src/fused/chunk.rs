@@ -718,10 +718,8 @@ mod tests;
 /// `map_into_uninit_with_kernel` uses, so a fused region and the non-fused path
 /// it replaces agree with each other.
 ///
-/// `Log1p` deliberately stays on the scalar chunk loop: `elem-simd-math 0.1.0`'s
-/// slice kernel overflows to `inf` at `f64::MAX`, where `f64::ln_1p` returns
-/// `709.78`. That is a wrong answer, not a one-ULP difference, and it is worth
-/// reporting upstream rather than inheriting here.
+/// `elem-simd-math 0.1.3` is the minimum version: earlier `log1p` kernels overflow to
+/// `inf` at the top of the range (above `1e307` for `f64`, `1e38` for `f32`).
 fn try_analytic_unary_chunk<T: FusedScalar>(op: FusedOp, src: &[T], dst: &mut [T]) -> bool {
     debug_assert_eq!(src.len(), dst.len());
 
@@ -752,6 +750,7 @@ fn try_analytic_unary_chunk<T: FusedScalar>(op: FusedOp, src: &[T], dst: &mut [T
             FusedOp::Cos => elem_simd_math::f32::cos(src, dst).is_ok(),
             FusedOp::Tanh => elem_simd_math::f32::tanh(src, dst).is_ok(),
             FusedOp::Expm1 => elem_simd_math::f32::expm1(src, dst).is_ok(),
+            FusedOp::Log1p => elem_simd_math::f32::log1p(src, dst).is_ok(),
             _ => false,
         });
     }
@@ -766,6 +765,7 @@ fn try_analytic_unary_chunk<T: FusedScalar>(op: FusedOp, src: &[T], dst: &mut [T
             FusedOp::Cos => elem_simd_math::f64::cos(src, dst).is_ok(),
             FusedOp::Tanh => elem_simd_math::f64::tanh(src, dst).is_ok(),
             FusedOp::Expm1 => elem_simd_math::f64::expm1(src, dst).is_ok(),
+            FusedOp::Log1p => elem_simd_math::f64::log1p(src, dst).is_ok(),
             _ => false,
         });
     }

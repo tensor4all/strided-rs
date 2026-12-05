@@ -197,7 +197,6 @@ fn chunked_replay_tracks_the_scalar_replay_for_analytic_ops() {
             let scalar = replay(&plan, length, &[(&gapped_a, 2)]);
             assert_within_ulps(&chunked, &scalar, chain_budget);
 
-            // `Log1p` is exact here because it keeps the scalar chunk loop.
             // A single instruction stays inside two ULP. `Conj` is exact over
             // `f64`, so the plan applies `op` and still cannot be a static
             // specialization kind.
@@ -207,6 +206,30 @@ fn chunked_replay_tracks_the_scalar_replay_for_analytic_ops() {
             assert_within_ulps(&chunked, &scalar, 2.0);
         }
     }
+}
+
+/// `elem-simd-math <= 0.1.2` returned `inf` from `log1p` above `1e307` (f64) / `1e38` (f32).
+fn check_log1p_huge_inputs<T: FusedScalar + Float + std::fmt::Display>(
+    pattern: &[T],
+    rel_tolerance: f64,
+) {
+    let a: Vec<T> = pattern.iter().copied().cycle().take(37).collect();
+    let chunked = replay(&unspecialized(FusedOp::Log1p, 1), a.len(), &[(&a, 1)]);
+    for (index, (x, got)) in a.iter().zip(&chunked).enumerate() {
+        let want = x.ln_1p();
+        assert!(got.is_finite(), "log1p({x}) at {index} is {got}");
+        let rel = ((*got - want) / want).abs().to_f64().unwrap();
+        assert!(
+            rel <= rel_tolerance,
+            "log1p({x}) at {index}: {got} vs {want}"
+        );
+    }
+}
+
+#[test]
+fn chunked_log1p_is_finite_and_accurate_for_huge_inputs() {
+    check_log1p_huge_inputs::<f64>(&[0.5, f64::MAX, 1e308, -0.25, 3.0], 1e-15);
+    check_log1p_huge_inputs::<f32>(&[0.5, f32::MAX, 1e38, -0.25, 3.0], 1e-6);
 }
 
 #[test]
@@ -312,8 +335,6 @@ fn chunked_replay_propagates_special_values() {
         };
         // The analytic kernels are worth one ULP over the scalar functions;
         // everything else is exact in both replays.
-        // `Log1p` is on the scalar chunk loop: `elem-simd-math 0.1.0` overflows
-        // at `f64::MAX`, where `f64::ln_1p` returns `709.78`.
         let analytic = matches!(
             op,
             FusedOp::Exp
@@ -322,6 +343,7 @@ fn chunked_replay_propagates_special_values() {
                 | FusedOp::Cos
                 | FusedOp::Tanh
                 | FusedOp::Expm1
+                | FusedOp::Log1p
         );
         for (index, (a, expected)) in chunked.iter().zip(&scalar).enumerate() {
             if expected.is_nan() {

@@ -6,6 +6,12 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-fused`: `Log1p` uses the `elem-simd-math` kernel again (needs `elem-simd-math` 0.1.3)
+
+`elem-simd-math` moves to 0.1.3, which fixes `log1p` returning `inf` above `1e307` (f64) / `1e38` (f32)
+(elem-simd-math-rs#6). The chunked fused replay now routes `FusedOp::Log1p` through the SIMD kernel instead of the
+scalar chunk loop.
+
 ### `strided-view`: `ranges_overlap` short-circuits on an empty extent (#561)
 
 `ranges_overlap` compared two half-open byte intervals without an empty guard, so an erased input with

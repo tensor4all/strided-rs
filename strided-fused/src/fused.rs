@@ -2047,14 +2047,13 @@ pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
 ///
 /// # Numerics
 ///
-/// The chunked replay evaluates `Exp`, `Log`, `Sin`, `Cos`, `Tanh` and `Expm1`
+/// The chunked replay evaluates `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Expm1` and `Log1p`
 /// with the `elem-simd-math` slice kernels — the same kernels a per-instruction
 /// dispatch through [`strided_basic::map_into_uninit_with_kernel`] uses, so the
 /// fused and the non-fused route agree with each other. Against `std`'s scalar
-/// functions those six instructions differ by at most one ULP of their own
+/// functions those seven instructions differ by at most one ULP of their own
 /// output magnitude; a chain of them multiplies that difference by the output
-/// magnitude, so an exponential chain is not bit-stable to `std`. `Log1p` and
-/// every other instruction (`Add`, `Subtract`, `Multiply`, `Negate`, `Conj`, `Divide`,
+/// magnitude, so an exponential chain is not bit-stable to `std`. Every other instruction (`Add`, `Subtract`, `Multiply`, `Negate`, `Conj`, `Divide`,
 /// `Abs`, `Maximum`, `Minimum`, `Clamp`, `Sqrt`, `Rsqrt`, `Pow`) keep the scalar
 /// `FusedScalar` methods and are bit-identical to the per-element replay.
 ///
