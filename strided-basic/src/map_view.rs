@@ -1994,8 +1994,38 @@ fn zip_map2_parts_into_validated<
         return Ok(());
     }
 
-    let strides_list: [&[isize]; 3] = [dst_strides, a_strides, b_strides];
+    // A rank-0 or rank-1 operation has nothing to fuse, reorder or block: one strided inner loop
+    // over the operands' own strides (a stride-0 broadcast operand included; a rank-0 operand has
+    // no stride and reads as stride 0 with `total == 1`) is the whole plan. Skipping
+    // `pointwise_plan` keeps a small broadcast op near the contiguous one. This entry is reached
+    // only by the zip family; `mul_into` and the multiply routes
+    // (`mul_identity_into_raw` -> `try_contiguous_range_mul`) never pass through here, so the
+    // fast path cannot shadow them, and it declines whenever the fork would pay.
     let total = total_len(dst_dims)?;
+    if dst_dims.len() <= 1 && !is_parallel(KernelClass::Map, total, &exec) {
+        let stride = |s: &[isize]| s.first().copied().unwrap_or(0);
+        if total > 0 {
+            // SAFETY: the planned path below checks nothing more: the destination layout was
+            // validated (`_validated`: injective, representable) and the caller owns the
+            // operand bounds and non-aliasing contract of the raw-parts entry, which cover
+            // `total` elements at each operand's own stride.
+            unsafe {
+                inner_loop_map2::<D, A, B, OpA, OpB>(
+                    dst_ptr,
+                    stride(dst_strides),
+                    a_ptr,
+                    stride(a_strides),
+                    b_ptr,
+                    stride(b_strides),
+                    total,
+                    &f,
+                )
+            };
+        }
+        return Ok(());
+    }
+
+    let strides_list: [&[isize]; 3] = [dst_strides, a_strides, b_strides];
     let (fused_dims, ordered_strides, plan) = pointwise_plan(
         dst_dims,
         &strides_list,
