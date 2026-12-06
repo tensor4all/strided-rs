@@ -100,3 +100,4 @@ required-features = ["parallel"]
 [[bench]]
 name = "zip_broadcast_scale"
 harness = false
+required-features = ["dtype-f64"]
