@@ -33,6 +33,23 @@ with `Exec::limit` to bound one operation more tightly than its pool.
 pool; without it every token runs inline. Features select implementation
 capabilities, not operation families.
 
+The `dtype-f64`, `dtype-f32`, `dtype-c64`, `dtype-c32`, `dtype-i32`,
+`dtype-i64` and `dtype-bool` features select the element dtypes whose
+dtype-erased kernels are compiled in. All seven are on by default, so a
+default build is unchanged; `dtype-c64` implies `dtype-f64` and `dtype-c32`
+implies `dtype-f32`. A reduced dtype set must name its `dtype-*` features
+explicitly: a dependency that sets `default-features = false` enables no
+dtype, so it must list every dtype it uses, for example
+`features = ["dtype-f64", "dtype-c64"]`. A build that names none compiles no
+erased dtype arm; an erased call on a compiled-out dtype returns
+`StridedError::UnsupportedDType` naming it, before any write (at plan compile
+where the plan validates its dtype, otherwise at execute). For the same
+reason, a `cargo test --no-default-features` run that names no `dtype-*`
+feature exercises no erased dtype arm: name the set under test. The typed
+generic API is not gated, and neither are the index dtypes (`i32`/`i64`
+gather, scatter and dynamic-slice indices, arg-reduction outputs) or the
+`bool` output of a comparison or predicate of a select.
+
 ```rust
 use strided_basic::{map_into, Exec, Pool, StridedArray};
 let pool = Pool::builder().threads(2).build().unwrap();
