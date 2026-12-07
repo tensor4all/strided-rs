@@ -329,12 +329,12 @@ impl<'a> ErasedRawStridedPtr<'a> {
 
     /// Check overlap with initialized mutable storage without reading it.
     ///
-    /// # Errors
+    /// Compares the whole backing `byte_len`, not the reachable range (#564): a zero-extent layout
+    /// over a buffer shared with `dest` is reachable and reported as overlapping, stricter than the
+    /// typed path (a false positive, never UB; pass `byte_len == 0` for a legal empty input).
     ///
-    /// Never returns `Err` in practice: both byte extents come from valid
-    /// descriptors, whose contracts already guarantee an allocation of that
-    /// size, so the end-address arithmetic cannot wrap. The `Result` only
-    /// carries that arithmetic's [`StridedError::OffsetOverflow`].
+    /// # Errors: never `Err` in practice (valid descriptors bound the end-address arithmetic);
+    /// the `Result` only carries its [`StridedError::OffsetOverflow`].
     pub fn overlaps_mut(&self, dest: &ErasedRawStridedMut<'_>) -> Result<bool> {
         ranges_overlap(
             self.data.as_ptr() as usize,
@@ -346,12 +346,12 @@ impl<'a> ErasedRawStridedPtr<'a> {
 
     /// Check overlap with uninitialized mutable storage without reading it.
     ///
-    /// # Errors
+    /// Compares the whole backing `byte_len`, not the reachable range (#564): a zero-extent layout
+    /// over a buffer shared with `dest` is reachable and reported as overlapping, stricter than the
+    /// typed path (a false positive, never UB; pass `byte_len == 0` for a legal empty input).
     ///
-    /// Never returns `Err` in practice: both byte extents come from valid
-    /// descriptors, whose contracts already guarantee an allocation of that
-    /// size, so the end-address arithmetic cannot wrap. The `Result` only
-    /// carries that arithmetic's [`StridedError::OffsetOverflow`].
+    /// # Errors: never `Err` in practice (valid descriptors bound the end-address arithmetic);
+    /// the `Result` only carries its [`StridedError::OffsetOverflow`].
     pub fn overlaps_uninit_mut(&self, dest: &ErasedRawStridedUninitMut<'_>) -> Result<bool> {
         ranges_overlap(
             self.data.as_ptr() as usize,
