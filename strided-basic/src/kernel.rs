@@ -9,8 +9,6 @@ use crate::{block, order, Exec, Result, StridedError};
 
 mod tile;
 
-#[cfg(test)]
-pub(crate) use tile::is_small_tile;
 pub(crate) use tile::{is_thin_under_long_axis, ENGINE_TILE_MAX};
 
 /// Maximum total elements for the small tensor fast path.
