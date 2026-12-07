@@ -6,6 +6,12 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-basic`: `copy_into_uninit` keeps the element map for tiles up to 64 elements (#526)
+
+An `f64` copy over `[8, 8, batch]` with one operand's leading axes swapped went to the permutation engine, which plans
+per tile: 7.6 ns per element against 1.4 ns through the element map. Non-contiguous `f32`/`f64` copies whose axes are,
+in any order, a tile of at most 64 elements under one long axis now keep the map (the bound was 16). No result changes.
+
 ### `strided-fused`: `Log1p` uses the `elem-simd-math` kernel again (needs `elem-simd-math` 0.1.3)
 
 `elem-simd-math` moves to 0.1.3, which fixes `log1p` returning `inf` above `1e307` (f64) / `1e38` (f32)
@@ -19,7 +25,12 @@ scalar chunk loop.
 and every other erased entry that validates through `ErasedRawStridedPtr::overlaps_mut` / `overlaps_uninit_mut`
 returned `StridedError::OverlappingInputOutput { .. }` for a legal empty input. A zero-length range holds no bytes,
 so the predicate now returns `false` as soon as either length is zero. The typed path already treated a zero extent
-as disjoint (`reachable_byte_range`); no public API changes.
+as disjoint (`reachable_byte_range`); no public API changes. The erased predicate still compares the whole backing
+`byte_len`, not the reachable range, so a zero-extent descriptor with a nonzero `byte_len` over a buffer shared with the
+destination is reported as overlapping (#564). That variant is reachable under the `from_raw_parts` contract, and the
+result is a conservative error, never undefined behaviour; it is documented on both `overlaps_*` methods rather than
+changed, which would move the `raw.rs:NNN` citations. A caller that wants a legal empty input accepted passes
+`byte_len == 0`.
 
 ## 0.18.0 (2026-12-05) — breaking
 

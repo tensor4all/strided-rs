@@ -3,6 +3,13 @@ name: Docs
 on:
   push:
     branches: [main]
+    # Rebuild the published docs only when something they are built from moved.
+    paths:
+      - '**/*.rs'
+      - '**/Cargo.toml'
+      - Cargo.lock
+      - '**/*.md'
+      - .github/workflows/docs.yml
   workflow_dispatch:
 
 permissions:
@@ -25,6 +32,8 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Build docs
         env:
           RUSTDOCFLAGS: -D warnings
