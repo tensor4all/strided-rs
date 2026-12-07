@@ -56,12 +56,12 @@ const TILE_BUDGET_BYTES: usize = crate::BLOCK_MEMORY_SIZE / 4 * 3;
 
 /// Leading levels of `dims` whose extents multiply to at most [`TILE_MAX`],
 /// with that product.
-fn tile_levels(dims: &[usize]) -> (usize, usize) {
+fn tile_levels(dims: &[usize], max: usize) -> (usize, usize) {
     let mut levels = 0usize;
     let mut elements = 1usize;
     while levels < dims.len() {
         match elements.checked_mul(dims[levels]) {
-            Some(next) if next <= TILE_MAX => {
+            Some(next) if next <= max => {
                 elements = next;
                 levels += 1;
             }
@@ -75,11 +75,16 @@ fn tile_levels(dims: &[usize]) -> (usize, usize) {
 /// axis: every level but the last multiplies to at most [`TILE_MAX`]
 /// elements, the last is at least [`MIN_RUN`] long, and no axis is empty.
 fn tile_shape(dims: &[usize]) -> Option<(usize, usize)> {
+    tile_shape_upto(dims, TILE_MAX)
+}
+
+/// [`tile_shape`] with the tile bound `max` instead of [`TILE_MAX`].
+fn tile_shape_upto(dims: &[usize], max: usize) -> Option<(usize, usize)> {
     let rank = dims.len();
     if rank < 2 || dims.contains(&0) {
         return None;
     }
-    let (levels, elements) = tile_levels(dims);
+    let (levels, elements) = tile_levels(dims, max);
     (levels == rank - 1 && dims[levels] >= MIN_RUN).then_some((levels, elements))
 }
 
@@ -92,10 +97,22 @@ fn tile_shape(dims: &[usize]) -> Option<(usize, usize)> {
 /// walk takes such a copy as tile passes. A caller that would otherwise hand
 /// the copy to an engine whose per-call cost is paid per tile uses this to
 /// keep the map (strided-rs#526).
+#[cfg(test)]
 pub(crate) fn is_small_tile(dims: &[usize]) -> bool {
+    is_thin_under_long_axis(dims, TILE_MAX)
+}
+
+/// Largest tile, in elements, for which a permutation engine that plans per
+/// tile still loses to the element map (strided-rs#526, the `[8, 8, B]` row:
+/// 7.6 ns per `f64` through the engine against 1.4 ns through the map).
+pub(crate) const ENGINE_TILE_MAX: usize = 64;
+
+/// [`is_small_tile`] with a tile bound of `max` elements instead of
+/// [`TILE_MAX`]; the walk itself still needs [`TILE_MAX`].
+pub(crate) fn is_thin_under_long_axis(dims: &[usize], max: usize) -> bool {
     let mut kept: InlineVec<usize> = dims.iter().copied().filter(|&d| d != 1).collect();
     kept.sort_unstable();
-    tile_shape(&kept).is_some()
+    tile_shape_upto(&kept, max).is_some()
 }
 
 /// Blocks for a compressed, ordered destination plan that is exactly a small
