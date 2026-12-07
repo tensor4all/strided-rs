@@ -43,6 +43,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           key: miri-${{ matrix.target }}
 
       - name: cargo miri setup
