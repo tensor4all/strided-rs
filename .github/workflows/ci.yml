@@ -51,7 +51,7 @@ jobs:
 
   workflow-lint:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: actionlint
     runs-on: ubuntu-latest
     steps:
@@ -67,7 +67,7 @@ jobs:
 
   fmt:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: rustfmt
     runs-on: ubuntu-latest
     steps:
@@ -87,7 +87,7 @@ jobs:
   # never by loosening this gate.
   clippy:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: cargo clippy
     runs-on: ubuntu-latest
     steps:
@@ -112,7 +112,7 @@ jobs:
 
   test:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: cargo test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     # Backstop, measured on run 42451599046 (2026-11-08): this job takes 3m25s on
@@ -178,7 +178,7 @@ jobs:
   # host class.
   features:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: feature lanes (${{ matrix.lane }}, ${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     env:
@@ -279,7 +279,7 @@ jobs:
 
   placement:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: placement rules
     runs-on: ubuntu-latest
     steps:
@@ -291,7 +291,7 @@ jobs:
 
   scripts:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: maintenance scripts
     runs-on: ubuntu-latest
     steps:
@@ -309,7 +309,7 @@ jobs:
 
   coverage:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: coverage
     runs-on: ubuntu-latest
     steps:
@@ -328,7 +328,7 @@ jobs:
 
   doc:
     needs: gate
-    if: needs.gate.outputs.skip != 'true'
+    if: ${{ !cancelled() && needs.gate.outputs.skip != 'true' }}
     name: cargo doc
     runs-on: ubuntu-latest
     env:
