@@ -1428,7 +1428,7 @@ unsafe fn interpret_loop_body<T: FusedScalar>(
 /// kernels (or there is no input to seed from).
 #[inline]
 fn chunk_seed<T: FusedScalar>(inputs: &[StridedView<'_, T>]) -> Option<T> {
-    if inputs.is_empty() || !chunk::is_real_chunk_scalar::<T>() {
+    if inputs.is_empty() || !chunk::is_chunk_scalar::<T>() {
         return None;
     }
     // SAFETY: both interpreters call this only after returning early for an empty `dests[0]`
@@ -1463,8 +1463,10 @@ fn direct_inputs<T: FusedScalar, S: AsRef<[isize]>>(
     ordered_strides: &[S],
     output_count: usize,
 ) -> strided_basic::OperandVec<bool> {
+    // Complex chunk replay deinterleaves every stride-1 input into its `(re, im)`
+    // register pair, so direct operand reads apply only to real chunk scalars.
     match seed {
-        Some(_) => {
+        Some(_) if chunk::is_real_chunk_scalar::<T>() => {
             let mut direct = chunk::single_use_inputs(plan);
             for (index, flag) in direct.iter_mut().enumerate() {
                 let stride = ordered_strides
@@ -1478,7 +1480,7 @@ fn direct_inputs<T: FusedScalar, S: AsRef<[isize]>>(
             }
             direct
         }
-        None => strided_basic::OperandVec::new(),
+        _ => strided_basic::OperandVec::new(),
     }
 }
 
@@ -2010,11 +2012,12 @@ fn interpret_fused_elementwise_into_uninit<T: FusedScalar>(
 /// use strided_fused::has_vectorized_replay;
 ///
 /// assert!(has_vectorized_replay::<f64>());
-/// assert!(!has_vectorized_replay::<num_complex::Complex64>());
+/// assert!(has_vectorized_replay::<num_complex::Complex64>());
+/// assert!(!has_vectorized_replay::<i64>());
 /// ```
 #[inline]
 pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
-    chunk::is_real_chunk_scalar::<T>()
+    chunk::is_chunk_scalar::<T>()
 }
 
 /// Evaluate a runtime-DAG elementwise plan into one or more destinations.
@@ -2038,8 +2041,9 @@ pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
 /// # Performance
 ///
 /// Plans that reach the interpreter (more than one instruction or output, and
-/// no static specialization) are replayed vectorized only for `f32` and `f64`.
-/// For `Complex32`, `Complex64` and the integer and `bool` scalars they run the
+/// no static specialization) are replayed vectorized for `f32`, `f64`,
+/// `Complex32` and `Complex64` (complex values use deinterleaved `(re, im)`
+/// register pairs). For the integer and `bool` scalars they run the
 /// per-element interpreter, so such a plan is not expected to beat the same
 /// ops run as separate `zip_map2_into` passes; callers that fuse for speed
 /// should decline multi-instruction regions of those dtypes (#528).

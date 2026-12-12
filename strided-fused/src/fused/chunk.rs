@@ -13,24 +13,38 @@
 //! and the intermediates stay in L1. A stride-0 input has one value for the whole
 //! block, so its register chunk is filled from that value once per block.
 //!
-//! A block with any other stride, a rank-zero block, and any scalar that is not
-//! `f32`/`f64` keep the per-element interpreter.
+//! A block with any other stride, a rank-zero block, and integer or `bool`
+//! scalars keep the per-element interpreter. `Complex32` and `Complex64` use
+//! deinterleaved `(re, im)` register pairs in [`complex`].
 
 use core::mem::{align_of, size_of, MaybeUninit};
+use num_complex::{Complex32, Complex64};
 use std::any::TypeId;
 
 use super::{eval_binary, eval_unary, FusedOp, FusedPlan, FusedScalar};
 
-/// Elements one register chunk holds. Measured across 256, 1024, 2048, 4096 and
-/// 8192 on EPYC 7713P: the fused-to-dispatch ratio moved by less than 4%, so
-/// the size only has to keep the two registers one instruction touches in L1
-/// (8 KiB of `f64` here) while keeping the kernel call count small.
+mod complex;
+
+/// Elements one real register chunk holds. Measured across 256, 1024, 2048,
+/// 4096 and 8192 on EPYC 7713P: the fused-to-dispatch ratio moved by less than
+/// 4%, so the size only has to keep the two registers one instruction touches
+/// in L1 (8 KiB of `f64` here) while keeping the kernel call count small.
 pub(super) const FUSED_CHUNK_ELEMS: usize = 1024;
 
-/// Elements a register file must hold for `plan`.
+/// Elements one register chunk holds for `T`.
 #[inline]
-pub(super) fn register_file_len(plan: &FusedPlan) -> usize {
-    (plan.input_count + plan.ops.len()) * FUSED_CHUNK_ELEMS
+pub(super) fn chunk_elems<T: 'static>() -> usize {
+    if is_complex_chunk_scalar::<T>() {
+        complex::FUSED_COMPLEX_CHUNK_ELEMS
+    } else {
+        FUSED_CHUNK_ELEMS
+    }
+}
+
+/// Elements a register file must hold for `plan` and scalar `T`.
+#[inline]
+pub(super) fn register_file_len<T: 'static>(plan: &FusedPlan) -> usize {
+    (plan.input_count + plan.ops.len()) * chunk_elems::<T>()
 }
 
 /// True when the block can be replayed through the register machine.
@@ -77,10 +91,24 @@ pub(super) fn single_use_inputs(plan: &FusedPlan) -> strided_basic::OperandVec<b
         .collect()
 }
 
-/// True when `T` has vectorized chunk kernels.
+/// True when `T` has real vectorized chunk kernels (`f32`/`f64`).
 #[inline]
 pub(super) fn is_real_chunk_scalar<T: 'static>() -> bool {
     TypeId::of::<T>() == TypeId::of::<f32>() || TypeId::of::<T>() == TypeId::of::<f64>()
+}
+
+/// True when `T` has complex `(re, im)` register-pair chunk kernels
+/// (`Complex32`/`Complex64`).
+#[inline]
+pub(super) fn is_complex_chunk_scalar<T: 'static>() -> bool {
+    TypeId::of::<T>() == TypeId::of::<Complex32>() || TypeId::of::<T>() == TypeId::of::<Complex64>()
+}
+
+/// True when `T` has vectorized chunk kernels (`f32`, `f64`, `Complex32`,
+/// `Complex64`).
+#[inline]
+pub(super) fn is_chunk_scalar<T: 'static>() -> bool {
+    is_real_chunk_scalar::<T>() || is_complex_chunk_scalar::<T>()
 }
 
 /// Register file seeded with `seed`. Every chunk overwrites the registers it
@@ -99,13 +127,14 @@ pub(super) fn with_register_file<T: FusedScalar, R>(
         return f(&mut []);
     };
     debug_assert!(size_of::<T>() <= size_of::<u128>());
+    debug_assert!(align_of::<T>() <= align_of::<u128>());
     thread_local! {
         static SCRATCH: RefCell<Vec<MaybeUninit<u128>>> =
             const { RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|cell| {
         let mut buffer = cell.borrow_mut();
-        let len = register_file_len(plan);
+        let len = register_file_len::<T>(plan);
         let words = (len * size_of::<T>()).div_ceil(size_of::<u128>());
         if buffer.len() < words {
             buffer.resize(words, MaybeUninit::uninit());
@@ -114,10 +143,11 @@ pub(super) fn with_register_file<T: FusedScalar, R>(
         // the live slice. Forming `&mut [T]` over uninitialized storage (even
         // to fill it) violates `from_raw_parts_mut`'s validity requirement.
         // SAFETY: the buffer holds `words * 16` bytes, at least `len * size_of::<T>()`
-        // (chunk.rs:109), and its `u128` alignment covers `T`: a `Some` seed, the only way
-        // here, comes from `chunk_seed` (fused.rs:1430), which declines every scalar but `f32`
-        // and `f64` (chunk.rs:82). `MaybeUninit<T>` needs no initialization, and the `RefCell`
-        // borrow makes this the only access.
+        // and its `u128` alignment (16) covers `T`: a `Some` seed, the only way
+        // here, comes from `chunk_seed`, which admits only `f32`, `f64`,
+        // `Complex32` and `Complex64` (`is_chunk_scalar`). `MaybeUninit<T>`
+        // needs no initialization, and the `RefCell` borrow makes this the only
+        // access.
         let uninit = unsafe {
             core::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<MaybeUninit<T>>(), len)
         };
@@ -159,6 +189,63 @@ pub(super) unsafe fn replay_chunked<T: FusedScalar>(
     direct: &[bool],
     regs: &mut [T],
 ) {
+    // Dispatch through `TypeId` so `ReplayBlock` is instantiated only for
+    // `f32`/`f64` and `ReplayComplexBlock` only for `Complex32`/`Complex64`
+    // (avoiding dead SIMD monomorphizations for integer/`bool` scalars).
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `T == f64`; pointer and register slices keep
+        // their layout, validity, and exclusive borrow under this function's
+        // contract.
+        unsafe {
+            let dst =
+                core::slice::from_raw_parts(dst_ptrs.as_ptr().cast::<*mut f64>(), dst_ptrs.len());
+            let inp = core::slice::from_raw_parts(
+                input_ptrs.as_ptr().cast::<*const f64>(),
+                input_ptrs.len(),
+            );
+            let regs = core::slice::from_raw_parts_mut(regs.as_mut_ptr().cast::<f64>(), regs.len());
+            replay_real_chunked::<f64>(dst, inp, plan, offsets, len, strides, direct, regs);
+        }
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `T == f32`; same contract as above.
+        unsafe {
+            let dst =
+                core::slice::from_raw_parts(dst_ptrs.as_ptr().cast::<*mut f32>(), dst_ptrs.len());
+            let inp = core::slice::from_raw_parts(
+                input_ptrs.as_ptr().cast::<*const f32>(),
+                input_ptrs.len(),
+            );
+            let regs = core::slice::from_raw_parts_mut(regs.as_mut_ptr().cast::<f32>(), regs.len());
+            replay_real_chunked::<f32>(dst, inp, plan, offsets, len, strides, direct, regs);
+        }
+        return;
+    }
+    // SAFETY: `try_replay_complex_chunked` shares this function's contract.
+    if unsafe {
+        complex::try_replay_complex_chunked(dst_ptrs, input_ptrs, plan, offsets, len, strides, regs)
+    } {
+        return;
+    }
+    unreachable!("replay_chunked called for non-chunk scalar");
+}
+
+/// Dispatch one real (`f32`/`f64`) block through pulp.
+///
+/// # Safety
+/// As for [`replay_chunked`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_real_chunked<T: FusedScalar>(
+    dst_ptrs: &[*mut T],
+    input_ptrs: &[*const T],
+    plan: &FusedPlan,
+    offsets: &[isize],
+    len: usize,
+    strides: &[isize],
+    direct: &[bool],
+    regs: &mut [T],
+) {
     // One runtime target-feature dispatch per block, outside the chunk and element
     // loops (tensor4all/strided-rs#340).
     #[cfg(feature = "simd")]
@@ -174,7 +261,7 @@ pub(super) unsafe fn replay_chunked<T: FusedScalar>(
     });
     // SAFETY: the caller upholds this function's contract, which the block body shares.
     #[cfg(not(feature = "simd"))]
-    // SAFETY: `replay_block` has this function's contract (chunk.rs:152), passed on unchanged.
+    // SAFETY: `replay_block` has this function's contract, passed on unchanged.
     unsafe {
         replay_block(
             dst_ptrs, input_ptrs, plan, offsets, len, strides, direct, regs,
@@ -346,6 +433,65 @@ pub(super) unsafe fn replay_chunked_uninit<T: FusedScalar>(
     direct: &[bool],
     regs: &mut [T],
 ) {
+    if TypeId::of::<T>() == TypeId::of::<f64>() {
+        // SAFETY: `TypeId` proves `T == f64`; same contract as `replay_chunked`.
+        unsafe {
+            let dst = core::slice::from_raw_parts(
+                dst_ptrs.as_ptr().cast::<*mut MaybeUninit<f64>>(),
+                dst_ptrs.len(),
+            );
+            let inp = core::slice::from_raw_parts(
+                input_ptrs.as_ptr().cast::<*const f64>(),
+                input_ptrs.len(),
+            );
+            let regs = core::slice::from_raw_parts_mut(regs.as_mut_ptr().cast::<f64>(), regs.len());
+            replay_real_chunked_uninit::<f64>(dst, inp, plan, offsets, len, strides, direct, regs);
+        }
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<f32>() {
+        // SAFETY: `TypeId` proves `T == f32`; same contract as above.
+        unsafe {
+            let dst = core::slice::from_raw_parts(
+                dst_ptrs.as_ptr().cast::<*mut MaybeUninit<f32>>(),
+                dst_ptrs.len(),
+            );
+            let inp = core::slice::from_raw_parts(
+                input_ptrs.as_ptr().cast::<*const f32>(),
+                input_ptrs.len(),
+            );
+            let regs = core::slice::from_raw_parts_mut(regs.as_mut_ptr().cast::<f32>(), regs.len());
+            replay_real_chunked_uninit::<f32>(dst, inp, plan, offsets, len, strides, direct, regs);
+        }
+        return;
+    }
+    // SAFETY: `try_replay_complex_chunked_uninit` shares this function's
+    // contract.
+    if unsafe {
+        complex::try_replay_complex_chunked_uninit(
+            dst_ptrs, input_ptrs, plan, offsets, len, strides, regs,
+        )
+    } {
+        return;
+    }
+    unreachable!("replay_chunked_uninit called for non-chunk scalar");
+}
+
+/// Dispatch one real (`f32`/`f64`) uninitialized-output block through pulp.
+///
+/// # Safety
+/// As for [`replay_chunked_uninit`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_real_chunked_uninit<T: FusedScalar>(
+    dst_ptrs: &[*mut MaybeUninit<T>],
+    input_ptrs: &[*const T],
+    plan: &FusedPlan,
+    offsets: &[isize],
+    len: usize,
+    strides: &[isize],
+    direct: &[bool],
+    regs: &mut [T],
+) {
     // One runtime target-feature dispatch per block, outside the chunk and element
     // loops (tensor4all/strided-rs#340).
     #[cfg(feature = "simd")]
@@ -361,8 +507,7 @@ pub(super) unsafe fn replay_chunked_uninit<T: FusedScalar>(
     });
     // SAFETY: the caller upholds this function's contract, which the block body shares.
     #[cfg(not(feature = "simd"))]
-    // SAFETY: `replay_block_uninit` has this function's contract (chunk.rs:339), passed on
-    // unchanged.
+    // SAFETY: `replay_block_uninit` has this function's contract, passed on unchanged.
     unsafe {
         replay_block_uninit(
             dst_ptrs, input_ptrs, plan, offsets, len, strides, direct, regs,

@@ -6,6 +6,14 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-fused`: complex `(re, im)` chunked replay (#528)
+
+`fused_elementwise_into` and `ErasedFusedPlan` now replay contiguous `Complex32` and `Complex64` blocks through
+deinterleaved `(re, im)` register-pair chunks (`FUSED_COMPLEX_CHUNK_ELEMS = 320`), lowering `Add`, `Subtract`,
+`Multiply`, `Negate`, `Conj`, `Maximum`, `Minimum`, and `Clamp` to their exact IEEE component formulas while
+preserving `robust_complex_divide_*` for `Divide` and exact `FusedScalar` methods for analytic ops.
+`has_vectorized_replay::<Complex32>()` and `has_vectorized_replay::<Complex64>()` now return `true`.
+
 ### `strided-basic`: `copy_into_uninit` keeps the element map for tiles up to 64 elements (#526)
 
 An `f64` copy over `[8, 8, batch]` with one operand's leading axes swapped went to the permutation engine, which plans

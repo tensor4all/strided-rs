@@ -1082,12 +1082,12 @@ fn bool_rejects_subtract_before_writing() {
 }
 
 #[test]
-fn has_vectorized_replay_is_true_only_for_real_floats() {
+fn has_vectorized_replay_is_true_for_real_and_complex_floats() {
     use strided_fused::has_vectorized_replay;
     assert!(has_vectorized_replay::<f32>());
     assert!(has_vectorized_replay::<f64>());
-    assert!(!has_vectorized_replay::<Complex32>());
-    assert!(!has_vectorized_replay::<Complex64>());
+    assert!(has_vectorized_replay::<Complex32>());
+    assert!(has_vectorized_replay::<Complex64>());
     assert!(!has_vectorized_replay::<i32>());
     assert!(!has_vectorized_replay::<i64>());
     assert!(!has_vectorized_replay::<bool>());
