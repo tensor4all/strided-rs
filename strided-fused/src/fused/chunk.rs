@@ -13,13 +13,18 @@
 //! and the intermediates stay in L1. A stride-0 input has one value for the whole
 //! block, so its register chunk is filled from that value once per block.
 //!
-//! A block with any other stride, a rank-zero block, and any scalar that is not
-//! `f32`/`f64` keep the per-element interpreter.
+//! A block with any other stride, a rank-zero block, and integer/`bool` scalars
+//! keep the per-element interpreter. Real floats (`f32`/`f64`) replay directly
+//! in contiguous chunks; complex floats (`Complex32`/`Complex64`) replay via
+//! [`complex`] in structure-of-arrays `(re, im)` register pairs.
 
 use core::mem::{align_of, size_of, MaybeUninit};
+use num_complex::{Complex, Complex32, Complex64};
 use std::any::TypeId;
 
 use super::{eval_binary, eval_unary, FusedOp, FusedPlan, FusedScalar};
+
+mod complex;
 
 /// Elements one register chunk holds. Measured across 256, 1024, 2048, 4096 and
 /// 8192 on EPYC 7713P: the fused-to-dispatch ratio moved by less than 4%, so
@@ -27,10 +32,22 @@ use super::{eval_binary, eval_unary, FusedOp, FusedPlan, FusedScalar};
 /// (8 KiB of `f64` here) while keeping the kernel call count small.
 pub(super) const FUSED_CHUNK_ELEMS: usize = 1024;
 
-/// Elements a register file must hold for `plan`.
+/// Elements a real register file must hold for `plan`.
 #[inline]
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn register_file_len(plan: &FusedPlan) -> usize {
     (plan.input_count + plan.ops.len()) * FUSED_CHUNK_ELEMS
+}
+
+/// Elements a register file for scalar `T` must hold for `plan`.
+#[inline]
+pub(super) fn register_file_len_for<T: 'static>(plan: &FusedPlan) -> usize {
+    let per_reg = if is_complex_chunk_scalar::<T>() {
+        complex::COMPLEX_CHUNK_STRIDE
+    } else {
+        FUSED_CHUNK_ELEMS
+    };
+    (plan.input_count + plan.ops.len()) * per_reg
 }
 
 /// True when the block can be replayed through the register machine.
@@ -77,10 +94,30 @@ pub(super) fn single_use_inputs(plan: &FusedPlan) -> strided_basic::OperandVec<b
         .collect()
 }
 
-/// True when `T` has vectorized chunk kernels.
+/// True when `T` has real vectorized chunk kernels (`f32`/`f64`).
 #[inline]
 pub(super) fn is_real_chunk_scalar<T: 'static>() -> bool {
     TypeId::of::<T>() == TypeId::of::<f32>() || TypeId::of::<T>() == TypeId::of::<f64>()
+}
+
+/// True when `T` has complex vectorized chunk kernels (`Complex32`/`Complex64`).
+#[inline]
+pub(super) fn is_complex_chunk_scalar<T: 'static>() -> bool {
+    TypeId::of::<T>() == TypeId::of::<Complex32>() || TypeId::of::<T>() == TypeId::of::<Complex64>()
+}
+
+/// True when `T` has vectorized chunk kernels (real or complex floats).
+#[inline]
+pub(super) fn is_chunk_scalar<T: 'static>() -> bool {
+    is_real_chunk_scalar::<T>() || is_complex_chunk_scalar::<T>()
+}
+
+/// Cache-line-aligned backing unit for the per-thread register file.
+#[repr(align(64))]
+#[derive(Clone, Copy)]
+struct ScratchBlock {
+    #[allow(dead_code)]
+    raw: [MaybeUninit<u128>; 4],
 }
 
 /// Register file seeded with `seed`. Every chunk overwrites the registers it
@@ -98,33 +135,39 @@ pub(super) fn with_register_file<T: FusedScalar, R>(
     let Some(seed) = seed else {
         return f(&mut []);
     };
-    debug_assert!(size_of::<T>() <= size_of::<u128>());
+    debug_assert!(size_of::<T>() <= size_of::<ScratchBlock>());
+    debug_assert!(align_of::<T>() <= align_of::<ScratchBlock>());
     thread_local! {
-        static SCRATCH: RefCell<Vec<MaybeUninit<u128>>> =
+        static SCRATCH: RefCell<Vec<ScratchBlock>> =
             const { RefCell::new(Vec::new()) };
     }
     SCRATCH.with(|cell| {
         let mut buffer = cell.borrow_mut();
-        let len = register_file_len(plan);
-        let words = (len * size_of::<T>()).div_ceil(size_of::<u128>());
-        if buffer.len() < words {
-            buffer.resize(words, MaybeUninit::uninit());
+        let len = register_file_len_for::<T>(plan);
+        let blocks = (len * size_of::<T>()).div_ceil(size_of::<ScratchBlock>());
+        if buffer.len() < blocks {
+            buffer.resize(
+                blocks,
+                ScratchBlock {
+                    raw: [MaybeUninit::uninit(); 4],
+                },
+            );
         }
         // INITIALIZATION: initialize through `MaybeUninit` first, then form
         // the live slice. Forming `&mut [T]` over uninitialized storage (even
         // to fill it) violates `from_raw_parts_mut`'s validity requirement.
-        // SAFETY: the buffer holds `words * 16` bytes, at least `len * size_of::<T>()`
-        // (chunk.rs:109), and its `u128` alignment covers `T`: a `Some` seed, the only way
-        // here, comes from `chunk_seed` (fused.rs:1430), which declines every scalar but `f32`
-        // and `f64` (chunk.rs:82). `MaybeUninit<T>` needs no initialization, and the `RefCell`
-        // borrow makes this the only access.
+        // SAFETY: the buffer holds `blocks * 64` bytes, at least `len * size_of::<T>()`
+        // above, and its 64-byte alignment covers `T` (`f32`, `f64`, `Complex32`,
+        // `Complex64`, all with alignment <= 8; `chunk_seed` declines every other scalar).
+        // `MaybeUninit<T>` needs no initialization, and the `RefCell` borrow makes this
+        // the only access.
         let uninit = unsafe {
             core::slice::from_raw_parts_mut(buffer.as_mut_ptr().cast::<MaybeUninit<T>>(), len)
         };
         for slot in uninit.iter_mut() {
             slot.write(seed);
         }
-        // SAFETY: every one of the `len` slots was written by the loop above (chunk.rs:124), so
+        // SAFETY: every one of the `len` slots was written by the loop above, so
         // the `T` view is initialized; it reborrows `uninit`, which holds `len` slots.
         let regs = unsafe { core::slice::from_raw_parts_mut(uninit.as_mut_ptr().cast::<T>(), len) };
         f(regs)
@@ -159,6 +202,38 @@ pub(super) unsafe fn replay_chunked<T: FusedScalar>(
     direct: &[bool],
     regs: &mut [T],
 ) {
+    if TypeId::of::<T>() == TypeId::of::<Complex32>() {
+        // SAFETY: `TypeId` proves `T == Complex32`; pointer slice casts and
+        // `#[repr(C)]` `Complex<f32>` -> `[f32; 2]` reinterpretation preserve
+        // layout and exclusivity, and this function's contract carries over.
+        unsafe {
+            complex::replay_complex_chunked::<f32>(
+                cast_mut_ptrs::<T, Complex32>(dst_ptrs),
+                cast_const_ptrs::<T, Complex32>(input_ptrs),
+                plan,
+                offsets,
+                len,
+                strides,
+                cast_complex_regs_as_real::<T, f32>(regs),
+            );
+        }
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<Complex64>() {
+        // SAFETY: `TypeId` proves `T == Complex64`; same contract as above.
+        unsafe {
+            complex::replay_complex_chunked::<f64>(
+                cast_mut_ptrs::<T, Complex64>(dst_ptrs),
+                cast_const_ptrs::<T, Complex64>(input_ptrs),
+                plan,
+                offsets,
+                len,
+                strides,
+                cast_complex_regs_as_real::<T, f64>(regs),
+            );
+        }
+        return;
+    }
     // One runtime target-feature dispatch per block, outside the chunk and element
     // loops (tensor4all/strided-rs#340).
     #[cfg(feature = "simd")]
@@ -346,6 +421,38 @@ pub(super) unsafe fn replay_chunked_uninit<T: FusedScalar>(
     direct: &[bool],
     regs: &mut [T],
 ) {
+    if TypeId::of::<T>() == TypeId::of::<Complex32>() {
+        // SAFETY: `TypeId` proves `T == Complex32`; pointer slice casts and
+        // `#[repr(C)]` `Complex<f32>` -> `[f32; 2]` reinterpretation preserve
+        // layout and exclusivity, and this function's contract carries over.
+        unsafe {
+            complex::replay_complex_chunked_uninit::<f32>(
+                cast_uninit_mut_ptrs::<T, Complex32>(dst_ptrs),
+                cast_const_ptrs::<T, Complex32>(input_ptrs),
+                plan,
+                offsets,
+                len,
+                strides,
+                cast_complex_regs_as_real::<T, f32>(regs),
+            );
+        }
+        return;
+    }
+    if TypeId::of::<T>() == TypeId::of::<Complex64>() {
+        // SAFETY: `TypeId` proves `T == Complex64`; same contract as above.
+        unsafe {
+            complex::replay_complex_chunked_uninit::<f64>(
+                cast_uninit_mut_ptrs::<T, Complex64>(dst_ptrs),
+                cast_const_ptrs::<T, Complex64>(input_ptrs),
+                plan,
+                offsets,
+                len,
+                strides,
+                cast_complex_regs_as_real::<T, f64>(regs),
+            );
+        }
+        return;
+    }
     // One runtime target-feature dispatch per block, outside the chunk and element
     // loops (tensor4all/strided-rs#340).
     #[cfg(feature = "simd")]
@@ -789,4 +896,50 @@ unsafe fn cast_chunk<'a, T: 'static, U: 'static>(
     // `dst` keeps its exclusive borrow.
     let dst = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<U>(), dst.len()) };
     (src, dst)
+}
+
+/// # Safety
+/// `T` and `U` must be the same type.
+#[inline]
+unsafe fn cast_mut_ptrs<T: 'static, U: 'static>(ptrs: &[*mut T]) -> &[*mut U] {
+    debug_assert_eq!(TypeId::of::<T>(), TypeId::of::<U>());
+    // SAFETY: `T == U`, so `*mut T` and `*mut U` have identical representation.
+    unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast::<*mut U>(), ptrs.len()) }
+}
+
+/// # Safety
+/// `T` and `U` must be the same type.
+#[inline]
+unsafe fn cast_uninit_mut_ptrs<T: 'static, U: 'static>(
+    ptrs: &[*mut MaybeUninit<T>],
+) -> &[*mut MaybeUninit<U>] {
+    debug_assert_eq!(TypeId::of::<T>(), TypeId::of::<U>());
+    // SAFETY: `T == U`, so `*mut MaybeUninit<T>` and `*mut MaybeUninit<U>`
+    // have identical representation.
+    unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast::<*mut MaybeUninit<U>>(), ptrs.len()) }
+}
+
+/// # Safety
+/// `T` and `U` must be the same type.
+#[inline]
+unsafe fn cast_const_ptrs<T: 'static, U: 'static>(ptrs: &[*const T]) -> &[*const U] {
+    debug_assert_eq!(TypeId::of::<T>(), TypeId::of::<U>());
+    // SAFETY: `T == U`, so `*const T` and `*const U` have identical representation.
+    unsafe { std::slice::from_raw_parts(ptrs.as_ptr().cast::<*const U>(), ptrs.len()) }
+}
+
+/// Reinterpret an initialized `&mut [Complex<R>]` register file as `&mut [R]`
+/// of double length.
+///
+/// # Safety
+/// `T` must be `Complex<R>`.
+#[inline]
+unsafe fn cast_complex_regs_as_real<T: 'static, R: 'static>(regs: &mut [T]) -> &mut [R] {
+    debug_assert_eq!(TypeId::of::<T>(), TypeId::of::<Complex<R>>());
+    debug_assert_eq!(size_of::<T>(), 2 * size_of::<R>());
+    debug_assert_eq!(align_of::<T>(), align_of::<R>());
+    // SAFETY: `T == Complex<R>`, which is `#[repr(C)]` with two contiguous `R`
+    // fields and no padding. `regs` is initialized and exclusively borrowed, so
+    // viewing it as `regs.len() * 2` initialized `R` elements is sound.
+    unsafe { std::slice::from_raw_parts_mut(regs.as_mut_ptr().cast::<R>(), regs.len() * 2) }
 }

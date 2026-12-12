@@ -535,3 +535,60 @@ fn fused_plan_compile_spills_only_above_the_inline_bound() {
     });
     eprintln!("fused plan spill above 8 instructions: {spill}");
 }
+
+#[test]
+fn complex_chunked_replay_does_not_allocate_in_steady_state() {
+    use num_complex::Complex64;
+
+    let len = 1030usize;
+    let dims = [len];
+    let unit = [1isize];
+    let x: Vec<Complex64> = (0..len)
+        .map(|i| Complex64::new((i % 13) as f64 * 0.25, (i % 7) as f64 * 0.5))
+        .collect();
+    let y: Vec<Complex64> = (0..len)
+        .map(|i| Complex64::new((i % 11) as f64 * 0.5, -((i % 5) as f64) * 0.25))
+        .collect();
+    let z: Vec<Complex64> = (0..len)
+        .map(|i| Complex64::new(1.0 + (i % 3) as f64 * 0.25, (i % 9) as f64 * 0.125))
+        .collect();
+    let plan = FusedPlan::new(
+        3,
+        vec![7],
+        vec![
+            FusedInst::new(FusedOp::Multiply, vec![0, 1]),
+            FusedInst::new(FusedOp::Add, vec![3, 2]),
+            FusedInst::new(FusedOp::Subtract, vec![4, 0]),
+            FusedInst::new(FusedOp::Multiply, vec![5, 2]),
+            FusedInst::new(FusedOp::Add, vec![6, 1]),
+        ],
+    );
+    let views = [
+        StridedView::new(&x, &dims, &unit, 0).unwrap(),
+        StridedView::new(&y, &dims, &unit, 0).unwrap(),
+        StridedView::new(&z, &dims, &unit, 0).unwrap(),
+    ];
+    let mut out = vec![Complex64::new(0.0, 0.0); len];
+    let mut dest = StridedViewMut::new(&mut out, &dims, &unit, 0).unwrap();
+    // Warm up the per-thread scratch buffer outside the counted window.
+    fused_elementwise_into(
+        std::slice::from_mut(&mut dest),
+        &views,
+        &plan,
+        Exec::serial(),
+    )
+    .unwrap();
+    let allocated = count_allocations(|| {
+        fused_elementwise_into(
+            std::slice::from_mut(&mut dest),
+            &views,
+            &plan,
+            Exec::serial(),
+        )
+        .unwrap();
+    });
+    assert_eq!(
+        allocated, 0,
+        "steady-state complex chunked replay allocated {allocated}"
+    );
+}

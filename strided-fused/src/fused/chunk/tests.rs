@@ -17,6 +17,23 @@ fn register_file_is_seeded_before_the_live_slice_is_formed() {
     });
 }
 
+#[test]
+fn register_file_is_seeded_for_complex_scalars() {
+    use num_complex::{Complex32, Complex64};
+
+    let plan = FusedPlan::new(1, vec![2], vec![FusedInst::new(FusedOp::Negate, vec![0])]);
+    let seed64 = Complex64::new(7.0, -2.5);
+    with_register_file::<Complex64, _>(&plan, Some(seed64), |regs| {
+        assert_eq!(regs.len(), register_file_len_for::<Complex64>(&plan));
+        assert!(regs.iter().all(|&value| value == seed64));
+    });
+    let seed32 = Complex32::new(-1.5, 4.25);
+    with_register_file::<Complex32, _>(&plan, Some(seed32), |regs| {
+        assert_eq!(regs.len(), register_file_len_for::<Complex32>(&plan));
+        assert!(regs.iter().all(|&value| value == seed32));
+    });
+}
+
 /// A plan that both outputs input 0 and reads it in exactly one instruction.
 /// `replay_chunked` requires that `direct` never marks an input that
 /// `plan.outputs` names (a direct input's register is neither loaded nor
