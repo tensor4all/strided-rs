@@ -1428,7 +1428,7 @@ unsafe fn interpret_loop_body<T: FusedScalar>(
 /// kernels (or there is no input to seed from).
 #[inline]
 fn chunk_seed<T: FusedScalar>(inputs: &[StridedView<'_, T>]) -> Option<T> {
-    if inputs.is_empty() || !chunk::is_real_chunk_scalar::<T>() {
+    if inputs.is_empty() || !chunk::is_chunk_scalar::<T>() {
         return None;
     }
     // SAFETY: both interpreters call this only after returning early for an empty `dests[0]`
@@ -1464,7 +1464,7 @@ fn direct_inputs<T: FusedScalar, S: AsRef<[isize]>>(
     output_count: usize,
 ) -> strided_basic::OperandVec<bool> {
     match seed {
-        Some(_) => {
+        Some(_) if chunk::is_real_chunk_scalar::<T>() => {
             let mut direct = chunk::single_use_inputs(plan);
             for (index, flag) in direct.iter_mut().enumerate() {
                 let stride = ordered_strides
@@ -1478,7 +1478,7 @@ fn direct_inputs<T: FusedScalar, S: AsRef<[isize]>>(
             }
             direct
         }
-        None => strided_basic::OperandVec::new(),
+        _ => strided_basic::OperandVec::new(),
     }
 }
 
@@ -2010,11 +2010,12 @@ fn interpret_fused_elementwise_into_uninit<T: FusedScalar>(
 /// use strided_fused::has_vectorized_replay;
 ///
 /// assert!(has_vectorized_replay::<f64>());
-/// assert!(!has_vectorized_replay::<num_complex::Complex64>());
+/// assert!(has_vectorized_replay::<num_complex::Complex64>());
+/// assert!(!has_vectorized_replay::<i64>());
 /// ```
 #[inline]
 pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
-    chunk::is_real_chunk_scalar::<T>()
+    chunk::is_chunk_scalar::<T>()
 }
 
 /// Evaluate a runtime-DAG elementwise plan into one or more destinations.
@@ -2038,8 +2039,9 @@ pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
 /// # Performance
 ///
 /// Plans that reach the interpreter (more than one instruction or output, and
-/// no static specialization) are replayed vectorized only for `f32` and `f64`.
-/// For `Complex32`, `Complex64` and the integer and `bool` scalars they run the
+/// no static specialization) are replayed vectorized for `f32`, `f64`,
+/// `Complex32`, and `Complex64` (complex values travel through structure-of-arrays
+/// `(re, im)` register pairs). For integer and `bool` scalars they run the
 /// per-element interpreter, so such a plan is not expected to beat the same
 /// ops run as separate `zip_map2_into` passes; callers that fuse for speed
 /// should decline multi-instruction regions of those dtypes (#528).
@@ -2047,15 +2049,18 @@ pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
 ///
 /// # Numerics
 ///
-/// The chunked replay evaluates `Exp`, `Log`, `Sin`, `Cos`, `Tanh`, `Expm1` and `Log1p`
-/// with the `elem-simd-math` slice kernels — the same kernels a per-instruction
-/// dispatch through [`strided_basic::map_into_uninit_with_kernel`] uses, so the
+/// For real floats (`f32`/`f64`), the chunked replay evaluates `Exp`, `Log`, `Sin`, `Cos`,
+/// `Tanh`, `Expm1` and `Log1p` with the `elem-simd-math` slice kernels — the same kernels a
+/// per-instruction dispatch through [`strided_basic::map_into_uninit_with_kernel`] uses, so the
 /// fused and the non-fused route agree with each other. Against `std`'s scalar
 /// functions those seven instructions differ by at most one ULP of their own
 /// output magnitude; a chain of them multiplies that difference by the output
-/// magnitude, so an exponential chain is not bit-stable to `std`. Every other instruction (`Add`, `Subtract`, `Multiply`, `Negate`, `Conj`, `Divide`,
-/// `Abs`, `Maximum`, `Minimum`, `Clamp`, `Sqrt`, `Rsqrt`, `Pow`) keep the scalar
-/// `FusedScalar` methods and are bit-identical to the per-element replay.
+/// magnitude, so an exponential chain is not bit-stable to `std`. Every other real
+/// instruction (`Add`, `Subtract`, `Multiply`, `Negate`, `Conj`, `Divide`,
+/// `Abs`, `Maximum`, `Minimum`, `Clamp`, `Sqrt`, `Rsqrt`, `Pow`) and every complex
+/// instruction (`Complex32`/`Complex64`, with `Divide` keeping `robust_complex_divide_*`)
+/// keep the exact scalar formulas of [`FusedScalar`] and are bit-identical to the
+/// per-element replay.
 ///
 /// Real `Maximum`, `Minimum`, and `Clamp` share the NaN-propagating select and
 /// signed-zero contract of `strided_basic::nan_propagating_maximum` /

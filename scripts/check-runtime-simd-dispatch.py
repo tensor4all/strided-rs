@@ -40,6 +40,8 @@ CHECKS = [
     ("strided_basic::map_view::map_contiguous", "vsqrtpd"),
     ("strided_basic::map_view::inner_loop_map2", "vaddpd"),
     ("strided_fused::fused::chunk::ReplayBlock<f64>", "vsqrtpd"),
+    ("strided_fused::fused::chunk::complex::ReplayComplexBlock<f64>", "vmulpd"),
+    ("strided_fused::fused::chunk::complex::ReplayComplexBlock<f32>", "vmulps"),
     ("strided_basic::map_view::inner_loop_map4<f64", "vsqrtpd"),
     ("strided_nn::simd::ShiftGroup>", "vmaxps"),
     ("strided_nn::simd::ScaleGroup>", "vdivps"),

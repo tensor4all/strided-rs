@@ -8,6 +8,7 @@
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
 
+use num_complex::{Complex32, Complex64};
 use strided_fused::{fused_elementwise_into, FusedInst, FusedOp, FusedPlan};
 use strided_kernel::{map_into, zip_map2_into, Exec, StridedView, StridedViewMut};
 
@@ -59,6 +60,68 @@ fn main() {
     let views = [StridedView::<f64>::new(&x, &[n], &[1], 0).unwrap()];
     fused_elementwise_into(&mut [dest], &views, &plan, Exec::serial()).unwrap();
     assert_eq!(fused[2], 4.0 * 2.0 + 4.0);
+
+    // Complex64 and Complex32 multi-op chains go through the complex chunk replay.
+    let complex_plan = FusedPlan::new(
+        3,
+        vec![7],
+        vec![
+            FusedInst::new(FusedOp::Multiply, [0, 1]),
+            FusedInst::new(FusedOp::Add, [3, 2]),
+            FusedInst::new(FusedOp::Subtract, [4, 0]),
+            FusedInst::new(FusedOp::Multiply, [5, 2]),
+            FusedInst::new(FusedOp::Add, [6, 1]),
+        ],
+    );
+    let cx64: Vec<Complex64> = (0..n)
+        .map(|i| Complex64::new((i % 13) as f64 * 0.25, (i % 7) as f64 * 0.5))
+        .collect();
+    let cy64: Vec<Complex64> = (0..n)
+        .map(|i| Complex64::new((i % 11) as f64 * 0.5, -((i % 5) as f64) * 0.25))
+        .collect();
+    let cz64: Vec<Complex64> = (0..n)
+        .map(|i| Complex64::new(1.0 + (i % 3) as f64 * 0.25, (i % 9) as f64 * 0.125))
+        .collect();
+    let mut cfused64 = vec![Complex64::new(0.0, 0.0); n];
+    {
+        let dest = StridedViewMut::new(&mut cfused64, &[n], &[1], 0).unwrap();
+        let views = [
+            StridedView::new(&cx64, &[n], &[1], 0).unwrap(),
+            StridedView::new(&cy64, &[n], &[1], 0).unwrap(),
+            StridedView::new(&cz64, &[n], &[1], 0).unwrap(),
+        ];
+        fused_elementwise_into(&mut [dest], &views, &complex_plan, Exec::serial()).unwrap();
+    }
+    assert_eq!(
+        cfused64[2],
+        ((cx64[2] * cy64[2] + cz64[2]) - cx64[2]) * cz64[2] + cy64[2]
+    );
+    let cx32: Vec<Complex32> = cx64
+        .iter()
+        .map(|c| Complex32::new(c.re as f32, c.im as f32))
+        .collect();
+    let cy32: Vec<Complex32> = cy64
+        .iter()
+        .map(|c| Complex32::new(c.re as f32, c.im as f32))
+        .collect();
+    let cz32: Vec<Complex32> = cz64
+        .iter()
+        .map(|c| Complex32::new(c.re as f32, c.im as f32))
+        .collect();
+    let mut cfused32 = vec![Complex32::new(0.0, 0.0); n];
+    {
+        let dest = StridedViewMut::new(&mut cfused32, &[n], &[1], 0).unwrap();
+        let views = [
+            StridedView::new(&cx32, &[n], &[1], 0).unwrap(),
+            StridedView::new(&cy32, &[n], &[1], 0).unwrap(),
+            StridedView::new(&cz32, &[n], &[1], 0).unwrap(),
+        ];
+        fused_elementwise_into(&mut [dest], &views, &complex_plan, Exec::serial()).unwrap();
+    }
+    assert_eq!(
+        cfused32[2],
+        ((cx32[2] * cy32[2] + cz32[2]) - cx32[2]) * cz32[2] + cy32[2]
+    );
 
     // rsqrt(sqrt(clamp(x / y, lo, hi))): the four-input static specialization
     // runs a contiguous `zip_map4` leaf.
