@@ -64,6 +64,24 @@ CHECKS = [
     ("<f64 as strided_nn::softmax_axis::lanes::Lanes>::vjp_rows", "vmulpd"),
     ("strided_multilinear::simd::RowF64<", "vmulpd"),
     ("strided_multilinear::simd::RowF32<", "vmulps"),
+    ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
+    ("strided_basic::reduce_view::SweepBlock<f64", "vcmpunordpd"),
+    (
+        "strided_basic::erased::reduce_kernel::LanesContiguous<f64, strided_basic::erased::reduce_kernel::MaxKernel>",
+        "vcmpunordpd",
+    ),
+    (
+        "strided_basic::erased::reduce_kernel::LanesContiguous<f64, strided_basic::erased::reduce_kernel::MinKernel>",
+        "vcmpunordpd",
+    ),
+    (
+        "strided_basic::erased::reduce_kernel::ScalarCombineBlock<f64, strided_basic::erased::reduce_kernel::MaxKernel>",
+        "vcmpunordpd",
+    ),
+    (
+        "strided_basic::erased::reduce_kernel::ScalarCombineBlock<f64, strided_basic::erased::reduce_kernel::MinKernel>",
+        "vcmpunordpd",
+    ),
 ]
 
 LEVELS = [("V4", "zmm"), ("V3", "ymm")]
