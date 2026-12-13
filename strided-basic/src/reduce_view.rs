@@ -81,6 +81,62 @@ where
     fold_lanes(lanes, init, reduce_fn)
 }
 
+/// Dispatched contiguous fold body.
+///
+/// Using `pulp::WithSimd` with `#[inline(always)]` ensures the 16-lane loop
+/// inlines into pulp's `V3`/`V4` target-feature functions on baseline builds
+/// (`docs/design/runtime-simd-dispatch.md`), unlike a plain closure passed to
+/// [`simd::dispatch_if_large`].
+#[cfg(feature = "simd")]
+struct FoldContiguous<'a, T, Op, M, R, U> {
+    src: &'a [T],
+    init: U,
+    map_fn: &'a M,
+    reduce_fn: &'a R,
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(feature = "simd")]
+impl<T, Op, M, R, U> pulp::WithSimd for FoldContiguous<'_, T, Op, M, R, U>
+where
+    T: Copy,
+    Op: ElementOp<T>,
+    M: Fn(T) -> U,
+    R: Fn(U, U) -> U,
+    U: Clone,
+{
+    type Output = U;
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        fold_contiguous::<T, Op, M, R, U>(self.src, self.init, self.map_fn, self.reduce_fn)
+    }
+}
+
+/// Runs [`fold_contiguous`] under runtime SIMD dispatch when `src` is large
+/// enough to amortize the dispatch.
+#[inline(always)]
+fn dispatch_fold_contiguous<T, Op, M, R, U>(src: &[T], init: U, map_fn: &M, reduce_fn: &R) -> U
+where
+    T: Copy,
+    Op: ElementOp<T>,
+    M: Fn(T) -> U,
+    R: Fn(U, U) -> U,
+    U: Clone,
+{
+    #[cfg(feature = "simd")]
+    if src.len() >= simd::DISPATCH_MIN_LEN {
+        return pulp::Arch::new().dispatch(FoldContiguous {
+            src,
+            init,
+            map_fn,
+            reduce_fn,
+            _op: core::marker::PhantomData::<Op>,
+        });
+    }
+    fold_contiguous::<T, Op, M, R, U>(src, init, map_fn, reduce_fn)
+}
+
 /// Folds `len` elements starting at `ptr` with step `stride`.
 ///
 /// # Safety
@@ -104,7 +160,7 @@ where
     if stride == 1 {
         // SAFETY: the caller proves `len` readable unit-stride elements.
         let run = unsafe { std::slice::from_raw_parts(ptr, len) };
-        return fold_contiguous::<T, Op, M, R, U>(run, init, map_fn, reduce_fn);
+        return dispatch_fold_contiguous::<T, Op, M, R, U>(run, init, map_fn, reduce_fn);
     }
     let mut acc = init;
     let mut cursor = ptr;
@@ -198,9 +254,9 @@ where
     if contiguous.is_some() {
         let len = total_len(src_dims)?;
         let src = unsafe { std::slice::from_raw_parts(src_ptr, len) };
-        return Ok(simd::dispatch_if_large(len, || {
-            fold_contiguous::<T, Op, M, R, U>(src, init, &map_fn, &reduce_fn)
-        }));
+        return Ok(dispatch_fold_contiguous::<T, Op, M, R, U>(
+            src, init, &map_fn, &reduce_fn,
+        ));
     }
 
     // Parallel contiguous fast path: split into scheduler chunks with slice-based iteration.
@@ -215,14 +271,12 @@ where
             0..total,
             crate::cost::for_len_tree(exec, KernelClass::Reduce, total),
             &|range| {
-                simd::dispatch_if_large(range.len(), || {
-                    fold_contiguous::<T, Op, M, R, U>(
-                        &src_slice[range],
-                        init.clone(),
-                        &map_fn,
-                        &reduce_fn,
-                    )
-                })
+                dispatch_fold_contiguous::<T, Op, M, R, U>(
+                    &src_slice[range],
+                    init.clone(),
+                    &map_fn,
+                    &reduce_fn,
+                )
             },
             &|a, b| reduce_fn(a, b),
         );
@@ -1064,7 +1118,9 @@ unsafe fn reduce_axis_range_linear<T, Op, M, R, U>(
             // SAFETY: the `len` outputs are inside the caller's range, their
             // unit-stride destination elements are contiguous, and their
             // unit-stride source columns are readable.
-            unsafe { sweep_block::<T, Op, M, R, U>(src, src_off, out.add(output), len, parts) };
+            unsafe {
+                dispatch_sweep_block::<T, Op, M, R, U>(src, src_off, out.add(output), len, parts)
+            };
         } else {
             // SAFETY: one reachable output and its reduced run.
             unsafe {
@@ -1165,7 +1221,13 @@ unsafe fn reduce_axis_range_strided<T, Op, M, R, U>(
             // SAFETY: as for the linear cursor; `lead_dest_stride == 1` makes
             // the `len` destinations contiguous.
             unsafe {
-                sweep_block::<T, Op, M, R, U>(src, src_off, out.offset(dest_off), len, parts)
+                dispatch_sweep_block::<T, Op, M, R, U>(
+                    src,
+                    src_off,
+                    out.offset(dest_off),
+                    len,
+                    parts,
+                )
             };
         } else {
             // SAFETY: one reachable output and its reduced run.
@@ -1199,6 +1261,77 @@ unsafe fn reduce_axis_range_strided<T, Op, M, R, U>(
             dest_off += dest_strides[axis];
         }
     }
+}
+
+/// Dispatched output-block sweep body for [`reduce_axis_into`].
+///
+/// Using `pulp::WithSimd` with `#[inline(always)]` ensures the column-sweep
+/// loops inline into pulp's `V3`/`V4` target-feature functions on baseline
+/// builds (`docs/design/runtime-simd-dispatch.md`).
+#[cfg(feature = "simd")]
+struct SweepBlock<'a, 'b, T, Op, M, R, U> {
+    src: *const T,
+    src_off: isize,
+    out: *mut U,
+    len: usize,
+    parts: &'b AxisParts<'a, M, R, U>,
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(feature = "simd")]
+impl<T, Op, M, R, U> pulp::WithSimd for SweepBlock<'_, '_, T, Op, M, R, U>
+where
+    T: Copy,
+    Op: ElementOp<T>,
+    M: Fn(T) -> U,
+    R: Fn(U, U) -> U,
+    U: Clone,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        // SAFETY: `SweepBlock` is constructed only by `dispatch_sweep_block`,
+        // whose caller upholds the `sweep_block` safety contract.
+        unsafe {
+            sweep_block::<T, Op, M, R, U>(self.src, self.src_off, self.out, self.len, self.parts)
+        }
+    }
+}
+
+/// Runs [`sweep_block`] under runtime SIMD dispatch when the block work is
+/// large enough to amortize the dispatch.
+///
+/// # Safety
+/// Same safety contract as [`sweep_block`].
+#[inline(always)]
+unsafe fn dispatch_sweep_block<T, Op, M, R, U>(
+    src: *const T,
+    src_off: isize,
+    out: *mut U,
+    len: usize,
+    parts: &AxisParts<'_, M, R, U>,
+) where
+    T: Copy,
+    Op: ElementOp<T>,
+    M: Fn(T) -> U,
+    R: Fn(U, U) -> U,
+    U: Clone,
+{
+    #[cfg(feature = "simd")]
+    if len.saturating_mul(parts.axis_len) >= simd::DISPATCH_MIN_LEN {
+        pulp::Arch::new().dispatch(SweepBlock {
+            src,
+            src_off,
+            out,
+            len,
+            parts,
+            _op: core::marker::PhantomData::<Op>,
+        });
+        return;
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { sweep_block::<T, Op, M, R, U>(src, src_off, out, len, parts) };
 }
 
 /// Accumulates `len` adjacent outputs, one contiguous source column per

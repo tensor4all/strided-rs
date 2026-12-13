@@ -10,7 +10,28 @@
 
 use num_complex::{Complex32, Complex64};
 use strided_fused::{fused_elementwise_into, FusedInst, FusedOp, FusedPlan};
-use strided_kernel::{map_into, zip_map2_into, Exec, StridedView, StridedViewMut};
+use strided_kernel::{
+    map_into, reduce, reduce_axis_into, zip_map2_into, ErasedRawStridedMut, ErasedRawStridedRef,
+    ErasedReducePlan, Exec, KernelDType, ReduceOp, StridedView, StridedViewMut,
+};
+
+#[inline(always)]
+fn select_max_f64(lhs: f64, rhs: f64) -> f64 {
+    if (lhs > rhs) | lhs.is_nan() {
+        lhs
+    } else {
+        rhs
+    }
+}
+
+#[inline(always)]
+fn select_min_f64(lhs: f64, rhs: f64) -> f64 {
+    if (lhs < rhs) | lhs.is_nan() {
+        lhs
+    } else {
+        rhs
+    }
+}
 
 fn main() {
     let n = 4096;
@@ -272,5 +293,107 @@ fn main() {
         .unwrap();
     strided_nn::softmax_vjp_axis_f32(rows, &y32, &logits32, &mut dx32, &mut [], Exec::serial())
         .unwrap();
+
+    // Typed and erased max/min reductions (all, axis0, axis1; issue #361):
+    // must inline into pulp's V3 (ymm) and V4 (zmm) dispatchers on baseline builds.
+    let mat_dims = [64usize, 64];
+    let mat_strides = [1isize, 64];
+    let mat_view = StridedView::<f64>::new(&x, &mat_dims, &mat_strides, 0).unwrap();
+    let typed_all_max = reduce(
+        &mat_view,
+        |v| v,
+        select_max_f64,
+        f64::NEG_INFINITY,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(typed_all_max, (63 * 63) as f64);
+
+    let mut typed_axis0 = vec![0.0f64; 64];
+    {
+        let mut dest = StridedViewMut::new(&mut typed_axis0, &[64], &[1], 0).unwrap();
+        reduce_axis_into(
+            &mut dest,
+            &mat_view,
+            0,
+            |v| v,
+            select_min_f64,
+            f64::INFINITY,
+            Exec::serial(),
+        )
+        .unwrap();
+    }
+    assert_eq!(typed_axis0[0], 0.0);
+
+    let mut typed_axis1 = vec![0.0f64; 64];
+    {
+        let mut dest = StridedViewMut::new(&mut typed_axis1, &[64], &[1], 0).unwrap();
+        reduce_axis_into(
+            &mut dest,
+            &mat_view,
+            1,
+            |v| v,
+            select_max_f64,
+            f64::NEG_INFINITY,
+            Exec::serial(),
+        )
+        .unwrap();
+    }
+    assert_eq!(typed_axis1[63], (63 * 63) as f64);
+
+    let erased_src = ErasedRawStridedRef::from_slice(&x, &mat_dims, &mat_strides, 0).unwrap();
+    for (op, expected_all, expected_axis0, expected_axis1) in [
+        (
+            ReduceOp::Max,
+            (63 * 63) as f64,
+            (63 * 63) as f64,
+            (63 * 63) as f64,
+        ),
+        (ReduceOp::Min, 0.0, 0.0, (63 * 63) as f64),
+    ] {
+        let mut scalar_out = [f64::NAN];
+        let plan_all =
+            ErasedReducePlan::compile(KernelDType::F64, op, &mat_dims, &mat_strides).unwrap();
+        let mut dst = ErasedRawStridedMut::from_slice_mut(&mut scalar_out, &[], &[], 0).unwrap();
+        plan_all
+            .execute(&mut dst, &erased_src, Exec::serial())
+            .unwrap();
+        assert_eq!(scalar_out[0], expected_all);
+
+        let mut axis0_out = vec![f64::NAN; 64];
+        let plan_axis0 = ErasedReducePlan::compile_axes(
+            KernelDType::F64,
+            op,
+            &mat_dims,
+            &mat_strides,
+            &[64],
+            &[1],
+            &[0],
+        )
+        .unwrap();
+        let mut dst = ErasedRawStridedMut::from_slice_mut(&mut axis0_out, &[64], &[1], 0).unwrap();
+        plan_axis0
+            .execute(&mut dst, &erased_src, Exec::serial())
+            .unwrap();
+        assert_eq!(axis0_out[0], expected_axis0);
+
+        let mut axis1_out = vec![f64::NAN; 64];
+        let plan_axis1 = ErasedReducePlan::compile_axes(
+            KernelDType::F64,
+            op,
+            &mat_dims,
+            &mat_strides,
+            &[64],
+            &[1],
+            &[1],
+        )
+        .unwrap();
+        let mut dst = ErasedRawStridedMut::from_slice_mut(&mut axis1_out, &[64], &[1], 0).unwrap();
+        plan_axis1
+            .execute(&mut dst, &erased_src, Exec::serial())
+            .unwrap();
+        assert_eq!(axis1_out[63], expected_axis1);
+    }
+
     println!("runtime SIMD probe: ok");
 }

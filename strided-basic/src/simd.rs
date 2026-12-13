@@ -1,3 +1,6 @@
+/// Minimum element count that pays for runtime SIMD dispatch.
+pub(crate) const DISPATCH_MIN_LEN: usize = 64;
+
 #[inline(always)]
 pub(crate) fn dispatch<R>(f: impl FnOnce() -> R) -> R {
     #[cfg(feature = "simd")]
@@ -14,7 +17,7 @@ pub(crate) fn dispatch<R>(f: impl FnOnce() -> R) -> R {
 pub(crate) fn dispatch_if_large<R>(len: usize, f: impl FnOnce() -> R) -> R {
     // Avoid runtime-dispatch overhead for tiny loops (especially common for small-array cases).
     // This is a heuristic; correctness does not depend on it.
-    if len >= 64 {
+    if len >= DISPATCH_MIN_LEN {
         dispatch(f)
     } else {
         f()

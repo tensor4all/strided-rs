@@ -163,6 +163,34 @@ pub(super) trait ReduceKernel<T: ErasedReduceScalar>: 'static {
     }
 }
 
+/// Dispatched per-output block fold body for [`scalar_combine_block`].
+#[cfg(feature = "simd")]
+struct ScalarCombineBlock<'a, T, K: ?Sized>
+where
+    T: ErasedReduceScalar,
+    K: ReduceKernel<T>,
+{
+    acc: &'a mut [K::Acc],
+    values: &'a [T],
+    _kernel: core::marker::PhantomData<K>,
+}
+
+#[cfg(feature = "simd")]
+impl<T, K> pulp::WithSimd for ScalarCombineBlock<'_, T, K>
+where
+    T: ErasedReduceScalar,
+    K: ReduceKernel<T> + ?Sized,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        for (slot, &value) in self.acc.iter_mut().zip(self.values) {
+            *slot = K::combine(*slot, K::from_value(value));
+        }
+    }
+}
+
 /// Per-output scalar fold used by [`ReduceKernel::combine_block`]'s default and
 /// by kernels without a SIMD block path.
 #[inline(always)]
@@ -170,11 +198,18 @@ fn scalar_combine_block<T: ErasedReduceScalar, K: ReduceKernel<T> + ?Sized>(
     acc: &mut [K::Acc],
     values: &[T],
 ) {
-    crate::simd::dispatch_if_large(values.len(), || {
-        for (slot, &value) in acc.iter_mut().zip(values) {
-            *slot = K::combine(*slot, K::from_value(value));
-        }
-    });
+    #[cfg(feature = "simd")]
+    if values.len() >= crate::simd::DISPATCH_MIN_LEN {
+        pulp::Arch::new().dispatch(ScalarCombineBlock {
+            acc,
+            values,
+            _kernel: core::marker::PhantomData::<K>,
+        });
+        return;
+    }
+    for (slot, &value) in acc.iter_mut().zip(values) {
+        *slot = K::combine(*slot, K::from_value(value));
+    }
 }
 
 pub(super) struct SumKernel;
@@ -863,6 +898,66 @@ impl_stable_product_complex!(num_complex::Complex32, num_complex::Complex64);
 /// hide the compare and select latency of max and min on NEON and AVX2.
 pub(super) const CONTIGUOUS_REDUCE_LANES: usize = 16;
 
+/// Combines the lanes of [`lanes_contiguous`] left to right.
+///
+/// Not inlined on purpose, matching `fold_lanes` in `reduce_view.rs` (#353):
+/// passing the lane array across the call by memory keeps all 16 lanes in
+/// uniform vector registers instead of letting SLP split middle lanes into
+/// narrower `xmm` chains.
+#[inline(never)]
+fn combine_lanes<T, K>(lanes: [K::Acc; CONTIGUOUS_REDUCE_LANES]) -> K::Acc
+where
+    T: ErasedReduceScalar,
+    K: ReduceKernel<T> + ?Sized,
+{
+    lanes.into_iter().fold(K::identity(), K::combine)
+}
+
+#[inline(always)]
+fn lanes_contiguous_body<T, K>(values: &[T]) -> K::Acc
+where
+    T: ErasedReduceScalar,
+    K: ReduceKernel<T> + ?Sized,
+{
+    let mut lanes = [K::identity(); CONTIGUOUS_REDUCE_LANES];
+    let (chunks, remainder) = values.as_chunks::<CONTIGUOUS_REDUCE_LANES>();
+    for chunk in chunks {
+        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+            *lane = K::combine(*lane, K::from_value(value));
+        }
+    }
+    for (lane, &value) in lanes.iter_mut().zip(remainder) {
+        *lane = K::combine(*lane, K::from_value(value));
+    }
+    combine_lanes::<T, K>(lanes)
+}
+
+/// Dispatched multi-accumulator contiguous fold body for [`lanes_contiguous`].
+///
+/// Using `pulp::WithSimd` with `#[inline(always)]` ensures the 16-lane loop
+/// inlines into pulp's `V3`/`V4` target-feature functions on baseline builds
+/// (`docs/design/runtime-simd-dispatch.md`), unlike a plain closure passed to
+/// `simd::dispatch_if_large`.
+#[cfg(feature = "simd")]
+struct LanesContiguous<'a, T, K: ?Sized> {
+    values: &'a [T],
+    _kernel: core::marker::PhantomData<K>,
+}
+
+#[cfg(feature = "simd")]
+impl<T, K> pulp::WithSimd for LanesContiguous<'_, T, K>
+where
+    T: ErasedReduceScalar,
+    K: ReduceKernel<T> + ?Sized,
+{
+    type Output = K::Acc;
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        lanes_contiguous_body::<T, K>(self.values)
+    }
+}
+
 /// Multi-accumulator kernel over a contiguous run.
 ///
 /// Lane `i` folds elements `i, i + 16, ...` in order, the remainder is folded
@@ -873,19 +968,14 @@ where
     T: ErasedReduceScalar,
     K: ReduceKernel<T> + ?Sized,
 {
-    crate::simd::dispatch_if_large(values.len(), || {
-        let mut lanes = [K::identity(); CONTIGUOUS_REDUCE_LANES];
-        let (chunks, remainder) = values.as_chunks::<CONTIGUOUS_REDUCE_LANES>();
-        for chunk in chunks {
-            for (lane, &value) in lanes.iter_mut().zip(chunk) {
-                *lane = K::combine(*lane, K::from_value(value));
-            }
-        }
-        for (lane, &value) in lanes.iter_mut().zip(remainder) {
-            *lane = K::combine(*lane, K::from_value(value));
-        }
-        lanes.into_iter().fold(K::identity(), K::combine)
-    })
+    #[cfg(feature = "simd")]
+    if values.len() >= crate::simd::DISPATCH_MIN_LEN {
+        return pulp::Arch::new().dispatch(LanesContiguous {
+            values,
+            _kernel: core::marker::PhantomData::<K>,
+        });
+    }
+    lanes_contiguous_body::<T, K>(values)
 }
 
 /// Multi-accumulator kernel over a strided run, with the lane assignment of
