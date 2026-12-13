@@ -207,7 +207,8 @@ impl<'a> ErasedRawStridedPtr<'a> {
     /// for `'a`, and remain alive for `'a`. For `bool`, the bytes may contain
     /// invalid values temporarily. They must not be read or used to form a
     /// typed reference until a caller has rejected overlap and
-    /// [`Self::try_as_ref_after_no_overlap`] has validated the complete extent.
+    /// [`Self::try_as_ref_after_no_overlap`] has validated the complete extent
+    /// for a nonempty layout. Empty layouts never read the backing bytes.
     /// The allocation may overlap a destination.
     /// The original owner may perform synchronized sequential mutation through
     /// the same-provenance raw pointer before conversion. No concurrent
@@ -267,18 +268,20 @@ impl<'a> ErasedRawStridedPtr<'a> {
     ///
     /// # Safety
     ///
-    /// The caller must have proved that no mutable allocation overlaps this
-    /// pointer's complete byte extent.
+    /// For a nonempty layout, the caller must have proved that no mutable
+    /// allocation overlaps this pointer's complete byte extent. An empty
+    /// layout borrows no backing bytes and needs no overlap exclusion.
     /// The allocation contract from [`Self::from_raw_parts`] must still hold.
-    /// No mutation or other conflicting access may occur during this conversion
-    /// or for the duration of the returned descriptor's consumer access.
-    /// Bool bytes are validated here, immediately before typed access.
+    /// No mutation or other conflicting access to the borrowed bytes may occur
+    /// during conversion or consumer access. Empty layouts borrow no bytes.
+    /// Bool bytes are validated here for nonempty layouts, immediately before
+    /// typed access. Empty layouts expose empty storage without reading it.
     ///
     /// # Errors
     ///
-    /// Returns [`StridedError::InvalidBoolByte`] when `dtype` is `Bool` and
-    /// a byte of the extent is neither 0 nor 1. It repeats the extent
-    /// length, alignment, stride length and bounds checks
+    /// Returns [`StridedError::InvalidBoolByte`] when the layout is nonempty,
+    /// `dtype` is `Bool`, and a byte of the extent is neither 0 nor 1. It repeats
+    /// the extent length, alignment, stride length and bounds checks
     /// ([`StridedError::ByteLengthMismatch`],
     /// [`StridedError::DataAlignmentMismatch`],
     /// [`StridedError::StrideLengthMismatch`],
@@ -286,36 +289,26 @@ impl<'a> ErasedRawStridedPtr<'a> {
     /// [`Self::from_ref`] already applied to the same values, so those
     /// cannot fire again here.
     pub unsafe fn try_as_ref_after_no_overlap(&self) -> Result<ErasedRawStridedRef<'_>> {
-        // SAFETY: this function's contract keeps the `from_raw_parts` contract
-        // (raw.rs:204) in force: `data` (a `NonNull`) heads `byte_len`
-        // initialized, readable bytes alive for `'a`, and the caller has ruled
-        // out a mutable overlap and any concurrent access, so a shared `u8`
-        // slice over them is not aliased by a writer. `u8` accepts every byte
-        // value.
-        let bytes = core::slice::from_raw_parts(self.data.as_ptr(), self.byte_len);
+        let byte_len = if self.dims.contains(&0) {
+            0
+        } else {
+            self.byte_len
+        };
+        // SAFETY: construction checked the non-null, dtype-aligned base. An
+        // empty layout forms a zero-byte reference, even when backing storage
+        // overlaps a destination. Otherwise the caller guarantees readable
+        // initialized storage without mutable overlap or conflicting access.
+        let bytes = core::slice::from_raw_parts(self.data.as_ptr(), byte_len);
         validate_erased_buffer(self.dtype, bytes)?;
-        // SAFETY: `ErasedRawStridedRef::from_raw_parts` (raw.rs:451) needs the
-        // start of an allocation aligned for `dtype`, `byte_len` initialized
-        // bytes for `'a`, valid `dtype` values, and no mutable alias. Extent and
-        // lifetime are this pointer's own `from_raw_parts` contract
-        // (raw.rs:204); bool values were just checked by `validate_erased_buffer`
-        // (raw.rs:109) via `validate_bool_bytes` (raw.rs:151); the absence of a
-        // mutable alias is this function's contract. The result borrows `self`,
-        // so it cannot outlive `'a`. The "start of an allocation" wording is
-        // NOT met: the pointer contract (raw.rs:204) only asks that `data`
-        // point *into* an aligned allocation, so an interior pointer is
-        // forwarded as is. What the `Ref` relies on is narrower: `data` aligned
-        // for `dtype` with `byte_len` readable bytes. For a non-empty buffer
-        // that holds, because `validate_erased_buffer_extent` (raw.rs:121)
-        // checked the address; the mismatch is then in the contract text, not
-        // UB. For `byte_len == 0` both validators check alignment too
-        // (raw.rs:137, raw.rs:174; #434), so a misaligned interior pointer is
-        // rejected on the way through instead of being forwarded; what is left
-        // is the wording difference above, not an unsound state.
+        // SAFETY: the same extent/lifetime/aliasing proof applies; bool bytes
+        // were validated above for nonempty storage. The result borrows self.
+        // The Ref constructor's "start of an allocation" wording remains
+        // stricter than its implementation: an aligned interior pointer with
+        // the required readable extent suffices, as allowed by Ptr construction.
         ErasedRawStridedRef::from_raw_parts(
             self.dtype,
             self.data,
-            self.byte_len,
+            byte_len,
             self.dims,
             self.strides,
             self.offset,
@@ -329,13 +322,16 @@ impl<'a> ErasedRawStridedPtr<'a> {
 
     /// Check overlap with initialized mutable storage without reading it.
     ///
-    /// Compares the whole backing `byte_len`, not the reachable range (#564): a zero-extent layout
-    /// over a buffer shared with `dest` is reachable and reported as overlapping, stricter than the
-    /// typed path (a false positive, never UB; pass `byte_len == 0` for a legal empty input).
+    /// Empty layouts touch no backing bytes and never overlap, even with a
+    /// nonzero `byte_len`. Nonempty layouts compare whole backing byte extents,
+    /// conservatively including unreachable holes, rather than reachable ranges.
     ///
     /// # Errors: never `Err` in practice (valid descriptors bound the end-address arithmetic);
     /// the `Result` only carries its [`StridedError::OffsetOverflow`].
     pub fn overlaps_mut(&self, dest: &ErasedRawStridedMut<'_>) -> Result<bool> {
+        if self.dims.contains(&0) || dest.dims.contains(&0) {
+            return Ok(false);
+        }
         ranges_overlap(
             self.data.as_ptr() as usize,
             self.byte_len,
@@ -346,13 +342,16 @@ impl<'a> ErasedRawStridedPtr<'a> {
 
     /// Check overlap with uninitialized mutable storage without reading it.
     ///
-    /// Compares the whole backing `byte_len`, not the reachable range (#564): a zero-extent layout
-    /// over a buffer shared with `dest` is reachable and reported as overlapping, stricter than the
-    /// typed path (a false positive, never UB; pass `byte_len == 0` for a legal empty input).
+    /// Empty layouts touch no backing bytes and never overlap, even with a
+    /// nonzero `byte_len`. Nonempty layouts compare whole backing byte extents,
+    /// conservatively including unreachable holes, rather than reachable ranges.
     ///
     /// # Errors: never `Err` in practice (valid descriptors bound the end-address arithmetic);
     /// the `Result` only carries its [`StridedError::OffsetOverflow`].
     pub fn overlaps_uninit_mut(&self, dest: &ErasedRawStridedUninitMut<'_>) -> Result<bool> {
+        if self.dims.contains(&0) || dest.dims.contains(&0) {
+            return Ok(false);
+        }
         ranges_overlap(
             self.data.as_ptr() as usize,
             self.byte_len,
@@ -378,6 +377,8 @@ impl<'a> ErasedRawStridedPtr<'a> {
 }
 
 /// Borrowed dtype-erased raw strided input layout.
+///
+/// A layout with any zero extent retains and exposes empty storage.
 ///
 /// `dims`, `strides`, and `offset` are expressed in dtype elements, not bytes.
 #[derive(Clone, Copy)]
@@ -428,7 +429,9 @@ impl<'a> ErasedRawStridedRef<'a> {
             .len()
             .checked_mul(core::mem::size_of::<T>())
             .ok_or(StridedError::OffsetOverflow)?;
-        // SAFETY: `data` is a live `&[T]` and `byte_len` is
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the aligned slice base.
+        // Otherwise `data` is a live `&[T]` and `byte_len` is
         // `data.len() * size_of::<T>()` from the `checked_mul` above, so the
         // `u8` view spans exactly that initialized allocation for `data`'s
         // lifetime. `u8` has no invalid bit patterns, and the resulting length
@@ -479,7 +482,9 @@ impl<'a> ErasedRawStridedRef<'a> {
         offset: isize,
     ) -> Result<Self> {
         let count = validate_erased_buffer_layout(dtype, data, byte_len)?;
-        // SAFETY: `data` is a `NonNull`, and this function's contract
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the checked aligned base.
+        // Otherwise `data` is a `NonNull`, and this function's contract
         // (raw.rs:451) makes `data..data + byte_len` one live allocation of
         // initialized bytes for `'a` with no mutable alias, which also bounds
         // `byte_len` by `isize::MAX`. `u8` needs no alignment beyond 1.
@@ -551,6 +556,8 @@ impl<'a> ErasedRawStridedRef<'a> {
 
 /// Borrowed dtype-erased raw strided output layout.
 ///
+/// A layout with any zero extent retains and exposes empty storage.
+///
 /// `dims`, `strides`, and `offset` are expressed in dtype elements, not bytes.
 pub struct ErasedRawStridedMut<'a> {
     dtype: KernelDType,
@@ -599,7 +606,9 @@ impl<'a> ErasedRawStridedMut<'a> {
             .len()
             .checked_mul(core::mem::size_of::<T>())
             .ok_or(StridedError::OffsetOverflow)?;
-        // SAFETY: `data` is a live, exclusively borrowed `&mut [T]` and
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the aligned slice base.
+        // Otherwise `data` is a live, exclusively borrowed `&mut [T]` and
         // `byte_len` is `data.len() * size_of::<T>()` from the `checked_mul`
         // above, so the `u8` view spans exactly that initialized allocation for
         // `'a`. `u8` has no invalid bit patterns, and the resulting length is
@@ -634,8 +643,8 @@ impl<'a> ErasedRawStridedMut<'a> {
     /// a whole number of `dtype` elements, and
     /// [`StridedError::DataAlignmentMismatch`] when `data` is
     /// not aligned for `dtype`. Returns
-    /// [`StridedError::InvalidBoolByte`] when `dtype` is `Bool` and a byte
-    /// of the extent is neither 0 nor 1. Returns
+    /// [`StridedError::InvalidBoolByte`] when the layout is nonempty,
+    /// `dtype` is `Bool`, and a byte of the extent is neither 0 nor 1. Returns
     /// [`StridedError::StrideLengthMismatch`] when `dims` and `strides`
     /// have different lengths, and [`StridedError::OffsetOverflow`] when
     /// a reachable offset is not representable: `dim - 1` of a non-unit
@@ -652,7 +661,9 @@ impl<'a> ErasedRawStridedMut<'a> {
         offset: isize,
     ) -> Result<Self> {
         let count = validate_erased_buffer_layout(dtype, data, byte_len)?;
-        // SAFETY: `data` is a `NonNull`, and this function's contract
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the checked aligned base.
+        // Otherwise `data` is a `NonNull`, and this function's contract
         // (raw.rs:623) makes `data..data + byte_len` one live, writable,
         // initialized allocation for `'a` held exclusively by the caller, which
         // also bounds `byte_len` by `isize::MAX`. `u8` needs no alignment
@@ -755,6 +766,7 @@ impl<'a> ErasedRawStridedMut<'a> {
 /// This descriptor is only accepted by operations that prove and perform a
 /// full overwrite of every reachable logical destination element. The backing
 /// allocation may contain non-reachable holes, which remain uninitialized.
+/// A layout with any zero extent retains and exposes empty storage.
 pub struct ErasedRawStridedUninitMut<'a> {
     dtype: KernelDType,
     data: &'a mut [MaybeUninit<u8>],
@@ -802,8 +814,10 @@ impl<'a> ErasedRawStridedUninitMut<'a> {
             .len()
             .checked_mul(core::mem::size_of::<T>())
             .ok_or(StridedError::OffsetOverflow)?;
-        // SAFETY: `data` is a live, exclusively borrowed `&mut
-        // [MaybeUninit<T>]` and `byte_len` is `data.len() * size_of::<T>()` from
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the aligned slice base.
+        // Otherwise `data` is a live, exclusively borrowed `&mut [MaybeUninit<T>]`,
+        // and `byte_len` is `data.len() * size_of::<T>()` from
         // the `checked_mul` above, so the view spans exactly that allocation for
         // `'a`. `MaybeUninit<u8>` accepts every bit pattern, so no
         // initialization is asserted here.
@@ -856,7 +870,9 @@ impl<'a> ErasedRawStridedUninitMut<'a> {
         offset: isize,
     ) -> Result<Self> {
         let count = validate_erased_buffer_layout(dtype, data, byte_len)?;
-        // SAFETY: `data` is a `NonNull`, and this function's contract
+        let byte_len = if dims.contains(&0) { 0 } else { byte_len };
+        // SAFETY: an empty layout borrows zero bytes at the checked aligned base.
+        // Otherwise `data` is a `NonNull`, and this function's contract
         // (raw.rs:826) makes `data..data + byte_len` one live, writable
         // allocation for `'a` held exclusively by the caller, which also bounds
         // `byte_len` by `isize::MAX`. `MaybeUninit<u8>` accepts every bit

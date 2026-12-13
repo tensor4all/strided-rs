@@ -1,5 +1,18 @@
 use super::*;
 
+#[test]
+fn zero_extent_has_no_reachable_byte_range() {
+    let start = 0x1000usize;
+    assert_eq!(
+        reachable_byte_range(start + 32, 8, &[0], &[1]).unwrap(),
+        None
+    );
+    assert_eq!(
+        reachable_byte_range(start + 32, 8, &[1], &[1]).unwrap(),
+        Some((start + 32, start + 40))
+    );
+}
+
 fn compact_strides_for_axis_order<const N: usize>(
     dims: [usize; N],
     axis_order: [usize; N],

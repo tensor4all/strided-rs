@@ -1,3 +1,6 @@
+// In the overlap safety proofs below, whole-byte-range exclusion applies to
+// nonempty layouts. Empty inputs convert to zero-byte references, and empty
+// destinations retain zero-byte storage, so neither aliases backing bytes.
 use crate::*;
 use num_complex::{Complex32, Complex64};
 use strided_basic::execution::check_static_indexing_dtype;

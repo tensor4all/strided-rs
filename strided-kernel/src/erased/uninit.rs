@@ -7,6 +7,9 @@
 //! destination partially initialized, which remains safe to drop because the
 //! storage is `MaybeUninit`.
 
+// In the overlap safety proofs below, whole-byte-range exclusion applies to
+// nonempty layouts. Empty inputs convert to zero-byte references, and empty
+// destinations retain zero-byte storage, so neither aliases backing bytes.
 use super::{erased_raw_ref, map_output_dtype, raw_any, OneShotScalar};
 use crate::*;
 use core::mem::MaybeUninit;
