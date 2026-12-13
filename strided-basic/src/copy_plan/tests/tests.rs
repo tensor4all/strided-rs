@@ -847,16 +847,13 @@ fn a_strided_plan_past_l2_splits_its_tiled_replay_at_its_own_rate() {
 }
 
 /// #364's width criterion on its transposing acceptance rows past L2, applied to
-/// the plan's *rate*: the width rule `for_len_at_rate` gives at budget 96 for the
-/// plan's estimate is within one step (one participant) of the width
-/// `Exec::width_for(measured_serial, 1)` picks for the measured serial time.
+/// both the plan's rate and its tiled replay: the width rule `for_len_at_rate`
+/// gives at budget 96 for the plan's estimate is within one step (one
+/// participant) of the width `Exec::width_for(measured_serial, 1)` picks for
+/// the measured serial time, and the tiled replay of strided-rs#422 narrows its
+/// splitter to that width (23 and 47 leaves instead of the 96-slot budget;
+/// strided-rs#430).
 ///
-/// This is the width of the replay that is **not** tiled. Both rows take the
-/// tiled replay of strided-rs#422, which does not narrow the budget; the replay
-/// is executed below and records 96 leaves at a 96-slot token for both rows, so
-/// the tiled *placement* asks for the budget, not for the width its rate wants
-/// (24 and 46-47 participants in #364's table). That gap is strided-rs#430; this
-/// test establishes the pricing the placement gates on, not the tiled placement.
 /// The rows are the `n` = 512 and 1024 rows of #364's table
 /// (Xeon Platinum 9242, `x86_64-avx512`, serial and warm, `f64`), quoted as
 /// recorded constants because that host is not available here; the pool carries
@@ -907,9 +904,9 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
             at_row + 1 < planned,
             "{n} x {n}: the row asks for {at_row}, the plan {planned}"
         );
-        // The tiled replay does not narrow the budget: its splitter forks
-        // down to the token (96 leaves at budget 96). Executed here, so the
-        // gap to the width the measured serial time wants is a measurement.
+        // The tiled replay narrows the token to the width its rate asks for
+        // (`planned`: 23 and 47 leaves at budget 96, matching the measured width
+        // within one participant; strided-rs#430).
         let src = vec![1.5f64; total];
         let mut dst = vec![0.0f64; total];
         let src_dims = [n, n];
@@ -934,8 +931,9 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
         );
         assert_eq!(
             leaves.len(),
-            96,
-            "{n} x {n}: the splitter must walk down to the 96-slot budget, not the measured width"
+            planned,
+            "{n} x {n}: the tiled splitter must narrow to the width its rate asks for ({planned}), \
+             not walk down to the 96-slot budget"
         );
         assert_eq!(dst[0], 1.5);
         assert_eq!(dst[n * n - 1], 1.5);
@@ -1408,4 +1406,118 @@ fn update_plan_serial_cost_matches_the_copy_plan_of_its_layout() {
         plan.serial_cost::<f64>(),
         plan.serial_cost_on::<f64, f64>(HostClass::detect())
     );
+}
+
+/// Regression test for strided-rs#430: both inline (`replay_tiled`) and spilled
+/// (`replay_spilled_tiled`) tiled replays narrow their splitter to the width
+/// `for_len_at_rate` asks for instead of forking down to the caller's full token
+/// budget. Tiny, deterministic, and independent of the host class.
+#[cfg(feature = "parallel")]
+#[test]
+fn tiled_replay_forks_to_rate_width_not_token_budget() {
+    use core::time::Duration;
+    use threadteam::{DispatchCosts, DispatchKind, HostClass, Pool, WidthCosts};
+
+    let class = HostClass::X86_64Avx512;
+    let width_costs = WidthCosts::new([
+        Duration::from_nanos(100),
+        Duration::from_nanos(100),
+        Duration::from_millis(1),
+    ]);
+    let costs = DispatchCosts::for_class(HostClass::Generic)
+        .with(DispatchKind::Team, width_costs)
+        .with(DispatchKind::InPool, width_costs)
+        .with(DispatchKind::Outside, width_costs);
+    let pool = Pool::builder()
+        .threads(8)
+        .dispatch_costs(costs)
+        .build()
+        .unwrap();
+
+    // Inline tiled replay: 128 x 128 f64 transpose on an 8-slot token where
+    // D(2) = D(4) = 100 ns and D(6) = 1 ms, so the rate asks for width 4 while
+    // every width-2 fork still pays down to 8 leaves without narrowing.
+    let dims = [128usize, 128];
+    let dst_strides = [128isize, 1];
+    let src_strides = [1isize, 128];
+    let total = 128 * 128;
+    let plan = CopyPlan::compile(&dims, &dst_strides, &src_strides).unwrap();
+    assert!(plan.fused.tiles::<f64, f64>().is_some());
+    let rate = plan.ns_per_element_on::<f64, f64>(class);
+    let planned = crate::cost::for_len_at_rate(Exec::new(&pool, 8).unwrap(), total, rate)
+        .budget()
+        .get();
+    assert_eq!(planned, 4);
+
+    let src: Vec<f64> = (0..total).map(|k| k as f64).collect();
+    let mut dst = vec![0.0f64; total];
+    let src_ref = RawStridedRef::new(&src, &dims, &src_strides, 0).unwrap();
+    let mut dst_mut = RawStridedMut::new(&mut dst, &dims, &dst_strides, 0).unwrap();
+    crate::threading::take_tiled_leaves();
+    plan.replay_on(
+        class,
+        &mut dst_mut,
+        &src_ref,
+        |d: &mut f64, s| *d = s,
+        Exec::new(&pool, 8).unwrap(),
+    )
+    .unwrap();
+    let leaves = crate::threading::take_tiled_leaves();
+    assert_eq!(
+        leaves.len(),
+        planned,
+        "inline tiled replay forked to {} leaves instead of rate width {planned}",
+        leaves.len()
+    );
+    assert_eq!(dst[0], src[0]);
+    assert_eq!(dst[127 * 128 + 3], src[127 + 3 * 128]);
+
+    // Spilled tiled replay: rank-9 reversed [4, 4, 4, 4, 4, 2, 2, 2, 2]
+    // (16,384 elements) on the same 8-slot pool narrows to width 4 as well.
+    let sdims = [4usize, 4, 4, 4, 4, 2, 2, 2, 2];
+    let mut sdst = [0isize; 9];
+    let mut ssrc = [0isize; 9];
+    let mut stride = 1isize;
+    for axis in 0..9 {
+        sdst[axis] = stride;
+        stride *= sdims[axis] as isize;
+    }
+    let mut stride = 1isize;
+    for axis in (0..9).rev() {
+        ssrc[axis] = stride;
+        stride *= sdims[axis] as isize;
+    }
+    let spilled = CopyPlan::compile(&sdims, &sdst, &ssrc).unwrap();
+    assert!(matches!(
+        spilled.fused.tiles::<f64, f64>(),
+        Some(crate::raw_ops::Tiles::Spilled(_))
+    ));
+    let srate = spilled.ns_per_element_on::<f64, f64>(class);
+    let splanned = crate::cost::for_len_at_rate(Exec::new(&pool, 8).unwrap(), total, srate)
+        .budget()
+        .get();
+    assert_eq!(splanned, 4);
+
+    let mut sdst_buf = vec![0.0f64; total];
+    let ssrc_ref = RawStridedRef::new(&src, &sdims, &ssrc, 0).unwrap();
+    let mut sdst_mut = RawStridedMut::new(&mut sdst_buf, &sdims, &sdst, 0).unwrap();
+    crate::threading::take_tiled_leaves();
+    spilled
+        .replay_on(
+            class,
+            &mut sdst_mut,
+            &ssrc_ref,
+            |d: &mut f64, s| *d = s,
+            Exec::new(&pool, 8).unwrap(),
+        )
+        .unwrap();
+    let sleaves = crate::threading::take_tiled_leaves();
+    assert_eq!(
+        sleaves.len(),
+        splanned,
+        "spilled tiled replay forked to {} leaves instead of rate width {splanned}",
+        sleaves.len()
+    );
+    assert_eq!(sdst_buf[0], src[0]);
+    assert_eq!(sdst_buf[total - 1], src[total - 1]);
 }

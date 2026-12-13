@@ -1121,8 +1121,9 @@ pub(crate) unsafe fn replay_fused_raw<D, S, Apply>(
 }
 
 /// Tiled replay of [`replay_fused_raw`]: serially one [`apply_tiled_box`] over
-/// the whole box, or, when one fork pays, the dimension splitter of the view
-/// path with one [`apply_tiled_box`] per leaf box.
+/// the whole box, or, when the width rule [`crate::cost::for_len_at_rate`] and
+/// root fork gate open, the dimension splitter of the view path narrowed to
+/// that width with one [`apply_tiled_box`] per leaf box.
 ///
 /// The leaves walk the model's own blocks clipped to the leaf, as Strided.jl's
 /// leaves rerun `_mapreduce_kernel!` with the same `blocks`; the halved blocks
@@ -1151,8 +1152,10 @@ unsafe fn replay_tiled<D, S, Apply>(
     let layout = &tiles.layout;
     let rank = layout.rank;
     let total = fused_total(layout);
-    // The plan's rate, not the row: a footprint past the class's L2 pays here too
-    // (strided-rs#364).
+    // Narrow the token to the width the plan's rate asks for (matching the
+    // untiled replay) so the recursive splitter does not fork down to the
+    // caller's full budget (strided-rs#364, strided-rs#430).
+    let exec = crate::cost::for_len_at_rate(exec, total, ns_per_element);
     if !crate::cost::is_parallel_at_rate(total, ns_per_element, &exec) {
         // SAFETY: forwarded caller contract over the whole box.
         unsafe {
@@ -1215,8 +1218,10 @@ unsafe fn replay_tiled<D, S, Apply>(
 }
 
 /// Tiled replay of a spilled axis list: serially one
-/// [`apply_spilled_tiled_box`] over the whole box, or, when one fork pays, the
-/// dimension splitter of the view path with one box walk per leaf box.
+/// [`apply_spilled_tiled_box`] over the whole box, or, when the width rule
+/// [`crate::cost::for_len_at_rate`] and root fork gate open, the dimension
+/// splitter of the view path narrowed to that width with one box walk per leaf
+/// box.
 ///
 /// The spilled counterpart of [`replay_tiled`], on the slice-backed
 /// [`SpilledTiles`]: same splitter, same per-leaf clipping of the model's own
@@ -1243,6 +1248,9 @@ unsafe fn replay_spilled_tiled<D, S, Apply>(
     Apply: Fn(&mut D, S) + Sync,
 {
     let total = tiles.dims().iter().product::<usize>();
+    // Narrow the token to the width the plan's rate asks for, matching
+    // `replay_tiled` and the untiled replay (strided-rs#430).
+    let exec = crate::cost::for_len_at_rate(exec, total, ns_per_element);
     if !crate::cost::is_parallel_at_rate(total, ns_per_element, &exec) {
         // SAFETY: forwarded caller contract over the whole box.
         unsafe {
