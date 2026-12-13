@@ -198,6 +198,45 @@ fn raw_descriptors_debug_print_layout_without_the_buffer() {
 }
 
 #[test]
+fn zero_extent_with_nonzero_backing_bytes_does_not_overlap() {
+    let mut initialized = [1.0f64; 8];
+    let initialized_dest =
+        ErasedRawStridedMut::from_slice_mut(&mut initialized, &[8], &[1], 0).unwrap();
+    let inside = NonNull::new(initialized_dest.data.as_mut_ptr().wrapping_add(32)).unwrap();
+    // SAFETY: the pointer derives from the destination's exclusive borrow and
+    // addresses eight initialized, f64-aligned bytes within its live allocation.
+    // Only addresses are compared; no input reference or conflicting access is made.
+    let empty_input =
+        unsafe { ErasedRawStridedPtr::from_raw_parts(KernelDType::F64, inside, 8, &[0], &[1], 0) }
+            .unwrap();
+    // SAFETY: the same eight initialized bytes also cover this one-element layout.
+    let nonempty_input =
+        unsafe { ErasedRawStridedPtr::from_raw_parts(KernelDType::F64, inside, 8, &[1], &[1], 0) }
+            .unwrap();
+    assert!(nonempty_input.overlaps_mut(&initialized_dest).unwrap());
+    let initialized_overlap = empty_input.overlaps_mut(&initialized_dest).unwrap();
+
+    let mut storage = [MaybeUninit::new(1.0f64); 8];
+    let uninit_dest =
+        ErasedRawStridedUninitMut::from_uninit_slice(&mut storage, &[8], &[1], 0).unwrap();
+    let inside = NonNull::new(uninit_dest.data.as_mut_ptr().cast::<u8>().wrapping_add(32)).unwrap();
+    // SAFETY: despite its MaybeUninit wrapper, every backing element was initialized
+    // above. The pointer derives from the destination and addresses eight aligned,
+    // readable bytes. The descriptor is used only for address comparisons.
+    let empty_input =
+        unsafe { ErasedRawStridedPtr::from_raw_parts(KernelDType::F64, inside, 8, &[0], &[1], 0) }
+            .unwrap();
+    // SAFETY: the same initialized bytes cover this one-element layout too.
+    let nonempty_input =
+        unsafe { ErasedRawStridedPtr::from_raw_parts(KernelDType::F64, inside, 8, &[1], &[1], 0) }
+            .unwrap();
+    assert!(nonempty_input.overlaps_uninit_mut(&uninit_dest).unwrap());
+    let uninitialized_overlap = empty_input.overlaps_uninit_mut(&uninit_dest).unwrap();
+
+    assert_eq!([initialized_overlap, uninitialized_overlap], [false, false]);
+}
+
+#[test]
 fn a_zero_length_range_never_overlaps_another_range() {
     // #561: the half-open test alone reports an empty range whose start sits
     // strictly inside the other range as overlapping.
