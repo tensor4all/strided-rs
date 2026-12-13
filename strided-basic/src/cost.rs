@@ -56,9 +56,10 @@
 //! element: a hit inside the class's L2, one DRAM line past it. The footprint and
 //! the run structure are both known in `CopyPlan::compile`, so the plan carries
 //! them and nothing is probed at run time, and the rate reaches every scheduling
-//! decision the replay makes: the width of the replay that is not tiled
-//! (`for_len_at_rate`) and both the fork gate and every node of the recursive
-//! splitter of the tiled replay of strided-rs#422 (`is_parallel_at_rate`). A
+//! decision the replay makes: the width of both the untiled and tiled replays
+//! (`for_len_at_rate`) and the fork gate and every node of the recursive
+//! splitter of the tiled replay of strided-rs#422 (`is_parallel_at_rate`,
+//! narrowed by strided-rs#430). A
 //! contiguous run keeps the row at every size:
 //! a streamed unit-stride copy measures the row's rate past L2 as well, which is
 //! why the row itself is not raised. Every other kernel still prices itself at

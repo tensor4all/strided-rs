@@ -48,7 +48,8 @@ there. This page records only what is specific to the strided crates.
   walk it replays on top of the `Copy` row — a hit line while its working set fits
   the class's L2 cache, a DRAM line past it (`strided-basic/src/cost.rs`
   `copy_ns_per_element_for_plan`; strided-rs#364), and that rate is the one the
-  replay's fork gate and splitter ask at (`is_parallel_at_rate`). A contiguous
+  replay's width rule (`for_len_at_rate`, strided-rs#430), fork gate and
+  splitter ask at (`is_parallel_at_rate`). A contiguous
   run keeps the row at every size, which is why contiguous callers' widths did not
   move. The plan and leaf-kernel minimums select a plan or a leaf kernel, not
   a gate: `SMALL_TENSOR_THRESHOLD`

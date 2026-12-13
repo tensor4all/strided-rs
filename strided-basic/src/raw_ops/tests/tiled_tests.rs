@@ -929,10 +929,11 @@ fn split_leaves_partition_the_box() {
 }
 
 #[test]
-fn tiled_replay_keeps_the_callers_budget() {
-    // With D(2) = estimate / 100 and D(4) = D(6) = 10 * estimate the flat
-    // width rule grants 2, while every node of the tree pays a fork at
-    // width 2: a tiled replay must split into 4 leaves, as the plan does.
+fn tiled_replay_narrows_to_the_rate_width() {
+    // With D(2) = estimate / 100 and D(4) = D(6) = 10 * estimate the width rule
+    // (`for_len_at_rate`) grants 2 even on a 4-slot token: a tiled replay must
+    // narrow its splitter to 2 leaves instead of forking down to the full
+    // 4-slot budget (strided-rs#430).
     use threadteam::{DispatchCosts, DispatchKind, HostClass, WidthCosts};
     let layout = Layout::new(&[128, 128], &[1, 128], &[128, 1], 0);
     assert!(layout.tiles::<f64, f64>().is_some());
@@ -997,7 +998,7 @@ fn tiled_replay_keeps_the_callers_budget() {
         {
             let mut extents: Vec<Vec<usize>> = leaves.iter().map(|l| l.2.clone()).collect();
             extents.sort();
-            assert_eq!(extents, vec![vec![64, 64]; 4], "{entry}");
+            assert_eq!(extents, vec![vec![128, 64]; 2], "{entry}");
             assert!(leaf_visits(&layout, &leaves).iter().all(|&v| v == 1));
         }
         #[cfg(not(feature = "parallel"))]
