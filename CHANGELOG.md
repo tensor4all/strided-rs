@@ -34,12 +34,14 @@ scalar chunk loop.
 and every other erased entry that validates through `ErasedRawStridedPtr::overlaps_mut` / `overlaps_uninit_mut`
 returned `StridedError::OverlappingInputOutput { .. }` for a legal empty input. A zero-length range holds no bytes,
 so the predicate now returns `false` as soon as either length is zero. The typed path already treated a zero extent
-as disjoint (`reachable_byte_range`); no public API changes. The erased predicate still compares the whole backing
-`byte_len`, not the reachable range, so a zero-extent descriptor with a nonzero `byte_len` over a buffer shared with the
-destination is reported as overlapping (#564). That variant is reachable under the `from_raw_parts` contract, and the
-result is a conservative error, never undefined behaviour; it is documented on both `overlaps_*` methods rather than
-changed, which would move the `raw.rs:NNN` citations. A caller that wants a legal empty input accepted passes
-`byte_len == 0`.
+as disjoint (`reachable_byte_range`); no public API changes.
+
+### `strided-view`: zero-extent erased layouts touch no backing bytes (#564)
+
+An erased layout with a zero dimension now reports no overlap even when its supplied `byte_len` is nonzero.
+Empty erased descriptors expose empty storage, and pointer-to-reference conversion neither borrows nor validates
+bool values in their backing bytes. Extent/alignment and layout metadata checks remain in place. This matches the
+typed path's empty-layout behavior without weakening the whole-buffer overlap check for nonempty layouts.
 
 ## 0.18.0 (2026-12-05) — breaking
 
