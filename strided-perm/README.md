@@ -6,12 +6,11 @@ Cache-efficient tensor permutation / transpose, inspired by
 ## Usage
 
 Copy from any `strided-view` source view into a mutable destination view with
-the same shape. The last argument is a [`threadteam::Exec`] placement token:
+the same shape. The last argument is an [`Exec`] placement token:
 the copy splits within that budget and never starts work of its own.
 
 ```rust
-use threadteam::Exec;
-use strided_perm::copy_into;
+use strided_perm::{copy_into, Exec};
 use strided_view::StridedArray;
 
 let src = StridedArray::<f64>::from_fn_col_major(&[2, 3], |idx| {
@@ -34,7 +33,7 @@ describe is written exactly once, through raw pointers only.
 ## Threading
 
 `Exec::serial()` runs the copy on the calling thread. A token minted from a
-`threadteam::Pool` with `Exec::new(&pool, budget)` splits the permutation
+[`Pool`] with `Exec::new(&pool, budget)` splits the permutation
 across at most `budget` tasks of that pool. The width is the token's decision
 (`Exec::width_for`): the serial time of the copy, `copy_ns_per_element()` (the rate of the detected `HostClass`) times
 its elements, against the dispatch cost of one section, so a small copy stays on
@@ -48,8 +47,7 @@ strided-perm = { version = "0.18", features = ["parallel"] }
 ```
 
 ```rust
-use threadteam::{Exec, Pool};
-use strided_perm::copy_into;
+use strided_perm::{copy_into, Exec, Pool};
 use strided_view::StridedArray;
 
 let pool = Pool::builder().threads(2).build().unwrap();
