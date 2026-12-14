@@ -13,7 +13,7 @@
 //!
 //! # Threading
 //!
-//! Every copy takes a [`threadteam::Exec`] placement token as its last
+//! Every copy takes an [`Exec`] placement token as its last
 //! parameter and splits the permutation within that budget. The width is
 //! decided by the token: the serial time of the copy
 //! ([`copy_ns_per_element`] times its elements) against the dispatch cost of one
@@ -32,6 +32,10 @@ pub use copy::{
 };
 pub use fuse::{plan_bilateral_fusion, BilateralFusionPlan, FusionPlanError};
 pub use host::{copy_ns_per_element, copy_ns_per_element_of, HostClass};
+// Re-export the placement types that appear in the public signatures, so a
+// caller names the same `threadteam` copy the crate was built against and
+// needs no direct `threadteam` dependency of its own.
+pub use threadteam::{Exec, Pool, PoolBuilder};
 
 // Constants
 pub const BLOCK_MEMORY_SIZE: usize = 32 * 1024;

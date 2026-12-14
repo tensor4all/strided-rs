@@ -234,8 +234,7 @@ unsafe fn copy_raw<T: Copy + Send + Sync + 'static, U, S: Store<T>>(
 /// # Examples
 ///
 /// ```
-/// use threadteam::Exec;
-/// use strided_perm::copy_into;
+/// use strided_perm::{copy_into, Exec};
 /// use strided_view::StridedArray;
 ///
 /// let src = StridedArray::<f64>::from_fn_col_major(&[2, 3], |idx| (idx[0] * 10 + idx[1]) as f64);
@@ -319,8 +318,7 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
 ///
 /// ```
 /// use num_complex::Complex64;
-/// use threadteam::Exec;
-/// use strided_perm::copy_conj_into;
+/// use strided_perm::{copy_conj_into, Exec};
 /// use strided_view::StridedArray;
 ///
 /// let src = StridedArray::<Complex64>::from_fn_col_major(&[2, 3], |idx| {
