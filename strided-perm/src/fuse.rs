@@ -97,9 +97,13 @@ pub fn plan_bilateral_fusion(
                 .is_some_and(|expected| dst_stride == expected);
 
             if src_contiguous && dst_contiguous {
-                plan.dims[last] = plan.dims[last]
+                let fused = plan.dims[last]
                     .checked_mul(dim)
                     .ok_or(FusionPlanError::DimensionOverflow)?;
+                // The fused extent takes part in `isize` stride arithmetic, so
+                // it must stay representable even though it fits in `usize`.
+                isize::try_from(fused).map_err(|_| FusionPlanError::DimensionOverflow)?;
+                plan.dims[last] = fused;
                 continue;
             }
         }

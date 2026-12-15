@@ -93,3 +93,18 @@ fn unrepresentable_or_overflowing_dimensions_are_rejected() {
         Err(FusionPlanError::DimensionOverflow)
     );
 }
+
+#[test]
+fn fused_extent_must_fit_isize_even_when_it_fits_usize() {
+    // Both input extents and the intermediate stride fit in `isize`, but the
+    // final merge lands at 1 << 63, which only fits in `usize`. Acceptance
+    // must not depend on whether another axis follows the merge.
+    assert_eq!(
+        plan_bilateral_fusion(
+            &[1usize << 32, 1usize << 31],
+            &[1isize, 1isize << 32],
+            &[1isize, 1isize << 32],
+        ),
+        Err(FusionPlanError::DimensionOverflow)
+    );
+}
