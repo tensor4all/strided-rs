@@ -4,6 +4,11 @@ Fused neural-network kernels over contiguous strided CPU slices.
 
 Kernels:
 
+- `row`: the row families over any axis of a column-major `[inner, axis_len, outer]` slice (contiguous and strided
+  rows), with uninitialized caller scratch: `softmax_row_forward` / `softmax_row_vjp` (softmax, log-softmax, and their
+  masked variants through a byte `MaskRef` with broadcast offsets) and `norm_row_forward` / `norm_row_vjp_input` /
+  `norm_row_vjp_params` (LayerNorm and RMSNorm with optional weight, bias and row statistics). Long rows are reduced in
+  fixed chunks; rows, never a row, are split across threads.
 - `softmax_axis0_{f32,f64}`: axis-0 softmax (below).
 - `softmax_axis_{f32,f64}` / `softmax_vjp_axis_{f32,f64}`: softmax and its VJP over the middle axis of a column-major
   `[inner, axis_len, outer]` slice (`inner == 1` is `softmax_axis0`; `inner > 1` walks the strided axis without a copy).
@@ -12,7 +17,7 @@ Kernels:
   per-row statistics, input VJP and weight/bias VJP that consume the cached statistics.
 - `norm_silu`: fused LayerNorm/RMSNorm -> SiLU forward and VJP in one pass over each row, bit-identical to
   `norm` followed by `activation`, caching the row statistics and `silu'(z)` for the VJP.
-- `activation`: SiLU and sigmoid forward with an optionally cached `f'(x)`, and the matching VJP.
+- `activation`: SiLU and sigmoid forward (`elem-simd-math`'s kernels) with an optionally cached `f'(x)`, and the matching VJP.
 
 All are deterministic across thread counts (fixed per-row reduction order; the parameter VJPs reduce in
 fixed 128-row chunks through caller scratch).

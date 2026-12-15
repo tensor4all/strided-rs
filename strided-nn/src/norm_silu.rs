@@ -10,11 +10,11 @@
 //!
 //! The kernel is split so that A5 (linear rows) reuses the epilogue unchanged:
 //!
-//! - **Prologue** — whatever produces the pre-activation row `z` (and `-z`) in scratch:
+//! - **Prologue** — whatever produces the pre-activation row `z` in scratch:
 //!   here, the row statistics and the normalize-scale-shift of A1 (`prepare_row` /
 //!   `fill_chunk`). A bias-add prologue (`z = x + bias`) or a linear prologue (`z` = a
 //!   caller-GEMM output row plus bias) replaces only this part.
-//! - **Epilogue** — `activation::epilogue` (crate-private): `exp(-z)`, then `silu(z)` and, if
+//! - **Epilogue** — `activation::epilogue` (crate-private): `elem-simd-math`'s `sigmoid` / `silu` of `z` and, if
 //!   requested, `silu'(z)`. It is the *same function* the standalone A2 kernels call, so it
 //!   is the only place the activation is rounded.
 //!
@@ -58,7 +58,7 @@ const CHUNK: usize = 1024;
 
 /// Scratch elements a forward over `rows` rows of `width` needs when its [`Exec`] has `budget`.
 ///
-/// Each task uses `2 * min(width, 1024)` elements (`z` and `-z` of one chunk); at least one
+/// Each task uses `2 * min(width, 1024)` elements (`z` and the staged `sigmoid(z)` of one chunk); at least one
 /// task's worth is always reported, so a zero-row call is validated like any other.
 ///
 /// # Errors
@@ -93,7 +93,7 @@ fn prepare_row<T: Real>(layer: bool, x: &[T], eps: T) -> (T, T, T) {
     }
 }
 
-/// Normalize-scale-shift of one chunk into `z`, and its negation into `neg_z`.
+/// Normalize-scale-shift of one chunk into `z`.
 ///
 /// The per-element expressions are those of A1's forward, in the same order, so `z` is the
 /// bit pattern `layer_norm_forward` / `rms_norm_forward` would store.
@@ -107,23 +107,20 @@ fn fill_chunk<T: Real>(
     weight: Option<&[T]>,
     bias: Option<&[T]>,
     z: &mut [T],
-    neg_z: &mut [T],
 ) {
     #[inline(always)]
-    fn run<T: Real>(x: &[T], z: &mut [T], neg_z: &mut [T], f: impl Fn(usize, T) -> T) {
-        for (i, ((o, n), &v)) in z.iter_mut().zip(neg_z.iter_mut()).zip(x).enumerate() {
-            let r = f(i, v);
-            *o = r;
-            *n = -r;
+    fn run<T: Real>(x: &[T], z: &mut [T], f: impl Fn(usize, T) -> T) {
+        for (i, (o, &v)) in z.iter_mut().zip(x).enumerate() {
+            *o = f(i, v);
         }
     }
     match (layer, weight, bias) {
-        (true, Some(w), Some(b)) => run(x, z, neg_z, |i, v| (v - mean) * scale * w[i] + b[i]),
-        (true, Some(w), None) => run(x, z, neg_z, |i, v| (v - mean) * scale * w[i]),
-        (true, None, Some(b)) => run(x, z, neg_z, |i, v| (v - mean) * scale + b[i]),
-        (true, None, None) => run(x, z, neg_z, |_, v| (v - mean) * scale),
-        (false, Some(w), _) => run(x, z, neg_z, |i, v| v * scale * w[i]),
-        (false, None, _) => run(x, z, neg_z, |_, v| v * scale),
+        (true, Some(w), Some(b)) => run(x, z, |i, v| (v - mean) * scale * w[i] + b[i]),
+        (true, Some(w), None) => run(x, z, |i, v| (v - mean) * scale * w[i]),
+        (true, None, Some(b)) => run(x, z, |i, v| (v - mean) * scale + b[i]),
+        (true, None, None) => run(x, z, |_, v| (v - mean) * scale),
+        (false, Some(w), _) => run(x, z, |i, v| v * scale * w[i]),
+        (false, None, _) => run(x, z, |_, v| v * scale),
     }
 }
 
@@ -187,7 +184,7 @@ fn forward<T: Real>(
                 // the region `t * 2 * per .. (t + 1) * 2 * per` is inside `scratch`; regions of
                 // distinct tasks are disjoint and `scratch` is borrowed `&mut` for the call.
                 let region = unsafe { span_mut(s_ptr, t * 2 * per, 2 * per) };
-                let (z_buf, nz_buf) = region.split_at_mut(per);
+                let (z_buf, s_buf) = region.split_at_mut(per);
                 for r in t * rows_per_task..((t + 1) * rows_per_task).min(rows) {
                     let xr = &x[r * width..(r + 1) * width];
                     let (m, center, s) = prepare_row(layer, xr, eps);
@@ -207,7 +204,7 @@ fn forward<T: Real>(
                         // `at + n <= rows * width`; row `r` belongs to exactly one task.
                         let yc = unsafe { span_mut(y_ptr, at, n) };
                         let dc = d_ptr.map(|p| unsafe { span_mut(p, at, n) });
-                        let (z, nz) = (&mut z_buf[..n], &mut nz_buf[..n]);
+                        let (z, sig) = (&mut z_buf[..n], &mut s_buf[..n]);
                         fill_chunk(
                             layer,
                             center,
@@ -216,9 +213,8 @@ fn forward<T: Real>(
                             weight.map(|w| &w[lo..lo + n]),
                             bias.map(|b| &b[lo..lo + n]),
                             z,
-                            nz,
                         );
-                        activation::epilogue(true, z, nz, yc, dc);
+                        activation::epilogue(true, z, sig, yc, dc);
                         lo += n;
                     }
                 }

@@ -112,7 +112,7 @@ fn check_shape(
 /// Columns per block when a thread `budget` is available: the cache block, narrowed so the
 /// call has about `budget` blocks, but never below [`PAR_BLOCK_BYTES`] of a row (so a small
 /// `inner` stays one block and one task). Depends on the shape and budget only.
-fn block_for_budget(
+pub(crate) fn block_for_budget(
     inner: usize,
     axis_len: usize,
     outer: usize,

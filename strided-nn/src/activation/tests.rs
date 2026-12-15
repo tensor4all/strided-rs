@@ -146,3 +146,47 @@ dtype_tests!(
     silu_vjp_f64,
     sigmoid_vjp_f64
 );
+
+/// Special values (nn-ops-speed divergence 4): `sigmoid(-inf) = 0`, `sigmoid(+inf) = 1` with
+/// zero derivatives; `silu(-inf)` and `silu'(+-inf)` are `NaN`, as tenferro's composite
+/// `x * sigmoid(x)` and its AD give (`-inf * 0`, `inf * 0`). Exact.
+#[test]
+fn special_values() {
+    let x = [f64::NEG_INFINITY, f64::INFINITY, 0.0];
+    let (mut y, mut d) = ([0.0; 3], [0.0; 3]);
+    let mut scratch = vec![0.0; scratch_len(3, 1)];
+    sigmoid_forward_f64(&x, &mut y, Some(&mut d), &mut scratch, Exec::serial()).unwrap();
+    assert_eq!((y, d), ([0.0, 1.0, 0.5], [0.0, 0.0, 0.25]));
+    silu_forward_f64(&x, &mut y, Some(&mut d), &mut scratch, Exec::serial()).unwrap();
+    assert!(y[0].is_nan() && d[0].is_nan() && d[1].is_nan());
+    assert_eq!((y[1], y[2], d[2]), (f64::INFINITY, 0.0, 0.5));
+    let mut y2 = [0.0; 3];
+    silu_forward_f64(&x, &mut y2, None, &mut scratch, Exec::serial()).unwrap();
+    assert!(y2[0].is_nan());
+    assert_eq!(y2[1..], y[1..]);
+}
+
+/// Divergence 3: an `f64` `x` in `[-745, -708]` keeps the subnormal tail of
+/// `exp(x) / (1 + exp(x))` instead of flushing to zero, and the values are `elem-simd-math`'s
+/// (`silu` is `x * sigmoid(x)` bit for bit, with or without the cached derivative).
+#[test]
+fn subnormal_tail_and_elem_simd_math_values() {
+    let x = [-720.0f64, -740.0, -30.0, 3.5, 50.0];
+    let (mut y, mut d) = ([0.0; 5], [0.0; 5]);
+    let mut scratch = vec![0.0; scratch_len(5, 1)];
+    sigmoid_forward_f64(&x, &mut y, Some(&mut d), &mut scratch, Exec::serial()).unwrap();
+    assert!(y[0] > 0.0 && y[0] < f64::MIN_POSITIVE, "{}", y[0]);
+    assert!(y[1] > 0.0 && y[1] < f64::MIN_POSITIVE, "{}", y[1]);
+    let mut want = [core::mem::MaybeUninit::uninit(); 5];
+    elem_simd_math::f64::sigmoid(&x, &mut want).unwrap();
+    // SAFETY: `sigmoid` wrote every slot.
+    let want: Vec<f64> = want.iter().map(|v| unsafe { v.assume_init() }).collect();
+    assert_eq!(y.to_vec(), want);
+    let mut s = [0.0; 5];
+    silu_forward_f64(&x, &mut s, Some(&mut d), &mut scratch, Exec::serial()).unwrap();
+    let product: Vec<f64> = x.iter().zip(&want).map(|(a, b)| a * b).collect();
+    assert_eq!(s.to_vec(), product);
+    let mut s2 = [0.0; 5];
+    silu_forward_f64(&x, &mut s2, None, &mut scratch, Exec::serial()).unwrap();
+    assert_eq!(s2, s);
+}
