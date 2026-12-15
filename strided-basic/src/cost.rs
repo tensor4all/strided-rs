@@ -264,10 +264,20 @@ pub fn tree_width(exec: &Exec<'_>, class: KernelClass, elements: usize) -> NonZe
         return ONE;
     }
     let estimate = class.estimate(elements);
+    // Every candidate k >= 2 opens ceil(log2 k) >= 1 sections at a dispatch cost
+    // of at least the row minimum, so a failing one-section test at that lower
+    // bound rejects all of them (strided-rs#589). A passing answer proves
+    // nothing: the exhaustive search below stays the decision, with no
+    // monotonicity assumed.
+    if !exec.may_pay(estimate, 1) {
+        return ONE;
+    }
     let mut best = (ONE, estimate);
     for k in 2..=exec.budget().get() {
         let width = NonZeroUsize::new(k).unwrap_or(ONE);
         let sections = k.next_power_of_two().trailing_zeros();
+        #[cfg(test)]
+        tests::TREE_PAYS_CALLS.with(|c| c.set(c.get() + 1));
         if !exec.pays(estimate, sections, width) {
             continue;
         }
