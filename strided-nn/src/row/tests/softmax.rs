@@ -1,0 +1,691 @@
+use super::*;
+
+const PLAIN: SoftmaxRow = SoftmaxRow { log: false };
+const LOG: SoftmaxRow = SoftmaxRow { log: true };
+
+fn fwd<T: F>(
+    spec: SoftmaxRow,
+    s: AxisShape,
+    x: &[T],
+    mask: Option<MaskRef<'_>>,
+    exec: Exec<'_>,
+    budget: usize,
+) -> Vec<T> {
+    let mut y = uninit::<T>(x.len());
+    let mut scratch = uninit::<T>(softmax_row_scratch_len::<T>(
+        spec,
+        s,
+        SoftmaxEntry::Forward,
+        budget,
+    ));
+    softmax_row_forward(spec, s, x, mask, &mut y, &mut scratch, exec).unwrap();
+    // SAFETY: the forward writes every element.
+    unsafe { assume(&y) }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vjp<T: F>(
+    spec: SoftmaxRow,
+    s: AxisShape,
+    y: &[T],
+    mask: Option<MaskRef<'_>>,
+    dy: &[T],
+    exec: Exec<'_>,
+    budget: usize,
+) -> Vec<T> {
+    let mut dx = uninit::<T>(y.len());
+    let mut scratch = uninit::<T>(softmax_row_scratch_len::<T>(
+        spec,
+        s,
+        SoftmaxEntry::Vjp,
+        budget,
+    ));
+    softmax_row_vjp(spec, s, y, mask, dy, &mut dx, &mut scratch, exec).unwrap();
+    // SAFETY: the VJP writes every element.
+    unsafe { assume(&dx) }
+}
+
+fn fwd1(spec: SoftmaxRow, s: AxisShape, x: &[f64], mask: Option<MaskRef<'_>>) -> Vec<f64> {
+    fwd(spec, s, x, mask, Exec::serial(), 1)
+}
+
+fn ln(v: f64) -> f64 {
+    let mut o = [MaybeUninit::uninit()];
+    elem_simd_math::f64::log(&[v], &mut o).unwrap();
+    // SAFETY: `log` wrote the slot.
+    unsafe { o[0].assume_init() }
+}
+
+/// Naive reference along the axis, in `f64`, with the module's numerics.
+fn reference(
+    spec: SoftmaxRow,
+    s: AxisShape,
+    x: &[f64],
+    keep: impl Fn(usize, usize, usize) -> bool,
+) -> Vec<f64> {
+    let mut y = vec![0.0; x.len()];
+    for o in 0..s.outer {
+        for i in 0..s.inner {
+            let xm = |j: usize| {
+                if keep(i, j, o) {
+                    x[idx(s, i, j, o)]
+                } else {
+                    f64::NEG_INFINITY
+                }
+            };
+            let mut m = f64::NEG_INFINITY;
+            for j in 0..s.axis_len {
+                let v = xm(j);
+                m = if m > v || m.is_nan() { m } else { v };
+            }
+            let m = if m.is_nan() { m } else { m.max(f64::MIN) };
+            let sum: f64 = (0..s.axis_len).map(|j| (xm(j) - m).exp()).sum();
+            let sum = if sum.is_nan() {
+                sum
+            } else {
+                sum.max(f64::MIN_POSITIVE)
+            };
+            for j in 0..s.axis_len {
+                let sj = xm(j) - m;
+                y[idx(s, i, j, o)] = if spec.log {
+                    sj - sum.ln()
+                } else {
+                    sj.exp() / sum
+                };
+            }
+        }
+    }
+    y
+}
+
+fn reference_vjp(
+    spec: SoftmaxRow,
+    s: AxisShape,
+    y: &[f64],
+    dy: &[f64],
+    keep: impl Fn(usize, usize, usize) -> bool,
+) -> Vec<f64> {
+    let mut dx = vec![0.0; y.len()];
+    for o in 0..s.outer {
+        for i in 0..s.inner {
+            let at = |j| idx(s, i, j, o);
+            let acc: f64 = (0..s.axis_len)
+                .filter(|&j| keep(i, j, o))
+                .map(|j| {
+                    if spec.log {
+                        dy[at(j)]
+                    } else {
+                        y[at(j)] * dy[at(j)]
+                    }
+                })
+                .sum();
+            for j in 0..s.axis_len {
+                dx[at(j)] = match (keep(i, j, o), spec.log) {
+                    (false, _) => 0.0,
+                    (true, true) => dy[at(j)] - y[at(j)].exp() * acc,
+                    (true, false) => y[at(j)] * (dy[at(j)] - acc),
+                };
+            }
+        }
+    }
+    dx
+}
+
+// ------------------------------------------------------------------- exact values
+
+/// Rows whose kept entries are all equal: every shifted value is `0`, `exp(0) = 1`, the sum is
+/// the kept count `k`, so `y = 1 / k` and `log y = -log(k)` exactly; `-inf` entries give `0` /
+/// `-inf` exactly.
+#[test]
+fn exact_equal_rows_contiguous() {
+    let s = shape(1, 4, 3);
+    let x = [
+        2.0,
+        2.0,
+        2.0,
+        2.0,
+        -7.5,
+        f64::NEG_INFINITY,
+        -7.5,
+        -7.5,
+        1e300,
+        1e300,
+        f64::NEG_INFINITY,
+        f64::NEG_INFINITY,
+    ];
+    let y = fwd1(PLAIN, s, &x, None);
+    let t = 1.0 / 3.0;
+    assert_eq!(
+        y,
+        [0.25, 0.25, 0.25, 0.25, t, 0.0, t, t, 0.5, 0.5, 0.0, 0.0]
+    );
+    let y = fwd1(LOG, s, &x, None);
+    let (l4, l3, l2) = (-ln(4.0), -ln(3.0), -ln(2.0));
+    let ni = f64::NEG_INFINITY;
+    assert_eq!(y, [l4, l4, l4, l4, l3, ni, l3, l3, l2, l2, ni, ni]);
+}
+
+/// The same tensor `[2, 3, 2]` reduced over each of its three axes; `x` depends only on the
+/// indices that are not reduced, so every row is constant and `y = 1 / axis_len` exactly.
+#[test]
+fn exact_any_axis() {
+    let dims = [2usize, 3, 2];
+    for axis in 0..3 {
+        let inner: usize = dims[..axis].iter().product();
+        let outer: usize = dims[axis + 1..].iter().product();
+        let s = shape(inner, dims[axis], outer);
+        let mut x = vec![0.0; 12];
+        for o in 0..outer {
+            for i in 0..inner {
+                for j in 0..dims[axis] {
+                    x[idx(s, i, j, o)] = (i + 10 * o) as f64 - 4.0;
+                }
+            }
+        }
+        let want = 1.0 / dims[axis] as f64;
+        assert!(
+            fwd1(PLAIN, s, &x, None).iter().all(|&v| v == want),
+            "axis {axis}"
+        );
+        let want = -ln(dims[axis] as f64);
+        assert!(
+            fwd1(LOG, s, &x, None).iter().all(|&v| v == want),
+            "axis {axis}"
+        );
+    }
+}
+
+/// Masked entries are `0` / `-inf` whatever `x` holds there (`NaN`, `+inf`), a fully masked row
+/// is `0` / `-inf`, and the kept entries follow `1 / k`. Checked on a contiguous and a tiled
+/// layout of the same rows.
+#[test]
+fn exact_masked_contiguous_and_tiled() {
+    let ni = f64::NEG_INFINITY;
+    // Three rows of four: row 0 keeps two, row 1 keeps none, row 2 keeps three.
+    let rows = [
+        [1.0, f64::NAN, 1.0, f64::INFINITY],
+        [f64::NAN, 3.0, 4.0, 5.0],
+        [0.5, 0.5, 9.0, 0.5],
+    ];
+    let keep = [[1u8, 0, 1, 0], [0, 0, 0, 0], [1, 1, 0, 1]];
+    let t = 1.0 / 3.0;
+    let want = [[0.5, 0.0, 0.5, 0.0], [0.0; 4], [t, t, 0.0, t]];
+    let (l2, l3) = (-ln(2.0), -ln(3.0));
+    let want_log = [[l2, ni, l2, ni], [ni; 4], [l3, l3, ni, l3]];
+    // Contiguous: rows along `j` with `o` the row.
+    let s = shape(1, 4, 3);
+    let x: Vec<f64> = rows.iter().flatten().copied().collect();
+    let data: Vec<u8> = keep.iter().flatten().copied().collect();
+    let m = MaskRef {
+        data: &data,
+        inner: Map::Linear(0),
+        axis_stride: 1,
+        outer: Map::Linear(4),
+    };
+    assert_eq!(
+        fwd1(PLAIN, s, &x, Some(m)),
+        want.iter().flatten().copied().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        fwd1(LOG, s, &x, Some(m)),
+        want_log.iter().flatten().copied().collect::<Vec<_>>()
+    );
+    // Tiled: the same rows as columns `i` of `[3, 4, 1]`, the mask stored row-major (a
+    // transposed, non-contiguous mask layout).
+    let s = shape(3, 4, 1);
+    let mut xt = vec![0.0; 12];
+    for (i, row) in rows.iter().enumerate() {
+        for (j, &v) in row.iter().enumerate() {
+            xt[idx(s, i, j, 0)] = v;
+        }
+    }
+    let m = MaskRef {
+        data: &data,
+        inner: Map::Linear(4),
+        axis_stride: 1,
+        outer: Map::Linear(0),
+    };
+    let pick = |w: &[[f64; 4]; 3]| {
+        let mut v = vec![0.0; 12];
+        for (i, row) in w.iter().enumerate() {
+            for (j, &e) in row.iter().enumerate() {
+                v[idx(s, i, j, 0)] = e;
+            }
+        }
+        v
+    };
+    assert_eq!(fwd1(PLAIN, s, &xt, Some(m)), pick(&want));
+    assert_eq!(fwd1(LOG, s, &xt, Some(m)), pick(&want_log));
+}
+
+/// Broadcast masks: a per-row flag (`axis_stride = 0`) and an outer group given by a table.
+#[test]
+fn exact_broadcast_masks() {
+    // [inner 2, axis 3, outer 2]; the flag is indexed by (i, o) only.
+    let s = shape(2, 3, 2);
+    let x = vec![1.0; 12];
+    let flags = [1u8, 0, 0, 1]; // (i, o) at i + 2 * o
+    let m = MaskRef {
+        data: &flags,
+        inner: Map::Linear(1),
+        axis_stride: 0,
+        outer: Map::Linear(2),
+    };
+    let y = fwd1(PLAIN, s, &x, Some(m));
+    let t = 1.0 / 3.0;
+    for o in 0..2 {
+        for i in 0..2 {
+            let want = if flags[i + 2 * o] != 0 { t } else { 0.0 };
+            for j in 0..3 {
+                assert_eq!(y[idx(s, i, j, o)], want);
+            }
+        }
+    }
+    // A mask of shape [axis 3] shared by every row, reached through a table for `o`.
+    let row = [1u8, 0, 1];
+    let table = [0usize, 0];
+    let m = MaskRef {
+        data: &row,
+        inner: Map::Linear(0),
+        axis_stride: 1,
+        outer: Map::Table(&table),
+    };
+    let y = fwd1(PLAIN, s, &x, Some(m));
+    for o in 0..2 {
+        for i in 0..2 {
+            let got: Vec<f64> = (0..3).map(|j| y[idx(s, i, j, o)]).collect();
+            assert_eq!(got, [0.5, 0.0, 0.5]);
+        }
+    }
+    // The same through the contiguous schedule, with a table for `o`.
+    let s = shape(1, 3, 2);
+    let y = fwd1(LOG, s, &x[..6], Some(m));
+    let l2 = -ln(2.0);
+    assert_eq!(y, [l2, f64::NEG_INFINITY, l2, l2, f64::NEG_INFINITY, l2]);
+}
+
+/// A participating `NaN` or `+inf` makes the row `NaN`; an unmasked all-`-inf` row is `0` /
+/// `-inf`.
+#[test]
+fn special_values() {
+    let ni = f64::NEG_INFINITY;
+    for s in [shape(1, 3, 3), shape(3, 3, 1)] {
+        let rows = [
+            [1.0, f64::NAN, 2.0],
+            [1.0, f64::INFINITY, 2.0],
+            [ni, ni, ni],
+        ];
+        let mut x = vec![0.0; 9];
+        for (r, row) in rows.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                let (i, o) = if s.inner == 1 { (0, r) } else { (r, 0) };
+                x[idx(s, i, j, o)] = v;
+            }
+        }
+        for spec in [PLAIN, LOG] {
+            let y = fwd1(spec, s, &x, None);
+            for r in 0..3 {
+                for j in 0..3 {
+                    let (i, o) = if s.inner == 1 { (0, r) } else { (r, 0) };
+                    let v = y[idx(s, i, j, o)];
+                    match r {
+                        0 | 1 => assert!(v.is_nan(), "{s:?} {spec:?} row {r}"),
+                        _ => assert_eq!(v, if spec.log { ni } else { 0.0 }),
+                    }
+                }
+            }
+        }
+    }
+}
+
+// ----------------------------------------------------------- general values (tolerance)
+
+/// Random rows against the `f64` reference: contiguous short rows, long rows (above
+/// `ROW_CHUNK_BYTES`, so chunked), tiled rows, with and without a random mask. Tolerance:
+/// `exp`/`log` are 1-ULP kernels and the summation order differs from the reference.
+fn random_case<T: F>(tol: f64) {
+    let long = chunk_elems::<T>() + 37;
+    for s in [
+        shape(1, 7, 5),
+        shape(1, 64, 3),
+        shape(1, long, 2),
+        shape(5, 9, 3),
+        shape(37, 4, 2),
+        shape(3, long, 1),
+    ] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, n as u64, 8.0));
+        let xr: Vec<f64> = x.iter().map(|v| v.to()).collect();
+        let bits: Vec<u8> = rand(n, 7, 1.0)
+            .iter()
+            .map(|&v| u8::from(v > -0.4))
+            .collect();
+        let full = MaskRef {
+            data: &bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        for spec in [PLAIN, LOG] {
+            for mask in [None, Some(full)] {
+                let keep = |i, j, o| mask.is_none() || bits[idx(s, i, j, o)] != 0;
+                let want = reference(spec, s, &xr, keep);
+                let got: Vec<f64> = fwd(spec, s, &x, mask, Exec::serial(), 1)
+                    .iter()
+                    .map(|v| v.to())
+                    .collect();
+                close(&got, &want, tol);
+                // VJP from the kernel's own output.
+                let y = conv::<T>(&got);
+                let yr: Vec<f64> = y.iter().map(|v| v.to()).collect();
+                let dy = conv::<T>(&rand(n, 3, 1.0));
+                let dyr: Vec<f64> = dy.iter().map(|v| v.to()).collect();
+                let want = reference_vjp(spec, s, &yr, &dyr, keep);
+                let got: Vec<f64> = vjp(spec, s, &y, mask, &dy, Exec::serial(), 1)
+                    .iter()
+                    .map(|v| v.to())
+                    .collect();
+                // The VJP sums up to `axis_len` terms of magnitude about one.
+                close(&got, &want, tol * (s.axis_len as f64).sqrt().max(1.0) * 4.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn random_against_reference_f64() {
+    random_case::<f64>(1e-13);
+}
+
+#[test]
+fn random_against_reference_f32() {
+    random_case::<f32>(2e-5);
+}
+
+/// The family agrees with the existing `softmax_axis` entries (same numerics, possibly a
+/// different summation order on the contiguous axis).
+#[test]
+fn agrees_with_softmax_axis() {
+    for s in [shape(1, 33, 4), shape(6, 17, 3)] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = rand(n, 11, 5.0);
+        let mut old = uninit::<f64>(n);
+        let mut scratch = vec![0.0; crate::softmax_axis_scratch_len::<f64>(s, 1)];
+        crate::softmax_axis_f64(s, &x, &mut old, &mut scratch, Exec::serial()).unwrap();
+        // SAFETY: the forward writes every element.
+        let old = unsafe { assume(&old) };
+        let new = fwd1(PLAIN, s, &x, None);
+        if s.inner > 1 {
+            // The tiled path sums in source order, as `softmax_axis` does: bit-identical.
+            assert_eq!(new, old);
+        } else {
+            close(&new, &old, 1e-15);
+        }
+    }
+}
+
+// ------------------------------------------------------------------------------ VJP
+
+/// `y = [0.5, 0.5]`, `dy = [1, 3]`: `dot = 2`, `dx = [-0.5, 0.5]`. Log: `y = [0, -inf]`,
+/// `dy = [1, 2]`: `sum = 3`, `dx = [1 - 3, 2 - 0] = [-2, 2]`. All steps exact.
+#[test]
+fn exact_vjp() {
+    for s in [shape(1, 2, 1), shape(2, 2, 1)] {
+        let lay = |a: [f64; 2]| -> Vec<f64> {
+            if s.inner == 1 {
+                a.to_vec()
+            } else {
+                // Two identical columns of the tiled layout.
+                vec![a[0], a[0], a[1], a[1]]
+            }
+        };
+        let got = vjp(
+            PLAIN,
+            s,
+            &lay([0.5, 0.5]),
+            None,
+            &lay([1.0, 3.0]),
+            Exec::serial(),
+            1,
+        );
+        assert_eq!(got, lay([-0.5, 0.5]));
+        let got = vjp(
+            LOG,
+            s,
+            &lay([0.0, f64::NEG_INFINITY]),
+            None,
+            &lay([1.0, 2.0]),
+            Exec::serial(),
+            1,
+        );
+        assert_eq!(got, lay([-2.0, 2.0]));
+    }
+}
+
+/// Masked VJP (D2e option (a)): sums over kept entries only, an exact `0` at masked entries
+/// even when `dy` (or `y`) holds `NaN` / `Inf` there; a fully masked row gives zeros.
+#[test]
+fn exact_masked_vjp() {
+    for tiled in [false, true] {
+        let s = if tiled {
+            shape(2, 3, 1)
+        } else {
+            shape(1, 3, 2)
+        };
+        // Row a: y = [0.5, 0.5, *], kept [1, 1, 0]; row b: fully masked.
+        let mut y = vec![0.0; 6];
+        let mut ylog = vec![0.0; 6];
+        let mut dy = vec![0.0; 6];
+        let mut data = vec![0u8; 6];
+        let at = |r: usize, j: usize| {
+            if tiled {
+                idx(s, r, j, 0)
+            } else {
+                idx(s, 0, j, r)
+            }
+        };
+        for (j, (&v, (&vl, (&g, &k)))) in [0.5, 0.5, f64::NAN]
+            .iter()
+            .zip(
+                [0.0, f64::NEG_INFINITY, f64::NAN]
+                    .iter()
+                    .zip([1.0, 3.0, f64::INFINITY].iter().zip([1u8, 1, 0].iter())),
+            )
+            .enumerate()
+        {
+            y[at(0, j)] = v;
+            ylog[at(0, j)] = vl;
+            dy[at(0, j)] = g;
+            data[at(0, j)] = k;
+            y[at(1, j)] = f64::NAN;
+            ylog[at(1, j)] = f64::NAN;
+            dy[at(1, j)] = f64::NAN;
+        }
+        let m = MaskRef {
+            data: &data,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(3),
+        };
+        let dx = vjp(PLAIN, s, &y, Some(m), &dy, Exec::serial(), 1);
+        let dxl = vjp(LOG, s, &ylog, Some(m), &dy, Exec::serial(), 1);
+        let row = |d: &[f64], r: usize| (0..3).map(|j| d[at(r, j)]).collect::<Vec<_>>();
+        assert_eq!(row(&dx, 0), [-0.5, 0.5, 0.0]);
+        assert_eq!(row(&dxl, 0), [-3.0, 3.0, 0.0]);
+        assert_eq!(row(&dx, 1), [0.0; 3]);
+        assert_eq!(row(&dxl, 1), [0.0; 3]);
+    }
+}
+
+/// An unmasked all-`-inf` softmax row: `y = 0`, so `dx = 0` exactly for any finite `dy` (the
+/// D2c case).
+#[test]
+fn all_neg_inf_row_vjp_is_zero() {
+    let s = shape(1, 3, 1);
+    let y = fwd1(PLAIN, s, &[f64::NEG_INFINITY; 3], None);
+    assert_eq!(y, [0.0; 3]);
+    let dx = vjp(PLAIN, s, &y, None, &[1e300, -5.0, 7.0], Exec::serial(), 1);
+    assert_eq!(dx, [0.0; 3]);
+}
+
+// ----------------------------------------------------------------------- threading
+
+/// Results are bitwise identical at one and four threads, on every schedule, and the scratch
+/// regions are reused across the units of a task.
+fn thread_invariance<T: F>() {
+    let long = chunk_elems::<T>() * 2 + 3;
+    for s in [
+        shape(1, 5, 4000),
+        shape(1, long, 6),
+        shape(40, 300, 3),
+        shape(1000, 3, 7),
+    ] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, 5, 6.0));
+        let dy = conv::<T>(&rand(n, 9, 1.0));
+        let bits: Vec<u8> = (0..n).map(|k| u8::from(k % 7 != 3)).collect();
+        let m = MaskRef {
+            data: &bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        for spec in [PLAIN, LOG] {
+            for mask in [None, Some(m)] {
+                let mut outs = vec![];
+                both_execs(|exec, budget| outs.push(fwd(spec, s, &x, mask, exec, budget)));
+                assert_eq!(outs[0], outs[1], "{s:?} {spec:?}");
+                let mut grads = vec![];
+                both_execs(|exec, budget| {
+                    grads.push(vjp(spec, s, &outs[0], mask, &dy, exec, budget))
+                });
+                assert_eq!(grads[0], grads[1], "{s:?} {spec:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn thread_invariance_f32() {
+    thread_invariance::<f32>();
+}
+
+#[test]
+fn thread_invariance_f64() {
+    thread_invariance::<f64>();
+}
+
+/// Scratch for one task only: a four-thread token runs one task over every unit, reusing the
+/// region, with the same result.
+#[test]
+fn one_region_caps_the_fan_out() {
+    let s = shape(64, 50, 8);
+    let n = s.inner * s.axis_len * s.outer;
+    let x = rand(n, 1, 3.0);
+    let want = fwd1(LOG, s, &x, None);
+    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let exec = Exec::new(&pool, 4).unwrap();
+    let full = softmax_row_scratch_len::<f64>(LOG, s, SoftmaxEntry::Forward, 4);
+    let units = Schedule::tiled::<f64>(s, 4).units;
+    let one = full / units.min(4);
+    let mut scratch = uninit::<f64>(one);
+    let mut y = uninit::<f64>(n);
+    softmax_row_forward(LOG, s, &x, None, &mut y, &mut scratch, exec).unwrap();
+    // SAFETY: the forward writes every element.
+    assert_eq!(unsafe { assume(&y) }, want);
+}
+
+// -------------------------------------------------------------------------- errors
+
+#[test]
+fn errors_and_empty_calls() {
+    let s = shape(2, 3, 1);
+    let x = [0.0; 6];
+    let mut y = uninit::<f64>(6);
+    let mut scratch = uninit::<f64>(64);
+    let ex = Exec::serial;
+    assert_eq!(
+        softmax_row_forward(PLAIN, s, &x[..5], None, &mut y, &mut scratch, ex()),
+        Err(SoftmaxError::ShapeMismatch {
+            expected: 6,
+            got: 5
+        })
+    );
+    assert_eq!(
+        softmax_row_forward(PLAIN, s, &x, None, &mut y[..4], &mut scratch, ex()),
+        Err(SoftmaxError::LengthMismatch {
+            input: 6,
+            output: 4
+        })
+    );
+    assert_eq!(
+        softmax_row_forward(PLAIN, s, &x, None, &mut y, &mut scratch[..2], ex()),
+        Err(SoftmaxError::ScratchTooSmall { need: 6, got: 2 })
+    );
+    let short = [1u8; 5];
+    let m = MaskRef {
+        data: &short,
+        inner: Map::Linear(1),
+        axis_stride: 2,
+        outer: Map::Linear(0),
+    };
+    assert_eq!(
+        softmax_row_forward(PLAIN, s, &x, Some(m), &mut y, &mut scratch, ex()),
+        Err(SoftmaxError::ShapeMismatch {
+            expected: 6,
+            got: 5
+        })
+    );
+    let table = [0usize; 3];
+    let m = MaskRef {
+        data: &short,
+        inner: Map::Table(&table),
+        axis_stride: 0,
+        outer: Map::Linear(0),
+    };
+    assert_eq!(
+        softmax_row_forward(PLAIN, s, &x, Some(m), &mut y, &mut scratch, ex()),
+        Err(SoftmaxError::ShapeMismatch {
+            expected: 2,
+            got: 3
+        })
+    );
+    assert_eq!(
+        softmax_row_vjp(PLAIN, s, &x, None, &x[..1], &mut y, &mut scratch, ex()),
+        Err(SoftmaxError::ShapeMismatch {
+            expected: 6,
+            got: 1
+        })
+    );
+    let huge = shape(usize::MAX, 2, 1);
+    assert!(matches!(
+        softmax_row_forward(PLAIN, huge, &x, None, &mut y, &mut scratch, ex()),
+        Err(SoftmaxError::SizeOverflow { .. })
+    ));
+    assert_eq!(
+        softmax_row_scratch_len::<f64>(PLAIN, huge, SoftmaxEntry::Forward, 1),
+        0
+    );
+    // Zero-element calls are `Ok` no-ops, a mask is not inspected then.
+    for z in [shape(2, 0, 3), shape(0, 3, 1), shape(1, 4, 0)] {
+        let m = MaskRef {
+            data: &[],
+            inner: Map::Linear(1),
+            axis_stride: 1,
+            outer: Map::Linear(1),
+        };
+        assert_eq!(
+            softmax_row_scratch_len::<f64>(LOG, z, SoftmaxEntry::Forward, 4),
+            0
+        );
+        let e: [f64; 0] = [];
+        assert_eq!(
+            softmax_row_forward(LOG, z, &e, Some(m), &mut [], &mut [], ex()),
+            Ok(())
+        );
+        assert_eq!(
+            softmax_row_vjp(LOG, z, &e, Some(m), &e, &mut [], &mut [], ex()),
+            Ok(())
+        );
+    }
+}

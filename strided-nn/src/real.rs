@@ -1,4 +1,4 @@
-//! Private float abstraction and fixed-order lane reductions shared by the row kernels.
+//! Crate-private float abstraction (public only so the sealed `row::RowFloat` can name it) and fixed-order lane reductions shared by the row kernels.
 //!
 //! Every reduction uses eight independent accumulators combined in a fixed tree, so a
 //! sum has one order regardless of the ISA level, the token, or the thread count.
@@ -6,7 +6,7 @@
 use core::mem::MaybeUninit;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
-pub(crate) trait Real:
+pub trait Real:
     Copy
     + Send
     + Sync
@@ -16,13 +16,32 @@ pub(crate) trait Real:
     + Div<Output = Self>
     + Neg<Output = Self>
     + AddAssign
+    + PartialOrd
+    + core::fmt::Debug
+    + 'static
 {
     const ZERO: Self;
     const ONE: Self;
+    const NEG_INFINITY: Self;
+    /// The lowest finite value (`MIN`).
+    const LOWEST: Self;
+    /// The smallest positive normal value.
+    const MIN_POSITIVE: Self;
+    const NAN: Self;
+    fn is_nan(self) -> bool;
     fn from_usize(n: usize) -> Self;
     fn sqrt(self) -> Self;
     /// Vectorized `exp(src)` into `dst`, or `false` when the slice lengths differ.
     fn exp_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
+    /// Vectorized logistic `sigmoid(src)` into `dst` (`elem-simd-math`), or `false` on a
+    /// length mismatch.
+    fn sigmoid_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
+    /// Vectorized `silu(src) = src * sigmoid(src)` into `dst` (`elem-simd-math`), or `false`
+    /// on a length mismatch.
+    fn silu_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
+    /// Vectorized natural `log(src)` into `dst` (`elem-simd-math`), or `false` on a length
+    /// mismatch.
+    fn log_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
 }
 
 macro_rules! real {
@@ -30,6 +49,14 @@ macro_rules! real {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
+            const NEG_INFINITY: Self = $t::NEG_INFINITY;
+            const LOWEST: Self = $t::MIN;
+            const MIN_POSITIVE: Self = $t::MIN_POSITIVE;
+            const NAN: Self = $t::NAN;
+            #[inline(always)]
+            fn is_nan(self) -> bool {
+                $t::is_nan(self)
+            }
             #[inline(always)]
             fn from_usize(n: usize) -> Self {
                 n as $t
@@ -40,6 +67,15 @@ macro_rules! real {
             }
             fn exp_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool {
                 elem_simd_math::$t::exp(src, dst).is_ok()
+            }
+            fn sigmoid_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool {
+                elem_simd_math::$t::sigmoid(src, dst).is_ok()
+            }
+            fn silu_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool {
+                elem_simd_math::$t::silu(src, dst).is_ok()
+            }
+            fn log_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool {
+                elem_simd_math::$t::log(src, dst).is_ok()
             }
         }
     };

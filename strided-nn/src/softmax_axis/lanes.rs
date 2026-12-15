@@ -14,7 +14,6 @@ use crate::error::SoftmaxError;
 use crate::real::Real;
 
 pub(crate) trait Lanes: Real {
-    const NEG_INFINITY: Self;
     fn softmax_axis0(
         axis_len: usize,
         input: &[Self],
@@ -57,7 +56,6 @@ macro_rules! lanes {
     ($t:ident, $axis0:path, $as:ident, $as_mut:ident, $splat:ident, $max:ident, $add:ident,
      $sub:ident, $mul:ident, $div:ident, $reduce:ident) => {
         impl Lanes for $t {
-            const NEG_INFINITY: Self = $t::NEG_INFINITY;
             fn softmax_axis0(
                 axis_len: usize,
                 input: &[Self],

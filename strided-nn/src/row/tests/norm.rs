@@ -1,0 +1,581 @@
+use super::*;
+use crate::real::Real;
+
+const LN: NormRow = NormRow { center: true };
+const RMS: NormRow = NormRow { center: false };
+
+struct Fwd<T> {
+    y: Vec<T>,
+    mean: Vec<T>,
+    inv: Vec<T>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fwd<T: F>(
+    spec: NormRow,
+    s: AxisShape,
+    eps: T,
+    x: &[T],
+    w: Option<&[T]>,
+    b: Option<&[T]>,
+    exec: Exec<'_>,
+    budget: usize,
+) -> Fwd<T> {
+    let rows = s.inner * s.outer;
+    let mut y = uninit::<T>(x.len());
+    let (mut mean, mut inv) = (vec![T::f(-1.0); rows], vec![T::f(-1.0); rows]);
+    let mut scratch = uninit::<T>(norm_row_scratch_len::<T>(
+        spec,
+        s,
+        NormEntry::Forward,
+        budget,
+    ));
+    let stats = NormStats {
+        mean: Some(&mut mean),
+        inv: &mut inv,
+    };
+    norm_row_forward(
+        spec,
+        s,
+        eps,
+        x,
+        w,
+        b,
+        &mut y,
+        Some(stats),
+        &mut scratch,
+        exec,
+    )
+    .unwrap();
+    // SAFETY: the forward writes every element.
+    Fwd {
+        y: unsafe { assume(&y) },
+        mean,
+        inv,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn vjp_in<T: F>(
+    spec: NormRow,
+    s: AxisShape,
+    x: &[T],
+    f: &Fwd<T>,
+    w: Option<&[T]>,
+    dy: &[T],
+    exec: Exec<'_>,
+    budget: usize,
+) -> Vec<T> {
+    let mut dx = uninit::<T>(x.len());
+    let mut scratch = uninit::<T>(norm_row_scratch_len::<T>(
+        spec,
+        s,
+        NormEntry::VjpInput,
+        budget,
+    ));
+    let stats = NormStatsRef {
+        mean: Some(&f.mean),
+        inv: &f.inv,
+    };
+    norm_row_vjp_input(spec, s, x, stats, w, dy, &mut dx, &mut scratch, exec).unwrap();
+    // SAFETY: the VJP writes every element.
+    unsafe { assume(&dx) }
+}
+
+fn vjp_par<T: F>(
+    spec: NormRow,
+    s: AxisShape,
+    x: &[T],
+    f: &Fwd<T>,
+    dy: &[T],
+    exec: Exec<'_>,
+) -> (Vec<T>, Vec<T>) {
+    let (mut dw, mut db) = (vec![T::f(9.0); s.axis_len], vec![T::f(9.0); s.axis_len]);
+    let mut scratch = uninit::<T>(norm_row_scratch_len::<T>(spec, s, NormEntry::VjpParams, 1));
+    let stats = NormStatsRef {
+        mean: Some(&f.mean),
+        inv: &f.inv,
+    };
+    norm_row_vjp_params(
+        spec,
+        s,
+        x,
+        stats,
+        dy,
+        Some(&mut dw),
+        Some(&mut db),
+        &mut scratch,
+        exec,
+    )
+    .unwrap();
+    (dw, db)
+}
+
+/// Naive `f64` reference: `(y, mean, inv, dx, dw, db)`.
+#[allow(clippy::type_complexity)]
+fn reference(
+    spec: NormRow,
+    s: AxisShape,
+    eps: f64,
+    x: &[f64],
+    w: Option<&[f64]>,
+    b: Option<&[f64]>,
+    dy: &[f64],
+) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = s.axis_len;
+    let mut y = vec![0.0; x.len()];
+    let mut dx = vec![0.0; x.len()];
+    let (mut means, mut invs) = (vec![], vec![]);
+    let (mut dw, mut db) = (vec![0.0; n], vec![0.0; n]);
+    for o in 0..s.outer {
+        for i in 0..s.inner {
+            let at = |j| idx(s, i, j, o);
+            let xs: Vec<f64> = (0..n).map(|j| x[at(j)]).collect();
+            let mean = if spec.center {
+                xs.iter().sum::<f64>() / n as f64
+            } else {
+                0.0
+            };
+            let var = xs.iter().map(|v| (v - mean).powi(2)).sum::<f64>() / n as f64;
+            let inv = 1.0 / (var + eps).sqrt();
+            means.push(mean);
+            invs.push(inv);
+            let g: Vec<f64> = (0..n)
+                .map(|j| dy[at(j)] * w.map_or(1.0, |w| w[j]))
+                .collect();
+            let xh: Vec<f64> = xs.iter().map(|v| (v - mean) * inv).collect();
+            let mg = if spec.center {
+                g.iter().sum::<f64>() / n as f64
+            } else {
+                0.0
+            };
+            let mgx = g.iter().zip(&xh).map(|(a, b)| a * b).sum::<f64>() / n as f64;
+            for j in 0..n {
+                y[at(j)] = xh[j] * w.map_or(1.0, |w| w[j]) + b.map_or(0.0, |b| b[j]);
+                dx[at(j)] = inv * (g[j] - mg - xh[j] * mgx);
+                dw[j] += dy[at(j)] * xh[j];
+                db[j] += dy[at(j)];
+            }
+        }
+    }
+    // Statistics are stored at `r = i + inner * o`, the loop order above.
+    (y, means, invs, dx, dw, db)
+}
+
+fn to64<T: F>(v: &[T]) -> Vec<f64> {
+    v.iter().map(|x| x.to()).collect()
+}
+
+// ------------------------------------------------------------------- exact values
+
+/// `x = [1, 3, 1, 3]` has mean `2` and variance `1`; with `eps = 0`, `inv = 1` and `y = x - 2`;
+/// RMSNorm of `[2, 2, 2, 2]` has `inv = 1/2`. Affine with dyadic weights is exact too. Laid
+/// out contiguously and along a strided axis.
+#[test]
+fn exact_small_rows_any_axis() {
+    let w = [1.0, 2.0, 0.5, -1.0];
+    let b = [0.25, 0.0, -0.5, 1.0];
+    for tiled in [false, true] {
+        let s = if tiled {
+            shape(2, 4, 1)
+        } else {
+            shape(1, 4, 2)
+        };
+        let rows = [[1.0, 3.0, 1.0, 3.0], [2.0, 2.0, 2.0, 2.0]];
+        let mut x = vec![0.0; 8];
+        let at = |r: usize, j: usize| {
+            if tiled {
+                idx(s, r, j, 0)
+            } else {
+                idx(s, 0, j, r)
+            }
+        };
+        for (r, row) in rows.iter().enumerate() {
+            for (j, &v) in row.iter().enumerate() {
+                x[at(r, j)] = v;
+            }
+        }
+        let row = |v: &[f64], r: usize| (0..4).map(|j| v[at(r, j)]).collect::<Vec<_>>();
+        let f = fwd(LN, s, 0.0, &x, Some(&w), Some(&b), Exec::serial(), 1);
+        assert_eq!(row(&f.y, 0), [-0.75, 2.0, -1.0, 0.0]);
+        assert_eq!(f.mean, [2.0, 2.0]);
+        assert_eq!(f.inv[0], 1.0);
+        assert_eq!(f.inv[1], f64::INFINITY); // a constant row with eps = 0
+        let f = fwd(RMS, s, 0.0, &x, None, Some(&b), Exec::serial(), 1);
+        assert_eq!(row(&f.y, 1), [1.25, 1.0, 0.5, 2.0]); // x / 2 + b: RMSNorm with a bias
+        assert_eq!(f.inv[1], 0.5);
+    }
+}
+
+/// A long contiguous row (above `ROW_CHUNK_BYTES`, so reduced in chunks): alternating `1, 3`
+/// keeps every chunk partial and their sum exact, so the statistics and `y` equal the scalar
+/// expressions exactly. The tiled schedule of the same rows agrees bit for bit here.
+fn exact_long_row<T: F>() {
+    let n = chunk_elems::<T>() * 2 + 6;
+    let eps = T::f(0.25);
+    let x: Vec<T> = (0..n)
+        .map(|j| T::f(if j % 2 == 0 { 1.0 } else { 3.0 }))
+        .collect();
+    let f = fwd(LN, shape(1, n, 1), eps, &x, None, None, Exec::serial(), 1);
+    // The kernel's own expression: the variance is exactly one.
+    let inv = T::ONE / (T::ONE + eps).sqrt();
+    assert_eq!(f.mean, [T::f(2.0)]);
+    assert_eq!(f.inv, [inv]);
+    for (j, &v) in f.y.iter().enumerate() {
+        assert_eq!(v, T::f(if j % 2 == 0 { -1.0 } else { 1.0 }) * inv);
+    }
+    // Two identical rows as columns of a tiled layout.
+    let s = shape(2, n, 1);
+    let xt: Vec<T> = x.iter().flat_map(|&v| [v, v]).collect();
+    let ft = fwd(LN, s, eps, &xt, None, None, Exec::serial(), 1);
+    assert_eq!(ft.mean, [T::f(2.0); 2]);
+    assert_eq!(ft.inv, [inv; 2]);
+    let yt: Vec<T> = f.y.iter().flat_map(|&v| [v, v]).collect();
+    assert_eq!(ft.y, yt);
+}
+
+#[test]
+fn exact_long_row_f32() {
+    exact_long_row::<f32>();
+}
+
+#[test]
+fn exact_long_row_f64() {
+    exact_long_row::<f64>();
+}
+
+/// Input and parameter VJPs on exact data: `x = [1, 3, 1, 3]` (`xhat = [-1, 1, -1, 1]`,
+/// `inv = 1`), `dy = [1, 1, 3, 3]`: `mean(g) = 2`, `mean(g * xhat) = 0`, `dx = [-1, -1, 1, 1]`;
+/// over two identical rows `dweight = 2 * dy * xhat`, `dbias = 2 * dy`.
+#[test]
+fn exact_vjps() {
+    for s in [shape(1, 4, 2), shape(2, 4, 1)] {
+        let base = [1.0, 3.0, 1.0, 3.0];
+        let g = [1.0, 1.0, 3.0, 3.0];
+        let mut x = vec![0.0; 8];
+        let mut dy = vec![0.0; 8];
+        for r in 0..2 {
+            for j in 0..4 {
+                let k = if s.inner == 1 {
+                    idx(s, 0, j, r)
+                } else {
+                    idx(s, r, j, 0)
+                };
+                x[k] = base[j];
+                dy[k] = g[j];
+            }
+        }
+        let f = fwd(LN, s, 0.0, &x, None, None, Exec::serial(), 1);
+        let dx = vjp_in(LN, s, &x, &f, None, &dy, Exec::serial(), 1);
+        let want: Vec<f64> = (0..8)
+            .map(|k| if dy[k] == 1.0 { -1.0 } else { 1.0 })
+            .collect();
+        assert_eq!(dx, want);
+        let (dw, db) = vjp_par(LN, s, &x, &f, &dy, Exec::serial());
+        assert_eq!(dw, [-2.0, 2.0, -6.0, 6.0]);
+        assert_eq!(db, [2.0, 2.0, 6.0, 6.0]);
+    }
+}
+
+// ----------------------------------------------------------- general values (tolerance)
+
+/// Random data against the `f64` reference over contiguous, long and tiled rows, both norms,
+/// every affine variant. Tolerance: the reference sums in a different order and the f32
+/// kernel rounds in f32.
+fn random_case<T: F>(tol: f64) {
+    let long = chunk_elems::<T>() + 11;
+    for s in [
+        shape(1, 9, 5),
+        shape(1, long, 2),
+        shape(7, 13, 3),
+        shape(33, 4, 130),
+    ] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, 3, 2.0));
+        let dy = conv::<T>(&rand(n, 4, 1.0));
+        let w = conv::<T>(&rand(s.axis_len, 5, 1.5));
+        let b = conv::<T>(&rand(s.axis_len, 6, 1.0));
+        let eps = T::f(1e-3);
+        for spec in [LN, RMS] {
+            for (wo, bo) in [
+                (None, None),
+                (Some(&w[..]), None),
+                (None, Some(&b[..])),
+                (Some(&w[..]), Some(&b[..])),
+            ] {
+                let (ry, rm, ri, rdx, rdw, rdb) = reference(
+                    spec,
+                    s,
+                    eps.to(),
+                    &to64(&x),
+                    wo.map(to64).as_deref(),
+                    bo.map(to64).as_deref(),
+                    &to64(&dy),
+                );
+                let f = fwd(spec, s, eps, &x, wo, bo, Exec::serial(), 1);
+                close(&to64(&f.y), &ry, tol);
+                close(&to64(&f.inv), &ri, tol);
+                if spec.center {
+                    close(&to64(&f.mean), &rm, tol);
+                }
+                let dx = vjp_in(spec, s, &x, &f, wo, &dy, Exec::serial(), 1);
+                close(&to64(&dx), &rdx, tol * 10.0);
+                let (dw, db) = vjp_par(spec, s, &x, &f, &dy, Exec::serial());
+                let rows = (s.inner * s.outer) as f64;
+                close(&to64(&dw), &rdw, tol * rows.sqrt() * 4.0);
+                close(&to64(&db), &rdb, tol * rows.sqrt() * 4.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn random_against_reference_f64() {
+    random_case::<f64>(1e-12);
+}
+
+#[test]
+fn random_against_reference_f32() {
+    random_case::<f32>(5e-5);
+}
+
+/// Contiguous short rows are bit-identical to the existing `norm` entries (same lane order).
+#[test]
+fn contiguous_matches_norm_entries_bitwise() {
+    let (width, rows) = (37, 300);
+    let s = shape(1, width, rows);
+    let x = rand(width * rows, 8, 3.0);
+    let dy = rand(width * rows, 9, 1.0);
+    let w = rand(width, 10, 1.0);
+    let b = rand(width, 11, 1.0);
+    let eps = 1e-5;
+    let f = fwd(LN, s, eps, &x, Some(&w), Some(&b), Exec::serial(), 1);
+    let mut y = vec![0.0; x.len()];
+    let (mut m, mut iv) = (vec![0.0; rows], vec![0.0; rows]);
+    crate::norm::layer_norm_forward_f64(
+        width,
+        eps,
+        &x,
+        Some(&w),
+        Some(&b),
+        &mut y,
+        Some((&mut m, &mut iv)),
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!((&f.y, &f.mean, &f.inv), (&y, &m, &iv));
+    let dx = vjp_in(LN, s, &x, &f, Some(&w), &dy, Exec::serial(), 1);
+    let mut dx_old = vec![0.0; x.len()];
+    crate::norm::layer_norm_vjp_input_f64(
+        width,
+        &x,
+        &m,
+        &iv,
+        Some(&w),
+        &dy,
+        &mut dx_old,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(dx, dx_old);
+    let (dw, db) = vjp_par(LN, s, &x, &f, &dy, Exec::serial());
+    let (mut dw_old, mut db_old) = (vec![0.0; width], vec![0.0; width]);
+    let mut sc = vec![0.0; crate::norm::layer_norm_params_scratch_len(rows, width).unwrap()];
+    crate::norm::layer_norm_vjp_params_f64(
+        width,
+        &x,
+        &m,
+        &iv,
+        &dy,
+        Some(&mut dw_old),
+        Some(&mut db_old),
+        &mut sc,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!((dw, db), (dw_old, db_old));
+    // RMSNorm without bias.
+    let f = fwd(RMS, s, eps, &x, Some(&w), None, Exec::serial(), 1);
+    let mut iv = vec![0.0; rows];
+    crate::norm::rms_norm_forward_f64(
+        width,
+        eps,
+        &x,
+        Some(&w),
+        &mut y,
+        Some(&mut iv),
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!((&f.y, &f.inv), (&y, &iv));
+}
+
+// ----------------------------------------------------------------------- threading
+
+fn thread_invariance<T: F>() {
+    let long = chunk_elems::<T>() + 5;
+    for s in [
+        shape(1, 6, 5000),
+        shape(1, long, 5),
+        shape(50, 200, 3),
+        shape(3000, 2, 4),
+        shape(2, 8, 700),
+    ] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, 12, 2.0));
+        let dy = conv::<T>(&rand(n, 13, 1.0));
+        let w = conv::<T>(&rand(s.axis_len, 14, 1.0));
+        for spec in [LN, RMS] {
+            let mut r = vec![];
+            both_execs(|mut exec, budget| {
+                let f = fwd(
+                    spec,
+                    s,
+                    T::f(1e-4),
+                    &x,
+                    Some(&w),
+                    None,
+                    exec.reborrow(),
+                    budget,
+                );
+                let dx = vjp_in(spec, s, &x, &f, Some(&w), &dy, exec.reborrow(), budget);
+                let p = vjp_par(spec, s, &x, &f, &dy, exec);
+                r.push((f.y, f.mean, f.inv, dx, p));
+            });
+            assert!(r[0] == r[1], "{s:?} {spec:?}");
+        }
+    }
+}
+
+#[test]
+fn thread_invariance_f32() {
+    thread_invariance::<f32>();
+}
+
+#[test]
+fn thread_invariance_f64() {
+    thread_invariance::<f64>();
+}
+
+// -------------------------------------------------------------------------- errors
+
+#[test]
+fn errors_and_empty_calls() {
+    let s = shape(2, 3, 1);
+    let x = [0.5; 6];
+    let mut y = uninit::<f64>(6);
+    let mut sc = uninit::<f64>(64);
+    let ex = Exec::serial;
+    let lm = |name, expected, got| {
+        Err(NormError::LengthMismatch {
+            name,
+            expected,
+            got,
+        })
+    };
+    assert_eq!(
+        norm_row_forward(LN, s, 0.0, &x[..5], None, None, &mut y, None, &mut sc, ex()),
+        lm("x", 6, 5)
+    );
+    assert_eq!(
+        norm_row_forward(
+            LN,
+            s,
+            0.0,
+            &x,
+            Some(&[1.0]),
+            None,
+            &mut y,
+            None,
+            &mut sc,
+            ex()
+        ),
+        lm("weight", 3, 1)
+    );
+    let mut inv = [0.0; 1];
+    let st = NormStats {
+        mean: None,
+        inv: &mut inv,
+    };
+    assert_eq!(
+        norm_row_forward(LN, s, 0.0, &x, None, None, &mut y, Some(st), &mut sc, ex()),
+        lm("inv", 2, 1)
+    );
+    assert_eq!(
+        norm_row_forward(LN, s, 0.0, &x, None, None, &mut y, None, &mut sc[..3], ex()),
+        Err(NormError::ScratchTooSmall { need: 4, got: 3 })
+    );
+    let inv = [1.0; 2];
+    let st = NormStatsRef {
+        mean: None,
+        inv: &inv,
+    };
+    // LayerNorm VJPs need the means; RMSNorm ignores them.
+    assert_eq!(
+        norm_row_vjp_input(LN, s, &x, st, None, &x, &mut y, &mut sc, ex()),
+        lm("mean", 2, 0)
+    );
+    assert_eq!(
+        norm_row_vjp_input(RMS, s, &x, st, None, &x, &mut y, &mut sc, ex()),
+        Ok(())
+    );
+    let mut dw = [0.0; 3];
+    assert_eq!(
+        norm_row_vjp_params(RMS, s, &x, st, &x, Some(&mut dw), None, &mut sc[..0], ex()),
+        Err(NormError::ScratchTooSmall { need: 3, got: 0 })
+    );
+    assert!(matches!(
+        norm_row_forward(
+            LN,
+            shape(usize::MAX, 2, 1),
+            0.0,
+            &x,
+            None,
+            None,
+            &mut y,
+            None,
+            &mut sc,
+            ex()
+        ),
+        Err(NormError::SizeOverflow { .. })
+    ));
+    // `axis_len == 0`: `Ok`, statistics of an empty row are NaN.
+    let (mut m, mut iv) = ([0.0; 2], [0.0; 2]);
+    let st = NormStats {
+        mean: Some(&mut m),
+        inv: &mut iv,
+    };
+    let z = shape(2, 0, 1);
+    assert_eq!(
+        norm_row_forward(
+            LN,
+            z,
+            0.0,
+            &[],
+            None,
+            None,
+            &mut [],
+            Some(st),
+            &mut [],
+            ex()
+        ),
+        Ok(())
+    );
+    assert!(m.iter().chain(&iv).all(|v| v.is_nan()));
+    // No rows: the parameter gradients are zero sums, overwritten.
+    let z = shape(0, 3, 4);
+    let mut db = [5.0; 3];
+    let st = NormStatsRef {
+        mean: Some(&[]),
+        inv: &[],
+    };
+    assert_eq!(
+        norm_row_vjp_params(LN, z, &[], st, &[], None, Some(&mut db), &mut [], ex()),
+        Ok(())
+    );
+    assert_eq!(db, [0.0; 3]);
+    assert_eq!(
+        norm_row_scratch_len::<f64>(LN, z, NormEntry::VjpParams, 1),
+        0
+    );
+}

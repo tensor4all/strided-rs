@@ -18,6 +18,7 @@ pub mod norm;
 pub mod norm_silu;
 mod par;
 mod real;
+pub mod row;
 mod simd;
 mod softmax;
 mod softmax_axis;

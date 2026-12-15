@@ -1,17 +1,28 @@
 //! SiLU and sigmoid over contiguous slices, with an optionally cached derivative.
 //!
 //! `sigmoid(x) = 1 / (1 + exp(-x))` and `silu(x) = x * sigmoid(x)` (Elfwing, Uchibe, Doya
-//! 2018; Ramachandran, Zoph, Le 2017), written from those definitions. With `s = sigmoid(x)`
-//! the derivatives are `sigmoid'(x) = s * (1 - s)` and
-//! `silu'(x) = s * (1 + x * (1 - s))`.
+//! 2018; Ramachandran, Zoph, Le 2017). The values come from `elem-simd-math`'s one-pass
+//! `sigmoid` / `silu` kernels, the overflow-free form `1 / (1 + e)` for `x > 0` and
+//! `e / (1 + e)` otherwise with `e = exp(-|x|)`, which is the form tenferro's composite
+//! `sigmoid` uses and which keeps the subnormal tail (an `f64` `x` in `[-745, -708]` gives a
+//! subnormal, not `0`). With `s = sigmoid(x)` the derivatives are
+//! `sigmoid'(x) = s * (1 - s)` and `silu'(x) = s * (1 + x * (1 - s))`.
 //!
 //! The forward can write `f'(x)` next to `f(x)`; the VJP then only multiplies the upstream
 //! gradient by that cached derivative (`dx = dy * f'(x)`), so it needs no `exp`.
 //!
+//! # Special values
+//!
+//! `sigmoid(-inf) = 0`, `sigmoid(+inf) = 1`, and `sigmoid'(+-inf) = 0`. `silu(-inf)` is `NaN`
+//! (`-inf * 0`), as in the composite `x * sigmoid(x)`; `silu'(+-inf)` is `NaN` too, which is
+//! what reverse-mode AD of the composite gives (its `x * dsigmoid` term is `inf * 0`). Both
+//! are pinned by tests.
+//!
 //! # Contract
 //!
-//! - The `exp` comes from `elem-simd-math`. It is staged through caller scratch
-//!   ([`scratch_len`]); the forward allocates nothing and creates no pool.
+//! - `sigmoid` and `silu` come from `elem-simd-math`; the derivative of SiLU stages `s`
+//!   through caller scratch ([`scratch_len`]); the forward allocates nothing and creates no
+//!   pool.
 //! - Elements are independent, so results are bitwise identical at every thread count.
 //! - Inputs and outputs have equal lengths; a mismatch is an [`ActivationError`] before any
 //!   output is written.
@@ -115,55 +126,54 @@ fn forward<T: Real>(
 }
 
 fn chunk_forward<T: Real>(silu: bool, x: &[T], y: &mut [T], d: Option<&mut [T]>, tmp: &mut [T]) {
-    for (t, &v) in tmp.iter_mut().zip(x) {
-        *t = -v;
-    }
     epilogue(silu, x, tmp, y, d);
+}
+
+/// View an initialized `&mut [T]` as `&mut [MaybeUninit<T>]` for an `elem-simd-math` call.
+///
+/// The returned slice must only be written with initialized values; the `elem-simd-math`
+/// kernels write every slot with a finished value and never de-initialize one.
+fn as_slots<T>(y: &mut [T]) -> &mut [MaybeUninit<T>] {
+    // SAFETY: `MaybeUninit<T>` has the layout of `T`; the callers only store initialized `T`.
+    unsafe { &mut *(core::ptr::from_mut::<[T]>(y) as *mut [MaybeUninit<T>]) }
 }
 
 /// The activation epilogue shared with the fused norm kernels.
 ///
-/// Given the pre-activation `z` and `neg_z = -z` (both produced by whatever prologue precedes
-/// the activation), writes `f(z)` into `y` and, if requested, `f'(z)` into `d`. `y` doubles as
-/// the `exp(-z)` buffer, so the epilogue needs no scratch of its own. This is the only code
-/// that rounds the activation; the standalone and the fused kernels both call it.
+/// Given the pre-activation `z` (produced by whatever prologue precedes the activation),
+/// writes `f(z)` into `y` and, if requested, `f'(z)` into `d`. `tmp` (as long as `z`) stages
+/// `sigmoid(z)` for the SiLU derivative and is not read otherwise. This is the only code that
+/// rounds the activation; the standalone and the fused kernels both call it.
 pub(crate) fn epilogue<T: Real>(
     silu: bool,
     z: &[T],
-    neg_z: &[T],
+    tmp: &mut [T],
     y: &mut [T],
     d: Option<&mut [T]>,
 ) {
-    // `y` holds exp(-z) first, then is overwritten by the result.
-    // SAFETY: `&mut [T]` and `&mut [MaybeUninit<T>]` have the same layout. `exp_into` only
-    // stores finished `T` values (never uninitialized ones), so `y` stays fully initialized.
-    let y_uninit = unsafe { &mut *(core::ptr::from_mut::<[T]>(y) as *mut [MaybeUninit<T>]) };
-    let ok = T::exp_into(neg_z, y_uninit);
-    debug_assert!(ok, "chunk and scratch lengths are equal");
-    let x = z;
     let one = T::ONE;
     match (silu, d) {
         (false, None) => {
-            for (o, &v) in y.iter_mut().zip(x) {
-                let _ = v;
-                *o = one / (one + *o);
-            }
+            let ok = T::sigmoid_into(z, as_slots(y));
+            debug_assert!(ok, "chunk lengths are equal");
         }
         (false, Some(d)) => {
-            for (o, g) in y.iter_mut().zip(d) {
-                let s = one / (one + *o);
-                *o = s;
+            let ok = T::sigmoid_into(z, as_slots(y));
+            debug_assert!(ok, "chunk lengths are equal");
+            for (g, &s) in d.iter_mut().zip(y.iter()) {
                 *g = s * (one - s);
             }
         }
         (true, None) => {
-            for (o, &v) in y.iter_mut().zip(x) {
-                *o = v * (one / (one + *o));
-            }
+            let ok = T::silu_into(z, as_slots(y));
+            debug_assert!(ok, "chunk lengths are equal");
         }
         (true, Some(d)) => {
-            for ((o, g), &v) in y.iter_mut().zip(d).zip(x) {
-                let s = one / (one + *o);
+            // `elem-simd-math`'s `silu` is `x * sigmoid(x)` with the same `sigmoid`, so
+            // `z * s` here is the `silu_into` value bit for bit.
+            let ok = T::sigmoid_into(z, as_slots(tmp));
+            debug_assert!(ok, "chunk and scratch lengths are equal");
+            for (((o, g), &v), &s) in y.iter_mut().zip(d).zip(z).zip(tmp.iter()) {
                 *o = v * s;
                 *g = s * (one + v * (one - s));
             }

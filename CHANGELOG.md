@@ -6,6 +6,27 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-nn`: `SoftmaxRow` / `NormRow` row families; activations on `elem-simd-math`
+
+New module `strided_nn::row` with the CPU row families of tenferro-rs `docs/design/nn-ops-speed.md` (§1-§2), over
+buffers plus layout only (`AxisShape`, an optional byte `MaskRef` with `Map::{Linear, Table}` offsets, uninitialized
+caller scratch, an explicit `Exec`):
+
+- `softmax_row_forward` / `softmax_row_vjp` with `SoftmaxRow { log }`: softmax and log-softmax along any axis
+  (contiguous rows grouped per `exp` call, strided rows walked per column block without a copy), masked or not.
+  Masked entries are read as `-inf`; the masked VJP sums over kept entries and writes an exact `0` at masked ones
+  (option (a) of the design's open decision D2e). Max and the sum clamp propagate `NaN`.
+- `norm_row_forward` / `norm_row_vjp_input` / `norm_row_vjp_params` with `NormRow { center }`: LayerNorm and RMSNorm
+  along any axis, optional weight and bias for both (RMSNorm gains a bias), optional row statistics, parameter
+  gradients summed in fixed 128-slab chunks.
+- Long rows (above 32 KiB) are reduced in fixed chunks whose partials add in ascending order; rows are split across
+  threads, never a row; results are bitwise identical at every thread count. Zero-element calls are `Ok` no-ops.
+
+`activation` (and so the `norm_silu` epilogue) now takes `sigmoid` / `silu` from `elem-simd-math`: the `f64` subnormal
+tail for `x` in `[-745, -708]` is kept instead of flushing to `0`, and the values are those of the overflow-free form
+tenferro's composite uses. `silu'(+-inf)` stays `NaN`, pinned by a test as the composite's AD value. The existing
+entries keep their signatures.
+
 ### `strided-fused`: complex `(re, im)` chunked vectorized replay (#528)
 
 Multi-instruction `Complex32` and `Complex64` fused plans over contiguous blocks now replay through a structure-of-arrays
