@@ -402,8 +402,7 @@ fn random_against_reference_f32() {
     random_case::<f32>(2e-5);
 }
 
-/// The family agrees with the existing `softmax_axis` entries (same numerics, possibly a
-/// different summation order on the contiguous axis).
+/// The family agrees with the existing `softmax_axis` entries to within a rounding or two.
 #[test]
 fn agrees_with_softmax_axis() {
     for s in [shape(1, 33, 4), shape(6, 17, 3)] {
@@ -415,12 +414,9 @@ fn agrees_with_softmax_axis() {
         // SAFETY: the forward writes every element.
         let old = unsafe { assume(&old) };
         let new = fwd1(PLAIN, s, &x, None);
-        if s.inner > 1 {
-            // The tiled path sums in source order, as `softmax_axis` does: bit-identical.
-            assert_eq!(new, old);
-        } else {
-            close(&new, &old, 1e-15);
-        }
+        // The family multiplies by the reciprocal of the sum where `softmax_axis` divides
+        // (one more rounding), and its contiguous rows sum in lanes.
+        close(&new, &old, 1e-15);
     }
 }
 

@@ -398,3 +398,95 @@ pub(crate) fn nan_max<T: crate::real::Real>(a: T, b: T) -> T {
         b
     }
 }
+
+/// The kept flags of one run of mask elements, `keep(k)` for `k in 0..len`, with the layout
+/// case decided once per run instead of once per element (see [`with_keep`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Seg<'a> {
+    /// No mask: every element is kept.
+    All,
+    /// A contiguous run of `len` mask bytes.
+    Bytes(&'a [u8]),
+    /// One mask byte broadcast over the run.
+    Splat(bool),
+    /// `data[base + k * stride]`.
+    Strided {
+        data: &'a [u8],
+        base: usize,
+        stride: usize,
+    },
+    /// `data[table[k] + add]`.
+    Table {
+        data: &'a [u8],
+        table: &'a [usize],
+        add: usize,
+    },
+}
+
+/// Bind `$keep` to the `keep(k)` closure of `$seg` and evaluate `$body` with it; the body is
+/// instantiated once per layout case so each inner loop sees a concrete closure.
+macro_rules! with_keep {
+    ($seg:expr, |$keep:ident| $body:expr) => {
+        match $seg {
+            $crate::row::Seg::All => {
+                let $keep = |_: usize| true;
+                $body
+            }
+            $crate::row::Seg::Bytes(bytes) => {
+                let $keep = |k: usize| bytes[k] != 0;
+                $body
+            }
+            $crate::row::Seg::Splat(v) => {
+                let $keep = |_: usize| v;
+                $body
+            }
+            $crate::row::Seg::Strided { data, base, stride } => {
+                let $keep = |k: usize| data[base + k * stride] != 0;
+                $body
+            }
+            $crate::row::Seg::Table { data, table, add } => {
+                let $keep = |k: usize| data[table[k] + add] != 0;
+                $body
+            }
+        }
+    };
+}
+pub(crate) use with_keep;
+
+impl<'a> MaskRef<'a> {
+    /// The run of a contiguous row `o` (`inner == 1`) along the axis, `n` elements.
+    /// The offsets were validated, so the slices stay inside `data`.
+    #[inline(always)]
+    pub(crate) fn row_seg(&self, o: usize, n: usize) -> Seg<'a> {
+        let base = self.base(0, o);
+        match self.axis_stride {
+            0 => Seg::Splat(self.keep(base)),
+            1 => Seg::Bytes(&self.data[base..base + n]),
+            stride => Seg::Strided {
+                data: self.data,
+                base,
+                stride,
+            },
+        }
+    }
+
+    /// The run of columns `col..col + w` at axis index `j` and outer offset `ob`.
+    #[inline(always)]
+    pub(crate) fn col_seg(&self, col: usize, w: usize, j: usize, ob: usize) -> Seg<'a> {
+        let add = j * self.axis_stride + ob;
+        match self.inner {
+            Map::Linear(0) => Seg::Splat(self.keep(add)),
+            Map::Linear(1) => Seg::Bytes(&self.data[add + col..add + col + w]),
+            Map::Linear(stride) => Seg::Strided {
+                data: self.data,
+                base: add + col * stride,
+                stride,
+            },
+            Map::Table(table) => Seg::Table {
+                data: self.data,
+                table: &table[col..col + w],
+                add,
+            },
+        }
+    }
+}
