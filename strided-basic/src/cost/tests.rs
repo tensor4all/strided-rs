@@ -101,14 +101,18 @@ fn tree_width_skips_the_scan_when_no_width_can_pay() {
         .into_team(8)
         .expect("an idle unit-test pool");
     let exec = team.exec(8);
+    // Without `parallel` threadteam builds a serial team, so the token is serial
+    // exactly when the feature is off; the positive control below needs it on.
+    assert_eq!(exec.is_serial(), !cfg!(feature = "parallel"));
     let (width, calls) = tree_width_counted(&exec, KernelClass::Reduce, 4);
     assert_eq!(width, 1);
-    assert!(calls <= 1, "{calls} pays calls for four elements");
+    assert_eq!(calls, 0, "{calls} pays calls for four elements");
 
-    if !exec.is_serial() {
-        assert_eq!(exec.budget().get(), 8);
-        let (width, calls) = tree_width_counted(&exec, KernelClass::Reduce, 1 << 24);
-        assert_eq!(calls, 7, "a payable reduction prices every width");
-        assert!(width > 1, "a payable reduction fans out");
+    if !cfg!(feature = "parallel") {
+        return;
     }
+    assert_eq!(exec.budget().get(), 8);
+    let (width, calls) = tree_width_counted(&exec, KernelClass::Reduce, 1 << 24);
+    assert_eq!(calls, 7, "a payable reduction prices every width");
+    assert!(width > 1, "a payable reduction fans out");
 }
