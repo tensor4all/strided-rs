@@ -3,7 +3,9 @@
 //!
 //! Plain `std::time` harness (no new dependency). Prints the median nanoseconds per call over
 //! `SAMPLES` samples (default 21) and the masked / unmasked ratio. `THREADS=n` (default 1 =
-//! serial `Exec`) runs every call on an `n`-thread pool budget.
+//! serial `Exec`) runs every call on an `n`-thread pool budget. Threads are not pinned to
+//! cores and the warm-up is a single call, so absolute numbers are not comparable across
+//! machines; compare ratios measured in one run.
 //!
 //! `cargo bench -p strided-nn --bench row_families`  (env `SAMPLES`, `THREADS`, `LOG2N`)
 

@@ -305,16 +305,19 @@ fn exact_broadcast_masks() {
 }
 
 /// Every mask layout case (contiguous run, broadcast, strided, table; on the contiguous, tiled
-/// and long-row schedules) gives bit for bit the result of the same flags written as a dense
+/// and long-row schedules, including a row of exactly two chunks) gives bit for bit the result of the same flags written as a dense
 /// mask in `x`'s layout, forward and VJP, plain and log. Masked entries of `x` and `dy` hold
 /// `NaN`, which must not reach a kept entry.
 #[test]
 fn mask_layouts_match_dense_mask() {
     let long = chunk_elems::<f64>() + 5;
+    // A long row whose length is an exact multiple of the chunk (no partial last chunk).
+    let exact = 2 * chunk_elems::<f64>();
     for s in [
         shape(3, 5, 2),
         shape(1, 5, 4),
         shape(1, long, 2),
+        shape(1, exact, 1),
         shape(4, 6, 1),
     ] {
         let (ni, na, no) = (s.inner, s.axis_len, s.outer);
