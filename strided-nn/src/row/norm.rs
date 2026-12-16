@@ -396,15 +396,28 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                     let (ag, agx) = region.split_at_mut(sched.block);
                     let ag = fill(&mut ag[..w], T::ZERO);
                     let agx = fill(&mut agx[..w], T::ZERO);
+                    // Per-column statistics of the block, sliced once. Without a weight
+                    // `g = dy * 1` and without a mean `x - 0` are exact, so the loops below
+                    // carry no per-element branch.
+                    let invs = &inv[r0..r0 + w];
+                    let means = mean.map(|m| &m[r0..r0 + w]);
+                    let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
                     for j in 0..n {
-                        let wj = weight.map(|v| v[j]);
+                        let wj = wt(j);
                         let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
-                        for k in 0..w {
-                            let g = wj.map_or(gr[k], |wv| gr[k] * wv);
-                            if center {
-                                ag[k] += g;
+                        match means {
+                            Some(ms) => {
+                                for k in 0..w {
+                                    let g = gr[k] * wj;
+                                    ag[k] += g;
+                                    agx[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                                }
                             }
-                            agx[k] += g * ((xr[k] - mu(r0 + k)) * inv[r0 + k]);
+                            None => {
+                                for k in 0..w {
+                                    agx[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                                }
+                            }
                         }
                     }
                     for (a, b) in ag.iter_mut().zip(agx.iter_mut()) {
@@ -412,14 +425,26 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                         *b = *b / count;
                     }
                     for j in 0..n {
-                        let wj = weight.map(|v| v[j]);
+                        let wj = wt(j);
                         let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
                         // SAFETY: as in the forward.
                         let dr = unsafe { slots(dx_ptr, at(j), w) };
-                        for (k, slot) in dr.iter_mut().enumerate() {
-                            let (m, s) = (mu(r0 + k), inv[r0 + k]);
-                            let g = wj.map_or(gr[k], |wv| gr[k] * wv);
-                            slot.write(s * (g - ag[k] - (xr[k] - m) * s * agx[k]));
+                        match means {
+                            Some(ms) => {
+                                for (k, slot) in dr.iter_mut().enumerate() {
+                                    let s = invs[k];
+                                    let g = gr[k] * wj;
+                                    slot.write(s * (g - ag[k] - (xr[k] - ms[k]) * s * agx[k]));
+                                }
+                            }
+                            None => {
+                                // RMSNorm: `mean(g)` is not accumulated and reads as zero.
+                                for (k, slot) in dr.iter_mut().enumerate() {
+                                    let s = invs[k];
+                                    let g = gr[k] * wj;
+                                    slot.write(s * (g - T::ZERO - xr[k] * s * agx[k]));
+                                }
+                            }
                         }
                     }
                 }
@@ -498,6 +523,23 @@ pub fn norm_row_vjp_params<T: RowFloat>(
             let mut pw = has_w.then(|| fill(unsafe { slots(s_ptr, c * n, n) }, T::ZERO));
             let mut pb = has_b.then(|| fill(unsafe { slots(s_ptr, b_off + c * n, n) }, T::ZERO));
             for o in c * PARAM_CHUNK..((c + 1) * PARAM_CHUNK).min(shape.outer) {
+                if inner == 1 {
+                    // One row per slab: the lane reduction over `inner` is its single term,
+                    // so accumulate along `j` directly (vectorizable, same values).
+                    let (m, s) = (mean.map_or(T::ZERO, |m| m[o]), inv[o]);
+                    let (xr, gr) = (&x[o * n..(o + 1) * n], &dy[o * n..(o + 1) * n]);
+                    if let Some(p) = pw.as_deref_mut() {
+                        for ((a, &g), &v) in p.iter_mut().zip(gr).zip(xr) {
+                            *a += g * ((v - m) * s);
+                        }
+                    }
+                    if let Some(p) = pb.as_deref_mut() {
+                        for (a, &g) in p.iter_mut().zip(gr) {
+                            *a += g;
+                        }
+                    }
+                    continue;
+                }
                 let r = o * inner;
                 for j in 0..n {
                     let at = inner * (j + n * o);

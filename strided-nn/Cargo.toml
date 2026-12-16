@@ -37,3 +37,7 @@ harness = false
 [[bench]]
 name = "softmax_axis_block"
 harness = false
+
+[[bench]]
+name = "row_families"
+harness = false

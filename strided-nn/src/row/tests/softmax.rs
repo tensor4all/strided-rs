@@ -304,6 +304,88 @@ fn exact_broadcast_masks() {
     assert_eq!(y, [l2, f64::NEG_INFINITY, l2, l2, f64::NEG_INFINITY, l2]);
 }
 
+/// Every mask layout case (contiguous run, broadcast, strided, table; on the contiguous, tiled
+/// and long-row schedules, including a row of exactly two chunks) gives bit for bit the result of the same flags written as a dense
+/// mask in `x`'s layout, forward and VJP, plain and log. Masked entries of `x` and `dy` hold
+/// `NaN`, which must not reach a kept entry.
+#[test]
+fn mask_layouts_match_dense_mask() {
+    let long = chunk_elems::<f64>() + 5;
+    // A long row whose length is an exact multiple of the chunk (no partial last chunk).
+    let exact = 2 * chunk_elems::<f64>();
+    for s in [
+        shape(3, 5, 2),
+        shape(1, 5, 4),
+        shape(1, long, 2),
+        shape(1, exact, 1),
+        shape(4, 6, 1),
+    ] {
+        let (ni, na, no) = (s.inner, s.axis_len, s.outer);
+        let n = ni * na * no;
+        let rev: Vec<usize> = (0..ni).rev().collect();
+        let by_axis: Vec<usize> = (0..no).map(|o| o * na).collect();
+        let layouts: [(Map<'_>, usize, Map<'_>, usize); 5] = [
+            // [axis, inner, outer]: strided along the columns of a tiled block.
+            (Map::Linear(na), 1, Map::Linear(ni * na), n),
+            // [inner, outer, axis]: strided along a contiguous row.
+            (Map::Linear(1), ni * no, Map::Linear(ni), n),
+            // Columns permuted through a table.
+            (Map::Table(&rev), ni, Map::Linear(ni * na), n),
+            // One flag per row (broadcast along the axis).
+            (Map::Linear(1), 0, Map::Linear(ni), ni * no),
+            // One flag per (j, o), broadcast over the columns, outer through a table.
+            (Map::Linear(0), 1, Map::Table(&by_axis), na * no),
+        ];
+        for (inner, axis_stride, outer, size) in layouts {
+            let data: Vec<u8> = (0..size).map(|k| u8::from(k % 3 != 1)).collect();
+            let m = MaskRef {
+                data: &data,
+                inner,
+                axis_stride,
+                outer,
+            };
+            let mut dense = vec![0u8; n];
+            for o in 0..no {
+                for j in 0..na {
+                    for i in 0..ni {
+                        dense[idx(s, i, j, o)] = data[m.base(i, o) + j * axis_stride];
+                    }
+                }
+            }
+            let d = MaskRef {
+                data: &dense,
+                inner: Map::Linear(1),
+                axis_stride: ni,
+                outer: Map::Linear(ni * na),
+            };
+            let poison = |v: Vec<f64>| -> Vec<f64> {
+                v.iter()
+                    .zip(&dense)
+                    .map(|(&v, &k)| if k == 0 { f64::NAN } else { v })
+                    .collect()
+            };
+            let x = poison(rand(n, 21, 6.0));
+            let dy = poison(rand(n, 22, 1.0));
+            for spec in [PLAIN, LOG] {
+                let want = fwd1(spec, s, &x, Some(d));
+                let got = fwd1(spec, s, &x, Some(m));
+                assert_eq!(got.len(), want.len());
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.to_bits(), w.to_bits(), "{s:?} {spec:?} {inner:?}");
+                }
+                assert!(want.iter().all(|v| !v.is_nan()), "{s:?} {spec:?}");
+                let y = poison(want);
+                let want = vjp(spec, s, &y, Some(d), &dy, Exec::serial(), 1);
+                let got = vjp(spec, s, &y, Some(m), &dy, Exec::serial(), 1);
+                for (g, w) in got.iter().zip(&want) {
+                    assert_eq!(g.to_bits(), w.to_bits(), "{s:?} {spec:?} {inner:?} vjp");
+                }
+                assert!(want.iter().all(|v| !v.is_nan()), "{s:?} {spec:?} vjp");
+            }
+        }
+    }
+}
+
 /// A participating `NaN` or `+inf` makes the row `NaN`; an unmasked all-`-inf` row is `0` /
 /// `-inf`.
 #[test]
@@ -402,8 +484,7 @@ fn random_against_reference_f32() {
     random_case::<f32>(2e-5);
 }
 
-/// The family agrees with the existing `softmax_axis` entries (same numerics, possibly a
-/// different summation order on the contiguous axis).
+/// The family agrees with the existing `softmax_axis` entries to within a rounding or two.
 #[test]
 fn agrees_with_softmax_axis() {
     for s in [shape(1, 33, 4), shape(6, 17, 3)] {
@@ -415,12 +496,9 @@ fn agrees_with_softmax_axis() {
         // SAFETY: the forward writes every element.
         let old = unsafe { assume(&old) };
         let new = fwd1(PLAIN, s, &x, None);
-        if s.inner > 1 {
-            // The tiled path sums in source order, as `softmax_axis` does: bit-identical.
-            assert_eq!(new, old);
-        } else {
-            close(&new, &old, 1e-15);
-        }
+        // The family multiplies by the reciprocal of the sum where `softmax_axis` divides
+        // (one more rounding), and its contiguous rows sum in lanes.
+        close(&new, &old, 1e-15);
     }
 }
 
