@@ -6,6 +6,8 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+## 0.19.0 - 2026-12-16
+
 ### `strided-nn`: `SoftmaxRow` / `NormRow` row families; activations on `elem-simd-math`
 
 New module `strided_nn::row` with the CPU row families of tenferro-rs `docs/design/nn-ops-speed.md` (§1-§2), over
