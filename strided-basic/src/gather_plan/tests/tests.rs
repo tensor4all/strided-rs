@@ -1,6 +1,112 @@
+use core::mem::MaybeUninit;
+
 use super::{
-    DynamicSlicePlan, DynamicUpdateSlicePlan, Exec, ScatterPlan, ScatterSpec, WindowReplay,
+    DynamicSlicePlan, DynamicUpdateSlicePlan, Exec, GatherPlan, GatherSpec, RawStridedMut,
+    RawStridedRef, ScatterPlan, ScatterSpec, StridedError, WindowReplay,
 };
+
+fn column_gather_plan(src_stride: isize, count: usize) -> GatherPlan {
+    GatherPlan::compile(
+        &[2, 3],
+        &[1, src_stride],
+        &[count, 1],
+        &[1, count as isize],
+        &[2, count],
+        &[1, 2],
+        GatherSpec {
+            offset_dims: vec![0],
+            collapsed_slice_dims: vec![1],
+            start_index_map: vec![1],
+            index_vector_dim: 1,
+            slice_sizes: vec![2, 1],
+        },
+    )
+    .unwrap()
+}
+
+#[test]
+fn column_copy_requires_compact_nonempty_columns() {
+    assert_eq!(column_gather_plan(2, 4).column_rows, Some(2));
+    assert_eq!(column_gather_plan(3, 4).column_rows, None);
+    assert_eq!(column_gather_plan(2, 0).column_rows, None);
+}
+
+#[test]
+fn column_gather_preserves_bits_and_output_guards() {
+    let nan = f64::from_bits(0x7ff8_1234_5678_9abc);
+    let operand = [100.0, 1.0, -0.0, 3.0, 4.0, nan, 6.0, 200.0];
+    let source = RawStridedRef::new(&operand, &[2, 3], &[1, 2], 1).unwrap();
+    let indices = [i64::MIN, 2, -1, 2, i64::MAX];
+    let four_columns = [nan, 6.0, 1.0, -0.0, nan, 6.0, nan, 6.0];
+    let expected_columns: [&[f64]; 3] = [&four_columns, &[nan, 6.0], &[]];
+
+    for expected in expected_columns {
+        let count = expected.len() / 2;
+        let plan = column_gather_plan(2, count);
+        let index_dims = [count, 1];
+        let index_strides = [1, count as isize];
+        let index = RawStridedRef::new(&indices, &index_dims, &index_strides, 1).unwrap();
+        let dims = [2, count];
+        let strides = [1, 2];
+        let last = expected.len() + 1;
+        let mut output = vec![0.0; last + 1];
+        output[0] = 31.0;
+        output[last] = 47.0;
+        let mut uninit = vec![MaybeUninit::uninit(); last + 1];
+        uninit[0].write(output[0]);
+        uninit[last].write(output[last]);
+
+        let mut dest = RawStridedMut::new(&mut output, &dims, &strides, 1).unwrap();
+        plan.execute(&mut dest, &source, &index, Exec::serial())
+            .unwrap();
+        let mut dest = RawStridedMut::new(&mut uninit, &dims, &strides, 1).unwrap();
+        plan.execute_uninit(&mut dest, &source, &index, Exec::serial())
+            .unwrap();
+
+        let expected_bits: Vec<_> = [31.0]
+            .into_iter()
+            .chain(expected.iter().copied())
+            .chain([47.0])
+            .map(f64::to_bits)
+            .collect();
+        assert_eq!(
+            output.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            expected_bits
+        );
+        let actual_bits: Vec<_> = uninit
+            .into_iter()
+            .map(|slot| {
+                // SAFETY: the guards were initialized above and the successful gather wrote
+                // all slots of the contiguous interior, which is empty when count is zero.
+                unsafe { slot.assume_init() }.to_bits()
+            })
+            .collect();
+        assert_eq!(actual_bits, expected_bits);
+    }
+}
+
+#[test]
+fn column_gather_rejects_index_layout_before_writing() {
+    let plan = column_gather_plan(2, 2);
+    let source = RawStridedRef::new(&[1, 2, 3, 4, 5, 6], &[2, 3], &[1, 2], 0).unwrap();
+    let bad_index = RawStridedRef::new(&[0_i64, 1], &[2, 1], &[1, 0], 0).unwrap();
+    let mut output = [7; 4];
+    let mut dest = RawStridedMut::new(&mut output, &[2, 2], &[1, 2], 0).unwrap();
+    let error = plan
+        .execute(&mut dest, &source, &bad_index, Exec::serial())
+        .unwrap_err();
+    assert!(matches!(error, StridedError::PlanLayoutMismatch));
+    assert_eq!(output, [7; 4]);
+
+    let mut uninit = [MaybeUninit::new(7); 4];
+    let mut dest = RawStridedMut::new(&mut uninit, &[2, 2], &[1, 2], 0).unwrap();
+    let error = plan
+        .execute_uninit(&mut dest, &source, &bad_index, Exec::serial())
+        .unwrap_err();
+    assert!(matches!(error, StridedError::PlanLayoutMismatch));
+    // SAFETY: every slot started initialized and gather only writes initialized values.
+    assert_eq!(uninit.map(|slot| unsafe { slot.assume_init() }), [7; 4]);
+}
 
 #[test]
 fn window_replay_fuses_only_bilaterally_contiguous_axes() {
