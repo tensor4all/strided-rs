@@ -430,21 +430,24 @@ fn tiled_forward<'m, T: Real>(
     let tmp = &mut tmp[..w];
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
-        with_keep!(seg(j), |keep| {
-            for (k, slot) in tmp.iter_mut().enumerate() {
-                slot.write(if keep(k) { xr[k] } else { T::NEG_INFINITY } - mx[k]);
-            }
-        });
-        // SAFETY: every slot of `tmp` was just written.
-        let s = unsafe { init(tmp) };
         // SAFETY: `at(j) + w <= len` (the block lies inside its slab), distinct `(unit, j)`
         // address disjoint spans, and each unit belongs to one task.
         let yr = unsafe { slots(y_ptr, u.at(j), w) };
-        let e = if spec.log {
-            exp_slots(s, &mut rest[..w])
+        // The shifted row goes to `y` for `log` (finished in place, so the mask is read in
+        // two passes, not three), to `tmp` otherwise (`exp` lands in `y`).
+        let (s_dst, e_dst) = if spec.log {
+            (&mut *yr, &mut rest[..w])
         } else {
-            exp_slots(s, yr)
+            (&mut *tmp, &mut *yr)
         };
+        with_keep!(seg(j), |keep| {
+            for (k, slot) in s_dst.iter_mut().enumerate() {
+                slot.write(if keep(k) { xr[k] } else { T::NEG_INFINITY } - mx[k]);
+            }
+        });
+        // SAFETY: every slot of `s_dst` was just written.
+        let s = unsafe { init(s_dst) };
+        let e = exp_slots(s, e_dst);
         for (a, &v) in sm.iter_mut().zip(e.iter()) {
             *a += v;
         }
@@ -458,15 +461,11 @@ fn tiled_forward<'m, T: Real>(
         // SAFETY: `log_into` returned `true`, so every slot of `ls` was written.
         let ls = unsafe { init(ls) };
         for j in 0..u.axis_len {
-            let xr = &x[u.at(j)..u.at(j) + w];
-            // SAFETY: as in the exp pass.
-            let yr = unsafe { slots(y_ptr, u.at(j), w) };
-            with_keep!(seg(j), |keep| {
-                for (k, slot) in yr.iter_mut().enumerate() {
-                    let xv = if keep(k) { xr[k] } else { T::NEG_INFINITY };
-                    slot.write((xv - mx[k]) - ls[k]);
-                }
-            });
+            // SAFETY: as in the exp pass; that pass initialized every slot of the row.
+            let yr = unsafe { init(slots(y_ptr, u.at(j), w)) };
+            for (v, &l) in yr.iter_mut().zip(ls.iter()) {
+                *v = *v - l;
+            }
         }
     } else {
         // Multiply by the reciprocal, as `finish_row`.
