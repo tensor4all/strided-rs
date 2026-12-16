@@ -34,6 +34,8 @@ caller scratch, an explicit `Exec`):
   gradients summed in fixed 128-slab chunks.
 - Long rows (above 32 KiB) are reduced in fixed chunks whose partials add in ascending order; rows are split across
   threads, never a row; results are bitwise identical at every thread count. Zero-element calls are `Ok` no-ops.
+- Row-family speedups: `SoftmaxRow` scales by the reciprocal row sum, takes contiguous-row maxima over eight lanes and
+  dispatches the mask layout once per run; `NormRow` VJPs drop per-element branches. Refs #593.
 
 `activation` (and so the `norm_silu` epilogue) now takes `sigmoid` / `silu` from `elem-simd-math`: the `f64` subnormal
 tail for `x` in `[-745, -708]` is kept instead of flushing to `0`, and the values are those of the overflow-free form
