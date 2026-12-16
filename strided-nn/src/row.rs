@@ -26,8 +26,8 @@
 //! `SoftmaxRow` forward (masked entries are read as `-inf` before anything else):
 //! `m' = max(max_j x'[j], LOWEST)` (NaN-propagating), `s = x' - m'`,
 //! `sum' = max(sum_j exp(s), MIN_POSITIVE)` (NaN-propagating), then `y = exp(s) * (1 / sum')`
-//! (the reciprocal times each element, as PyTorch's CPU softmax: within one rounding of the
-//! quotient, and a per-element divide costs more than the `exp` pass) or, with `log`,
+//! (the reciprocal times each element, as PyTorch's CPU softmax: within one extra rounding of
+//! the true quotient, and a per-element divide costs more than the `exp` pass) or, with `log`,
 //! `y = s - log(sum')`. An all-masked or all-`-inf` row gives `y = 0` /
 //! `-inf`; a participating `NaN` or `+inf` makes the row `NaN`. `exp` and `log` are
 //! `elem-simd-math`'s.

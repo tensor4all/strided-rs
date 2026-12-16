@@ -8,14 +8,16 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ### `strided-nn`: row-family speed (`SoftmaxRow`, `NormRow`)
 
-- `SoftmaxRow` forward scales by the reciprocal of the row sum instead of dividing each element (within one rounding
-  of the quotient; PyTorch's CPU softmax does the same). Contiguous rows take their max over eight lanes instead of one
-  loop-carried chain. Results stay bitwise identical at every thread count.
+- `SoftmaxRow` forward scales by the reciprocal of the row sum instead of dividing each element (within one extra
+  rounding of the true quotient; PyTorch's CPU softmax does the same). Contiguous rows take their max over eight lanes
+  instead of one loop-carried chain. Results stay bitwise identical at every thread count.
 - Masked `SoftmaxRow` decides the mask layout (contiguous bytes, broadcast, strided, table) once per run instead of
   per element, and the tiled log-softmax finishes in place, reading the mask in two passes instead of three.
 - `NormRow` VJPs: the contiguous parameter VJP accumulates along the axis (one slab is one row), and the tiled input
   VJP carries no per-element branch on the weight or the mean. Same values as before.
 - New bench `strided-nn/benches/row_families.rs`.
+
+## 0.19.0 - 2026-12-16
 
 ### `strided-nn`: `SoftmaxRow` / `NormRow` row families; activations on `elem-simd-math`
 

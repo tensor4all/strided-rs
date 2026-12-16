@@ -353,7 +353,7 @@ fn long_row_forward<T: Real>(
 ///
 /// The plain variant multiplies by the reciprocal of the sum, as PyTorch's CPU softmax does: a
 /// per-element divide costs more than the `exp` pass on the measured cores, and the result is
-/// within one more rounding of `e / sum'`.
+/// within one extra rounding of the true quotient `e / sum'`.
 #[inline(always)]
 fn finish_row<T: Real>(spec: SoftmaxRow, row: &mut [T], sum: T) {
     if spec.log {
