@@ -25,6 +25,7 @@ fn bounded(threads: usize) -> Exec<'static> {
 }
 
 use core::mem::MaybeUninit;
+use strided_kernel::execution::{tree_width, KernelClass};
 use strided_kernel::{
     erased_zip_into, ErasedConcatenatePlan, ErasedCopyPlan, ErasedDynamicSlicePlan,
     ErasedDynamicUpdateSlicePlan, ErasedGatherPlan, ErasedPadPlan, ErasedRawStridedMut,
@@ -232,8 +233,27 @@ fn large_erased_gather_matches_serial() {
 
 #[test]
 fn generic_gather_matches_across_threshold_for_initialized_and_uninit_outputs() {
-    for &len in &[4_096usize, 1 << 15, (1 << 15) + 2, 131_074] {
+    use core::time::Duration;
+    use threadteam::{DispatchCosts, WidthCosts};
+
+    const UNEVEN_LEN: usize = 131_074;
+    // Make the largest fixture reach the parallel branch across host cost tables.
+    let cheap = WidthCosts::flat(Duration::from_micros(1));
+    let parallel_pool = Pool::builder()
+        .threads(4)
+        .dispatch_costs(DispatchCosts::new(cheap, cheap, cheap))
+        .build()
+        .unwrap();
+    for &len in &[4_096usize, 1 << 15, (1 << 15) + 2, UNEVEN_LEN] {
         let batch = len / 2;
+        let mut exec = if len == UNEVEN_LEN {
+            let exec = Exec::new(&parallel_pool, 4).unwrap();
+            assert_ne!(batch % 4, 0);
+            assert_eq!(tree_width(&exec, KernelClass::Copy, len).get(), 4);
+            exec
+        } else {
+            bounded(4)
+        };
         let operand_dims = [2usize, batch];
         let operand_strides = [1isize, 2];
         let operand: Vec<f64> = (0..len).map(|index| index as f64 * 0.25).collect();
@@ -266,18 +286,25 @@ fn generic_gather_matches_across_threshold_for_initialized_and_uninit_outputs() 
             ErasedRawStridedRef::from_slice(&operand, &operand_dims, &operand_strides, 0).unwrap();
         let index =
             ErasedRawStridedRef::from_slice(&indices, &index_dims, &index_strides, 0).unwrap();
-        let mut expected = vec![0.0f64; len];
+        let expected: Vec<_> = indices
+            .iter()
+            .flat_map(|&index| {
+                let start = index as usize * operand_dims[0];
+                operand[start..start + operand_dims[0]].iter().copied()
+            })
+            .collect();
+        let mut serial = vec![0.0f64; len];
         let mut serial_dest =
-            ErasedRawStridedMut::from_slice_mut(&mut expected, &dest_dims, &dest_strides, 0)
-                .unwrap();
+            ErasedRawStridedMut::from_slice_mut(&mut serial, &dest_dims, &dest_strides, 0).unwrap();
         plan.execute(&mut serial_dest, &source, &index, Exec::serial())
             .unwrap();
+        assert_eq!(serial, expected);
 
         let mut initialized = vec![0.0f64; len];
         let mut initialized_dest =
             ErasedRawStridedMut::from_slice_mut(&mut initialized, &dest_dims, &dest_strides, 0)
                 .unwrap();
-        plan.execute(&mut initialized_dest, &source, &index, bounded_context())
+        plan.execute(&mut initialized_dest, &source, &index, exec.reborrow())
             .unwrap();
         assert_eq!(initialized, expected);
 
@@ -289,7 +316,7 @@ fn generic_gather_matches_across_threshold_for_initialized_and_uninit_outputs() 
             &mut uninit_dest,
             &ErasedRawStridedPtr::from_ref(&source),
             &ErasedRawStridedPtr::from_ref(&index),
-            bounded_context(),
+            exec,
         )
         .unwrap();
         for (actual, expected) in raw.iter().zip(&expected) {

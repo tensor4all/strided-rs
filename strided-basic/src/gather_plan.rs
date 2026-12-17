@@ -122,6 +122,7 @@ pub struct GatherPlan {
     spec: GatherSpec,
     replay: GatherReplay,
     total: usize,
+    column_rows: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -680,6 +681,34 @@ impl GatherPlan {
             .map(|&axis| operand_strides[axis])
             .collect();
 
+        let column_rows = match (operand_dims, dest_dims, index_dims) {
+            ([rows, columns], [out_rows, count], [indices, 1])
+                if *rows > 0
+                    && *columns > 0
+                    && *count > 0
+                    && total > 0
+                    && rows == out_rows
+                    && count == indices
+                    && spec.offset_dims == [0]
+                    && spec.collapsed_slice_dims == [1]
+                    && spec.start_index_map == [1]
+                    && spec.index_vector_dim == 1
+                    && spec.slice_sizes == [*rows, 1] =>
+            {
+                match (isize::try_from(*rows), isize::try_from(*count)) {
+                    (Ok(row_step), Ok(index_step))
+                        if operand_strides == [1, row_step]
+                            && dest_strides == [1, row_step]
+                            && index_strides == [1, index_step] =>
+                    {
+                        Some(*rows)
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+
         Ok(Self {
             operand_dims: operand_dims.into(),
             operand_strides: operand_strides.into(),
@@ -694,6 +723,7 @@ impl GatherPlan {
                 index_operand_strides,
             },
             total,
+            column_rows,
         })
     }
 
@@ -766,8 +796,12 @@ impl GatherPlan {
         if self.total == 0 {
             return Ok(());
         }
+        let exec = crate::cost::for_len_tree(exec, KernelClass::Copy, self.total);
+        if let Some(rows) = self.column_rows {
+            self.execute_column_copy(dest, operand, start_indices, rows, exec);
+            return Ok(());
+        }
         if self.uses_rank_one_scalar_take_path() {
-            let exec = crate::cost::for_len_tree(exec, KernelClass::Copy, self.total);
             if !exec.is_serial() {
                 return self.execute_rank_one_scalar_take_parallel(
                     dest,
@@ -778,7 +812,6 @@ impl GatherPlan {
             }
             return self.execute_rank_one_scalar_take(dest, operand, start_indices);
         }
-        let exec = crate::cost::for_len_tree(exec, KernelClass::Copy, self.total);
         if !exec.is_serial() {
             return self.execute_parallel(dest, operand, start_indices, exec);
         }
@@ -819,6 +852,59 @@ impl GatherPlan {
             self.advance_replay_state(&mut state);
         }
         Ok(())
+    }
+
+    fn execute_column_copy<T, I, W>(
+        &self,
+        dest: &mut W,
+        operand: &RawStridedRef<'_, T>,
+        start_indices: &RawStridedRef<'_, I>,
+        rows: usize,
+        exec: Exec<'_>,
+    ) where
+        T: Copy + Send + Sync,
+        I: GatherIndex,
+        W: OverwriteWriter<T>,
+    {
+        let dest_offset = dest.offset();
+        let operand_offset = operand.offset();
+        let index_offset = start_indices.offset();
+        // SAFETY: check_call matched the writer's layout to the compact
+        // destination. The copy below uses only its reachable slots.
+        let dest_ptr = crate::threading::SendPtr(unsafe { dest.data_ptr() });
+        let operand_ptr = crate::threading::SendPtr(operand.data().as_ptr() as *mut T);
+        let index_ptr = crate::threading::SendPtr(start_indices.data().as_ptr() as *mut I);
+
+        let run = |range: core::ops::Range<usize>| {
+            let dst = dest_ptr.as_ptr();
+            let src = operand_ptr.as_const();
+            let indices = index_ptr.as_const();
+            for column in range {
+                // SAFETY: compile checked the shape products and layout
+                // spans. Its compact strides and the clamped column put all
+                // relative offsets within those spans. The matched raw views
+                // guarantee that adding their base offsets stays in bounds
+                // and that both input spans are initialized and readable.
+                // The writer holds exclusive output storage, disjoint from
+                // the inputs. Workers finish before it is released and own
+                // disjoint ranges of whole destination columns. The copy
+                // writes all rows without reading previous output values.
+                unsafe {
+                    let raw = (*indices.offset(index_offset + column as isize)).to_i64();
+                    let selected = self.clamp_window_start(raw, 1);
+                    core::ptr::copy_nonoverlapping(
+                        src.offset(operand_offset + (selected * rows) as isize),
+                        dst.offset(dest_offset + (column * rows) as isize),
+                        rows,
+                    );
+                }
+            }
+        };
+        if exec.is_serial() {
+            run(0..self.dest_dims[1]);
+        } else {
+            crate::threading::parallel_map_reduce(0..self.dest_dims[1], exec, &run, &|(), ()| ());
+        }
     }
 
     fn uses_rank_one_scalar_take_path(&self) -> bool {
