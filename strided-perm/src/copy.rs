@@ -125,9 +125,13 @@ unsafe fn copy_raw<T: Copy + Send + Sync + 'static, U, S: Store<T>>(
     // The width is the token's decision: the serial time of the copy against the
     // dispatch cost of the one section the engine opens (`for_ranges`).
     let exec = match raw.dims.iter().try_fold(1usize, |n, &d| n.checked_mul(d)) {
-        Some(n) => {
-            let estimate =
-                std::time::Duration::from_secs_f64(n as f64 * crate::copy_ns_per_element() * 1e-9);
+        Some(_) => {
+            let estimate = crate::cost::serial_cost_for_layout::<T, U>(
+                crate::HostClass::detect(),
+                raw.dims,
+                raw.dst_strides,
+                raw.src_strides,
+            );
             let width = exec.width_for(estimate, 1);
             exec.limit(width)
         }
@@ -211,9 +215,13 @@ unsafe fn copy_raw<T: Copy + Send + Sync + 'static, U, S: Store<T>>(
 /// Uses HPTT-inspired blocked permutation with bilateral dimension fusion,
 /// cache-aware blocking, and optimal loop ordering. The permutation is split
 /// across the budget of `exec`, at the width the token's dispatch cost
-/// justifies for the copy ([`copy_ns_per_element`](crate::copy_ns_per_element)
-/// times its elements); a small copy stays on the calling thread. A caller that wants a large copy on one thread passes
-/// [`Exec::serial`] or narrows the token with [`Exec::limit`].
+/// justifies for the copy. A single contiguous run uses the `Copy` row
+/// ([`copy_ns_per_element`](crate::copy_ns_per_element) times its element count)
+/// at every footprint. Other walks use
+/// [`copy_ns_per_element_for_plan`](crate::copy_ns_per_element_for_plan);
+/// crossing L2 changes only the per-run term on host classes that have one.
+/// A small copy stays on the calling thread. To keep a large copy on one
+/// thread, pass [`Exec::serial`] or narrow the token with [`Exec::limit`].
 /// A contiguous copy uses one `memcpy` per range of the narrowed token, or a
 /// single `memcpy` on the calling thread when that token is serial.
 ///
@@ -296,9 +304,8 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
 /// conjugate applied as each element is stored — HPTT's `conjA`, so conjugation
 /// costs no extra pass over memory. The store is monomorphized, so the engine
 /// keeps its native `f64`/`f32` micro-kernels for a plain copy and its generic
-/// element path for this one. The plan, the width selection
-/// ([`copy_ns_per_element`](crate::copy_ns_per_element) times the elements) and
-/// the error set are those of [`copy_into`].
+/// element path for this one. The plan, the layout- and footprint-aware width
+/// selection and the error set are those of [`copy_into`].
 ///
 /// `T: ElementOpApply` ([`strided_view::ElementOpApply`]) is the bound
 /// `strided_basic::copy_conj_into` uses, so the two entries line up. The
