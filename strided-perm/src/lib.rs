@@ -17,11 +17,12 @@
 //! parameter and splits the permutation within that budget. The width is
 //! decided by the token: the serial time of the copy against the dispatch cost
 //! of one section (`Exec::width_for`). The serial estimate is layout- and
-//! footprint-aware: a contiguous copy uses [`copy_ns_per_element`] times its
-//! elements, while a strided or transposing walk (or one past the class's L2)
-//! is priced by [`copy_ns_per_element_for_plan`] from the run length of the
-//! permutation engine's own planned walk and the working set, so a copy too
-//! small to repay a fan-out runs on the calling thread whatever the budget.
+//! footprint-aware: a single contiguous run uses the `Copy` row
+//! ([`copy_ns_per_element`] times its element count) at every footprint. Other
+//! walks use [`copy_ns_per_element_for_plan`] with the engine's planned run
+//! length and working-set size. Crossing L2 changes only the per-run term on
+//! host classes that have one. A copy too small to repay a fan-out runs on the
+//! calling thread whatever the budget.
 //! The crate never reaches a global pool;
 //! pass `Exec::serial()` for a copy on the calling thread.
 

@@ -215,12 +215,13 @@ unsafe fn copy_raw<T: Copy + Send + Sync + 'static, U, S: Store<T>>(
 /// Uses HPTT-inspired blocked permutation with bilateral dimension fusion,
 /// cache-aware blocking, and optimal loop ordering. The permutation is split
 /// across the budget of `exec`, at the width the token's dispatch cost
-/// justifies for the copy: contiguous copies use
-/// [`copy_ns_per_element`](crate::copy_ns_per_element) times their elements,
-/// while strided or transposing layouts and footprints past L2 use the
-/// plan-aware [`copy_ns_per_element_for_plan`](crate::copy_ns_per_element_for_plan)
-/// rate; a small copy stays on the calling thread. A caller that wants a large copy on one thread passes
-/// [`Exec::serial`] or narrows the token with [`Exec::limit`].
+/// justifies for the copy. A single contiguous run uses the `Copy` row
+/// ([`copy_ns_per_element`](crate::copy_ns_per_element) times its element count)
+/// at every footprint. Other walks use
+/// [`copy_ns_per_element_for_plan`](crate::copy_ns_per_element_for_plan);
+/// crossing L2 changes only the per-run term on host classes that have one.
+/// A small copy stays on the calling thread. To keep a large copy on one
+/// thread, pass [`Exec::serial`] or narrow the token with [`Exec::limit`].
 /// A contiguous copy uses one `memcpy` per range of the narrowed token, or a
 /// single `memcpy` on the calling thread when that token is serial.
 ///

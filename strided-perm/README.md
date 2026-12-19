@@ -37,12 +37,13 @@ describe is written exactly once, through raw pointers only.
 across at most `budget` tasks of that pool. The width is the token's decision
 (`Exec::width_for`): the serial time of the copy against the dispatch cost of one
 section, so a small copy stays on the calling thread. The serial estimate is
-layout- and footprint-aware: a contiguous copy uses `copy_ns_per_element()` (the
-rate of the detected `HostClass`) times its elements, while a strided or
-transposing walk, or a working set past the class's L2, is priced from its run
-length and bytes by `copy_ns_per_element_for_plan()`. A caller that wants a large copy on one thread passes a
-serial token or narrows the token with `Exec::limit`. Without the `parallel`
-feature every token runs inline.
+layout- and footprint-aware: a single contiguous run uses
+`copy_ns_per_element()` (the `Copy` row for the detected `HostClass`) times its
+elements at every footprint. Other walks use `copy_ns_per_element_for_plan()`;
+crossing L2 changes only the per-run term on host classes that have one. A
+caller that wants a large copy on one thread passes a serial token or narrows
+the token with `Exec::limit`. Without the `parallel` feature every token runs
+inline.
 
 ```toml
 [dependencies]
