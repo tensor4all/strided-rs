@@ -86,7 +86,8 @@ struct Axis {
 }
 
 /// `(leading run length, that run is the whole walk)` of a raw layout pair,
-/// using the destination-stride-ordered fused walk of `CopyPlan`.
+/// using the destination-stride-ordered fused walk of `CopyPlan`. The
+/// standalone permutation engine prices its own plan walk, not this one.
 ///
 /// Size-one axes are dropped, remaining axes are ordered by destination stride
 /// (stable, as the fusion walk does), and axes contiguous in both layouts are
@@ -176,7 +177,14 @@ fn span_elements(dims: &[usize], strides: &[isize]) -> usize {
 }
 
 /// Serial time of one copy over the raw layout pair for destination element `D`
-/// and source element `S`, priced for `host`.
+/// and source element `S`, priced for `host` from the walk the permutation
+/// engine actually takes (`crate::hptt::permutation_walk_runs`).
+///
+/// `copy_walk_runs` describes `CopyPlan`'s fused walk instead, which orders
+/// axes by signed destination stride; the engine fuses in input order and
+/// walks its `ConstStride1` inner axis first, so the two can differ (for
+/// example `[128, 128]` with `[-1, -256]` on both sides: one-element runs for
+/// `CopyPlan`, 128-element runs for the engine).
 pub(crate) fn serial_cost_for_layout<D, S>(
     host: HostClass,
     dims: &[usize],
@@ -187,7 +195,7 @@ pub(crate) fn serial_cost_for_layout<D, S>(
         .iter()
         .try_fold(1usize, |n, &d| n.checked_mul(d))
         .unwrap_or(usize::MAX);
-    let (run_len, one_run) = copy_walk_runs(dims, dst_strides, src_strides);
+    let (run_len, one_run) = crate::hptt::permutation_walk_runs(dims, src_strides, dst_strides);
     let rate = if one_run {
         copy_ns_per_element_of(host)
     } else {

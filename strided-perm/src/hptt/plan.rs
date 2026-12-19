@@ -246,6 +246,70 @@ pub(crate) fn build_permute_plan(
     }
 }
 
+/// `(leading run length, that run is the whole walk)` of the traversal
+/// `build_permute_plan` and the executor actually take for the raw layout
+/// pair.
+///
+/// This is separate from `strided-perm::cost::copy_walk_runs`, which describes
+/// `CopyPlan`'s destination-stride-ordered fused walk: the permutation engine
+/// fuses in input order, picks the stride-1 axis by smallest absolute stride,
+/// and its `ConstStride1` leaf walks that axis first. The leaf run is extended
+/// only by outer loop levels that continue the same unit step on both sides,
+/// in the order the recursive executor visits them (innermost first).
+pub(crate) fn permutation_walk_runs(
+    dims: &[usize],
+    src_strides: &[isize],
+    dst_strides: &[isize],
+) -> (usize, bool) {
+    let Ok(fusion) = plan_bilateral_fusion(dims, src_strides, dst_strides) else {
+        return (1, false);
+    };
+    let fused_dims = fusion.dims;
+    let fused_src = fusion.src_strides;
+    let fused_dst = fusion.dst_strides;
+    if fused_dims.is_empty() {
+        // Rank 0 / all size-one axes: one scalar visit.
+        return (1, true);
+    }
+
+    let dim_a = find_stride1_dim(&fused_dims, &fused_src);
+    let dim_b = find_stride1_dim(&fused_dims, &fused_dst);
+    if dim_a != dim_b && fused_src[dim_a] == 1 && fused_dst[dim_b] == 1 {
+        // Transpose and grouped-transpose leaves cross the two unit-stride
+        // axes, so a stretch adjacent on both sides is one element.
+        return (1, false);
+    }
+
+    let inner_dim = dim_a;
+    let loop_order = compute_loop_order_const(&fused_dims, &fused_src, &fused_dst, inner_dim);
+    let leaf = (
+        fused_dims[inner_dim],
+        fused_dst[inner_dim],
+        fused_src[inner_dim],
+    );
+    let mut len = 1usize;
+    let mut signs = None;
+    for (dim, dst, src) in core::iter::once(leaf).chain(
+        loop_order
+            .iter()
+            .rev()
+            .map(|&axis| (fused_dims[axis], fused_dst[axis], fused_src[axis])),
+    ) {
+        if dim == 1 {
+            continue;
+        }
+        let axis_signs = (dst < 0, src < 0);
+        if dst.unsigned_abs() != len
+            || src.unsigned_abs() != len
+            || *signs.get_or_insert(axis_signs) != axis_signs
+        {
+            return (len, false);
+        }
+        len = len.saturating_mul(dim);
+    }
+    (len, true)
+}
+
 /// Find the dimension with the smallest absolute stride among non-trivial dims.
 fn find_stride1_dim(dims: &[usize], strides: &[isize]) -> usize {
     dims.iter()

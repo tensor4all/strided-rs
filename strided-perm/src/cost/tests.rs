@@ -88,7 +88,7 @@ fn cost_is_monotone_in_bytes_and_stride_irregularity() {
     assert!(at_l2 < beyond);
     let rate = |dims: &[usize]| {
         let stride = dims[1] as isize;
-        let (run, one_run) = copy_walk_runs(dims, &[1, stride], &[stride, 1]);
+        let (run, one_run) = crate::hptt::permutation_walk_runs(dims, &[stride, 1], &[1, stride]);
         let bytes = 2 * span_elements(dims, &[1, stride]) * size_of::<f64>();
         if one_run {
             copy_ns_per_element_of(host)
@@ -110,4 +110,91 @@ fn cost_is_monotone_in_bytes_and_stride_irregularity() {
     assert_eq!(transposed, Duration::from_secs_f64(elements * 0.781 * 1e-9));
     assert!(contiguous < strided4);
     assert!(strided4 < transposed);
+}
+
+/// A negative/gapped pair must be priced by the run length the permutation
+/// engine actually walks, not by `CopyPlan`'s signed destination-stride order.
+/// `[128, 128]` with `[-1, -256]` on both sides: `CopyPlan` puts `-256` first
+/// and sees one-element runs, while the engine's `ConstStride1` leaf copies
+/// the `-1` axis of 128 adjacent elements before stepping to the next run.
+#[test]
+fn engine_copy_prices_its_128_element_runs_not_one_element_runs() {
+    let host = HostClass::X86_64Avx512;
+    let row = copy_ns_per_element_of(host);
+    let dims = [128usize, 128];
+    let strides = [-1isize, -256];
+    assert_eq!(copy_walk_runs(&dims, &strides, &strides), (1, false));
+    assert_eq!(
+        crate::hptt::permutation_walk_runs(&dims, &strides, &strides),
+        (128, false)
+    );
+    let spans = 1 + 127 * 1 + 127 * 256;
+    let bytes = 2 * spans * size_of::<f64>();
+    assert!(bytes <= COPY_L2_BYTES);
+    let expected_rate = row + COPY_NS_PER_RUN_RESIDENT / 128.0;
+    assert_eq!(
+        avx512_cost::<f64>(&dims, &strides, &strides),
+        Duration::from_secs_f64((128 * 128) as f64 * expected_rate * 1e-9)
+    );
+    assert!(
+        avx512_cost::<f64>(&dims, &strides, &strides)
+            < Duration::from_secs_f64((128 * 128) as f64 * (row + COPY_NS_PER_RUN_RESIDENT) * 1e-9)
+    );
+}
+
+/// The plan rates reproduce the recorded transposing-copy measurements of
+/// strided-rs#363 within 1.25x, switch from the in-L2 hit line to the DRAM
+/// line at [`COPY_L2_BYTES`], and keep the row for every class without a
+/// per-run calibration.
+#[test]
+fn plan_rates_match_recorded_transpose_measurements() {
+    let avx512 = HostClass::X86_64Avx512;
+    let row = copy_ns_per_element_of(avx512);
+    // #363 measures, in ns per element: 64 -> 0.65-0.68, 128 -> 0.78,
+    // 256 -> 0.90-0.94, 512 -> 3.09-3.24, 1024 -> 2.91-3.07.
+    for (n, measured) in [
+        (64usize, (0.65, 0.68)),
+        (128, (0.78, 0.78)),
+        (256, (0.90, 0.94)),
+        (512, (3.09, 3.24)),
+        (1024, (2.91, 3.07)),
+    ] {
+        let bytes = 2 * n * n * size_of::<f64>();
+        let rate = copy_ns_per_element_for_plan(avx512, bytes, 1);
+        assert!(
+            (measured.0 / 1.25..=measured.1 * 1.25).contains(&rate),
+            "{n} x {n}: the plan prices itself at {rate} ns per element, outside 1.25x \
+             of the {measured:?} measured"
+        );
+    }
+    assert_eq!(
+        copy_ns_per_element_for_plan(avx512, COPY_L2_BYTES, 1),
+        row + COPY_NS_PER_RUN_RESIDENT
+    );
+    assert_eq!(
+        copy_ns_per_element_for_plan(avx512, COPY_L2_BYTES + 1, 1),
+        COPY_BEYOND_L2_NS_PER_RUN
+    );
+    assert_eq!(
+        copy_ns_per_element_for_plan(avx512, 4 << 20, 16),
+        row + (COPY_BEYOND_L2_NS_PER_RUN - row) / 16.0
+    );
+    for run_len in [1usize, 2, 7, 64, 1024, usize::MAX] {
+        assert!(copy_ns_per_element_for_plan(avx512, 4 << 20, run_len) >= row);
+    }
+    for class in [
+        HostClass::Aarch64Apple,
+        HostClass::X86_64Scalar,
+        HostClass::Aarch64,
+        HostClass::Generic,
+    ] {
+        for (bytes, run_len) in [(0usize, 1usize), (4 << 20, 1), (usize::MAX >> 8, 1_000_000)] {
+            assert_eq!(
+                copy_ns_per_element_for_plan(class, bytes, run_len),
+                copy_ns_per_element_of(class),
+                "{} has no per-run term",
+                class.name()
+            );
+        }
+    }
 }

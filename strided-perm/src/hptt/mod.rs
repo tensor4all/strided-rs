@@ -19,5 +19,5 @@ mod plan;
 mod store;
 
 pub(crate) use execute::execute_permute_blocked;
-pub(crate) use plan::build_permute_plan;
+pub(crate) use plan::{build_permute_plan, permutation_walk_runs};
 pub(crate) use store::{ConjStore, PlainStore, Store};

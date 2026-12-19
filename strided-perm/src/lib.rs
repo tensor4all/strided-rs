@@ -19,11 +19,12 @@
 //! of one section (`Exec::width_for`). The serial estimate is layout- and
 //! footprint-aware: a contiguous copy uses [`copy_ns_per_element`] times its
 //! elements, while a strided or transposing walk (or one past the class's L2)
-//! is priced by [`copy_ns_per_element_for_plan`] from
-//! [`copy_walk_runs`] and the working set, so a copy too small to repay a
-//! fan-out runs on the calling thread whatever the budget. The crate never
-//! reaches a global pool; pass `Exec::serial()` for a copy on the calling
-//! thread.
+//! is priced by [`copy_ns_per_element_for_plan`] from the run length of the
+//! permutation engine's own planned walk and the working set, so a copy too
+//! small to repay a fan-out runs on the calling thread whatever the budget.
+//! [`copy_walk_runs`] exposes the same run calculation for `CopyPlan`'s
+//! destination-stride-ordered fused walk. The crate never reaches a global pool;
+//! pass `Exec::serial()` for a copy on the calling thread.
 
 mod copy;
 mod cost;
