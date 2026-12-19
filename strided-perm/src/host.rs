@@ -52,8 +52,8 @@ pub const fn copy_ns_per_element_of(class: HostClass) -> f64 {
 ///
 /// The `Copy` class of the strided stack (`strided_basic::execution::KernelClass`
 /// holds the class table; this crate sits below it and owns the one rate it
-/// needs). `copy_into*` multiply it by the element count and ask the token
-/// whether one section pays.
+/// needs). A contiguous plan multiplies it by the element count; strided and
+/// beyond-L2 plans use [`copy_ns_per_element_for_plan`](crate::copy_ns_per_element_for_plan).
 pub fn copy_ns_per_element() -> f64 {
     copy_ns_per_element_of(HostClass::detect())
 }

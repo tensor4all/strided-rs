@@ -29,7 +29,7 @@ use crate::raw_ops::{
     PairTiles, PairTraversal, Route, SpilledTiles,
 };
 use crate::{ElementOpApply, Exec, RawStridedMut, RawStridedRef, Result, StridedError};
-use strided_perm::HostClass;
+use strided_perm::{copy_ns_per_element_for_plan, copy_walk_runs, HostClass};
 
 // Same pattern as map_view.rs / outer_product.rs: inline storage in both
 // feature configurations. Only `compile` touches these; `execute*` never
@@ -204,6 +204,10 @@ pub struct CopyPlan {
     /// where the element types are known.
     dst_span: usize,
     src_span: usize,
+    /// Leading contiguous run length of the fused walk and whether it is the
+    /// whole walk, frozen at compile by the shared `strided-perm` cost model.
+    run_len: usize,
+    one_run: bool,
 }
 
 impl CopyPlan {
@@ -297,6 +301,7 @@ impl CopyPlan {
             return Err(StridedError::NonInjectiveOutputLayout);
         }
         let fused = fuse_pair_traversal(dims, dst_strides, src_strides);
+        let (run_len, one_run) = copy_walk_runs(dims, dst_strides, src_strides);
         Ok(Self {
             dims: dims.into(),
             dst_strides: dst_strides.into(),
@@ -304,6 +309,8 @@ impl CopyPlan {
             fused,
             dst_span: span_elements(dims, dst_strides),
             src_span: span_elements(dims, src_strides),
+            run_len,
+            one_run,
         })
     }
 
@@ -349,7 +356,13 @@ impl CopyPlan {
     /// The element size is the one fact `compile` cannot know, so the footprint
     /// in bytes is formed here from the compiled span; nothing is probed.
     fn ns_per_element_on<D, S>(&self, host: HostClass) -> f64 {
-        plan_ns_per_element::<D, S>(host, &self.fused, self.dst_span, self.src_span)
+        plan_ns_per_element::<D, S>(
+            host,
+            self.one_run,
+            self.run_len,
+            self.dst_span,
+            self.src_span,
+        )
     }
 
     /// Check the per-call facts: the supplied views must carry exactly the
@@ -528,6 +541,9 @@ impl CopyPlan {
 /// `[-1, -512]` over `[512, 512]` with `-512` fastest (strided-rs#364 review).
 /// That walk's runs are one element long, and it is priced as the strided walk it
 /// is.
+/// The fused walk's run length and whole-walk flag, used by the tests to check
+/// the cached values [`CopyPlan::compile`] obtained from `strided-perm`.
+#[cfg(test)]
 fn walk_runs(fused: &PairTraversal) -> (usize, bool) {
     /// `(leading run length, that run is the whole walk)`.
     fn runs(axes: impl Iterator<Item = (usize, isize, isize)>) -> (usize, bool) {
@@ -564,6 +580,7 @@ fn walk_runs(fused: &PairTraversal) -> (usize, bool) {
 
 /// The axes of a fused walk in replay order (axis 0 fastest) as
 /// `(extent, destination stride, source stride)`.
+#[cfg(test)]
 fn inline_axes(layout: &FusedPairLayout) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
     (0..layout.rank).map(move |axis| {
         (
@@ -575,30 +592,30 @@ fn inline_axes(layout: &FusedPairLayout) -> impl Iterator<Item = (usize, isize, 
 }
 
 /// [`inline_axes`] for the spilled traversal.
+#[cfg(test)]
 fn spilled_axes(axes: &[FusedAxis]) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
     axes.iter().map(|axis| (axis.dim, axis.dst, axis.src))
 }
 
-/// Serial rate a copy-shaped plan prices itself at on `host`, from the three
-/// facts `compile` froze in its fused layout and spans: whether the whole walk is
-/// one contiguous run, the length of its runs, and the working set in bytes.
+/// Serial rate a copy-shaped plan prices itself at on `host`, from the run
+/// structure and spans frozen at compile: the shared `strided-perm` model.
 ///
 /// [`CopyPlan`] and [`UpdatePlan`] both replay [`replay_fused`], so both ask their
-/// rate here (strided-rs#364).
+/// rate here (strided-rs#364, #585).
 fn plan_ns_per_element<D, S>(
     host: HostClass,
-    fused: &PairTraversal,
+    one_run: bool,
+    run_len: usize,
     dst_span: usize,
     src_span: usize,
 ) -> f64 {
-    let (run_len, one_run) = walk_runs(fused);
     if one_run {
         return KernelClass::Copy.ns_per_element_of(host);
     }
     let bytes = dst_span
         .saturating_mul(size_of::<D>())
         .saturating_add(src_span.saturating_mul(size_of::<S>()));
-    crate::cost::copy_ns_per_element_for_plan(host, bytes, run_len)
+    copy_ns_per_element_for_plan(host, bytes, run_len)
 }
 
 /// Serial time of one replay over `dims` at `ns_per_element`: the element count
@@ -691,6 +708,9 @@ pub struct UpdatePlan {
     /// replay, where the element types are known.
     dst_span: usize,
     src_span: usize,
+    /// Leading run length and whether the walk is one run, as on [`CopyPlan`].
+    run_len: usize,
+    one_run: bool,
 }
 
 impl UpdatePlan {
@@ -716,6 +736,7 @@ impl UpdatePlan {
             return Err(StridedError::NonInjectiveOutputLayout);
         }
         let fused = fuse_pair_traversal(dims, dst_strides, src_strides);
+        let (run_len, one_run) = copy_walk_runs(dims, dst_strides, src_strides);
         Ok(Self {
             dims: dims.into(),
             dst_strides: dst_strides.into(),
@@ -723,6 +744,8 @@ impl UpdatePlan {
             fused,
             dst_span: span_elements(dims, dst_strides),
             src_span: span_elements(dims, src_strides),
+            run_len,
+            one_run,
         })
     }
 
@@ -759,7 +782,13 @@ impl UpdatePlan {
     /// [`replay_fused`] and a caller that paid the line per run on one would pay
     /// it on the other (strided-rs#364).
     fn ns_per_element_on<D, S>(&self, host: HostClass) -> f64 {
-        plan_ns_per_element::<D, S>(host, &self.fused, self.dst_span, self.src_span)
+        plan_ns_per_element::<D, S>(
+            host,
+            self.one_run,
+            self.run_len,
+            self.dst_span,
+            self.src_span,
+        )
     }
 
     /// Check the per-call facts, then replay the compiled traversal, priced for

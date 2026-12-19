@@ -663,10 +663,14 @@ fn a_plan_prices_itself_by_its_runs_and_its_footprint() {
             < single.ns_per_element_on::<f64, f64>(avx512),
         "runs of four elements walk a quarter of the lines of one-element runs"
     );
+    // The AVX-2 class has the same per-run term, so its plan rate is above its row.
+    assert!(
+        strided.ns_per_element_on::<f64, f64>(HostClass::X86_64Avx2)
+            > KernelClass::Copy.ns_per_element_of(HostClass::X86_64Avx2)
+    );
     // A class without a per-run term prices the same plan at its row.
     for class in [
         HostClass::Aarch64Apple,
-        HostClass::X86_64Avx2,
         HostClass::X86_64Scalar,
         HostClass::Aarch64,
         HostClass::Generic,
@@ -1140,7 +1144,7 @@ fn the_contiguous_exemption_is_the_walk_the_replay_takes() {
         if walk_streams(&walk) {
             assert_eq!(rate, row, "{name}: a streamed walk keeps the row");
         } else {
-            let expected = crate::cost::copy_ns_per_element_for_plan(
+            let expected = strided_perm::copy_ns_per_element_for_plan(
                 avx512,
                 plan_footprint(dims, dst_strides, src_strides, 8),
                 walked_run,
