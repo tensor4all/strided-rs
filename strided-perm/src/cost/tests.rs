@@ -128,7 +128,7 @@ fn engine_copy_prices_its_128_element_runs_not_one_element_runs() {
         crate::hptt::permutation_walk_runs(&dims, &strides, &strides),
         (128, false)
     );
-    let spans = 1 + 127 * 1 + 127 * 256;
+    let spans = 1 + 127 + 127 * 256;
     let bytes = 2 * spans * size_of::<f64>();
     assert!(bytes <= COPY_L2_BYTES);
     let expected_rate = row + COPY_NS_PER_RUN_RESIDENT / 128.0;
