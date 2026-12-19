@@ -38,17 +38,17 @@ const COPY_NS_PER_RUN_RESIDENT: f64 = 0.61;
 /// Serial throughput of a copy in nanoseconds per element on `host` for a plan
 /// whose source and destination span `bytes` bytes together and whose walk covers
 /// `run_len` elements per run: `Copy` row + one cache line per run (a hit line
-/// while the working set fits [`COPY_L2_BYTES`], one DRAM line past it), i.e. the
+/// while the working set fits `COPY_L2_BYTES`, one DRAM line past it), i.e. the
 /// `segments * per_segment + elements * per_element` cost of strided-rs#364
 /// divided by `elements`, since `segments = elements / run_len`.
 ///
 /// A run is a contiguous stretch of the walk on both sides; a transposing plan
 /// walks one element per run, so it pays a cache line per element. Inside the
-/// class's L2 that line is a hit ([`COPY_NS_PER_RUN_RESIDENT`]); past it the plan
+/// class's L2 that line is a hit (`COPY_NS_PER_RUN_RESIDENT`); past it the plan
 /// touches a new line per element and the line costs
-/// [`COPY_BEYOND_L2_NS_PER_RUN`] minus the row.
+/// `COPY_BEYOND_L2_NS_PER_RUN` minus the row.
 ///
-/// Past [`COPY_L2_BYTES`] this is a calibration of the *tiled* transposing path;
+/// Past `COPY_L2_BYTES` this is a calibration of the *tiled* transposing path;
 /// a transposing `n x n` `f64` copy measures 2.33-2.45 ns per element at `n` =
 /// 512 and 1024 on the Zen 5 host of
 /// `docs/worklogs/2026-11-09-issue-364-copy-plan-footprint.md`, and 2.91-3.24 on
