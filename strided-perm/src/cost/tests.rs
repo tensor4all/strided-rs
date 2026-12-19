@@ -114,16 +114,16 @@ fn cost_is_monotone_in_bytes_and_stride_irregularity() {
 
 /// A negative/gapped pair must be priced by the run length the permutation
 /// engine actually walks, not by `CopyPlan`'s signed destination-stride order.
-/// `[128, 128]` with `[-1, -256]` on both sides: `CopyPlan` puts `-256` first
-/// and sees one-element runs, while the engine's `ConstStride1` leaf copies
-/// the `-1` axis of 128 adjacent elements before stepping to the next run.
+/// `[128, 128]` with `[-1, -256]` on both sides: destination-stride order
+/// would put `-256` first and see one-element runs, while the engine's
+/// `ConstStride1` leaf copies the `-1` axis of 128 adjacent elements before
+/// stepping to the next run.
 #[test]
 fn engine_copy_prices_its_128_element_runs_not_one_element_runs() {
     let host = HostClass::X86_64Avx512;
     let row = copy_ns_per_element_of(host);
     let dims = [128usize, 128];
     let strides = [-1isize, -256];
-    assert_eq!(copy_walk_runs(&dims, &strides, &strides), (1, false));
     assert_eq!(
         crate::hptt::permutation_walk_runs(&dims, &strides, &strides),
         (128, false)

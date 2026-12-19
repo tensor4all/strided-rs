@@ -250,12 +250,11 @@ pub(crate) fn build_permute_plan(
 /// `build_permute_plan` and the executor actually take for the raw layout
 /// pair.
 ///
-/// This is separate from `strided-perm::cost::copy_walk_runs`, which describes
-/// `CopyPlan`'s destination-stride-ordered fused walk: the permutation engine
-/// fuses in input order, picks the stride-1 axis by smallest absolute stride,
-/// and its `ConstStride1` leaf walks that axis first. The leaf run is extended
-/// only by outer loop levels that continue the same unit step on both sides,
-/// in the order the recursive executor visits them (innermost first).
+/// The permutation engine fuses in input order, picks the stride-1 axis by
+/// smallest absolute stride, and its `ConstStride1` leaf walks that axis first.
+/// The leaf run is extended only by outer loop levels that continue the same
+/// unit step on both sides, in the order the recursive executor visits them
+/// (innermost first).
 pub(crate) fn permutation_walk_runs(
     dims: &[usize],
     src_strides: &[isize],

@@ -22,8 +22,7 @@
 //! is priced by [`copy_ns_per_element_for_plan`] from the run length of the
 //! permutation engine's own planned walk and the working set, so a copy too
 //! small to repay a fan-out runs on the calling thread whatever the budget.
-//! [`copy_walk_runs`] exposes the same run calculation for `CopyPlan`'s
-//! destination-stride-ordered fused walk. The crate never reaches a global pool;
+//! The crate never reaches a global pool;
 //! pass `Exec::serial()` for a copy on the calling thread.
 
 mod copy;
@@ -36,7 +35,7 @@ mod hptt;
 pub use copy::{
     copy_conj_into, copy_conj_into_uninit, copy_into, copy_into_col_major, copy_into_uninit,
 };
-pub use cost::{copy_ns_per_element_for_plan, copy_walk_runs};
+pub use cost::copy_ns_per_element_for_plan;
 pub use fuse::{plan_bilateral_fusion, BilateralFusionPlan, FusionPlanError};
 pub use host::{copy_ns_per_element, copy_ns_per_element_of, HostClass};
 // Re-export the placement types that appear in the public signatures, so a

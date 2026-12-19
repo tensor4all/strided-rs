@@ -7,8 +7,6 @@
 use core::mem::size_of;
 use core::time::Duration;
 
-use tinyvec::TinyVec;
-
 use crate::host::{copy_ns_per_element_of, HostClass};
 
 /// Working set, in bytes, past which a copy pays L3/DRAM traffic instead of the
@@ -78,95 +76,6 @@ pub fn copy_ns_per_element_for_plan(host: HostClass, bytes: usize, run_len: usiz
     row + per_run / run_len.max(1) as f64
 }
 
-#[derive(Clone, Copy, Default)]
-struct Axis {
-    dim: usize,
-    dst: isize,
-    src: isize,
-}
-
-/// `(leading run length, that run is the whole walk)` of a raw layout pair,
-/// using the destination-stride-ordered fused walk of `CopyPlan`. The
-/// standalone permutation engine prices its own plan walk, not this one.
-///
-/// Size-one axes are dropped, remaining axes are ordered by destination stride
-/// (stable, as the fusion walk does), and axes contiguous in both layouts are
-/// merged. The leading run then extends while both strides are the current run
-/// length with one consistent direction sign.
-pub fn copy_walk_runs(
-    dims: &[usize],
-    dst_strides: &[isize],
-    src_strides: &[isize],
-) -> (usize, bool) {
-    debug_assert!(dims.len() == dst_strides.len() && dims.len() == src_strides.len());
-    let mut axes: TinyVec<[Axis; strided_view::INLINE_RANK]> = TinyVec::with_capacity(dims.len());
-    for axis in 0..dims.len() {
-        if dims[axis] == 1 {
-            continue;
-        }
-        if dims[axis] == 0 {
-            axes.clear();
-            axes.push(Axis {
-                dim: 0,
-                dst: 0,
-                src: 0,
-            });
-            break;
-        }
-        let entry = Axis {
-            dim: dims[axis],
-            dst: dst_strides[axis],
-            src: src_strides[axis],
-        };
-        let mut position = axes.len();
-        while position > 0 && axes[position - 1].dst > entry.dst {
-            position -= 1;
-        }
-        axes.insert(position, entry);
-    }
-    if axes.is_empty() {
-        axes.push(Axis {
-            dim: 1,
-            dst: 0,
-            src: 0,
-        });
-    }
-    let mut fused = 0usize;
-    for axis in 1..axes.len() {
-        let next = axes[axis];
-        let current = axes[fused];
-        let merged = isize::try_from(current.dim)
-            .ok()
-            .filter(|&extent| {
-                current.dst.checked_mul(extent) == Some(next.dst)
-                    && current.src.checked_mul(extent) == Some(next.src)
-            })
-            .and_then(|_| current.dim.checked_mul(next.dim));
-        if let Some(merged) = merged {
-            axes[fused].dim = merged;
-        } else {
-            fused += 1;
-            axes[fused] = next;
-        }
-    }
-    let mut len = 1usize;
-    let mut signs = None;
-    for axis in &axes[..=fused] {
-        if axis.dim == 1 {
-            continue;
-        }
-        let axis_signs = (axis.dst < 0, axis.src < 0);
-        if axis.dst.unsigned_abs() != len
-            || axis.src.unsigned_abs() != len
-            || *signs.get_or_insert(axis_signs) != axis_signs
-        {
-            return (len, false);
-        }
-        len = len.saturating_mul(axis.dim);
-    }
-    (len, true)
-}
-
 /// Elements one side of a layout spans: `1 + sum((dim - 1) * |stride|)`.
 fn span_elements(dims: &[usize], strides: &[isize]) -> usize {
     dims.iter()
@@ -179,12 +88,6 @@ fn span_elements(dims: &[usize], strides: &[isize]) -> usize {
 /// Serial time of one copy over the raw layout pair for destination element `D`
 /// and source element `S`, priced for `host` from the walk the permutation
 /// engine actually takes (`crate::hptt::permutation_walk_runs`).
-///
-/// `copy_walk_runs` describes `CopyPlan`'s fused walk instead, which orders
-/// axes by signed destination stride; the engine fuses in input order and
-/// walks its `ConstStride1` inner axis first, so the two can differ (for
-/// example `[128, 128]` with `[-1, -256]` on both sides: one-element runs for
-/// `CopyPlan`, 128-element runs for the engine).
 pub(crate) fn serial_cost_for_layout<D, S>(
     host: HostClass,
     dims: &[usize],

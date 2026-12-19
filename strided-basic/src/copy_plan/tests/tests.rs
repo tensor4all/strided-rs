@@ -701,6 +701,14 @@ fn a_plan_prices_itself_by_its_runs_and_its_footprint() {
     );
 }
 
+#[test]
+fn copy_plan_keeps_destination_stride_order_for_negative_strides() {
+    let dims = [128usize, 128];
+    let strides = [-1isize, -256];
+    let plan = CopyPlan::compile(&dims, &strides, &strides).unwrap();
+    assert_eq!(walk_runs(&plan.fused), (1, false));
+}
+
 /// The working set of a layout pair in bytes, as the plan forms it, for the
 /// tests that must sit past the class's L2.
 fn plan_footprint(

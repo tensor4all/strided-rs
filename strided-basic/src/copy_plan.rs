@@ -29,7 +29,7 @@ use crate::raw_ops::{
     PairTiles, PairTraversal, Route, SpilledTiles,
 };
 use crate::{ElementOpApply, Exec, RawStridedMut, RawStridedRef, Result, StridedError};
-use strided_perm::{copy_ns_per_element_for_plan, copy_walk_runs, HostClass};
+use strided_perm::{copy_ns_per_element_for_plan, HostClass};
 
 // Same pattern as map_view.rs / outer_product.rs: inline storage in both
 // feature configurations. Only `compile` touches these; `execute*` never
@@ -301,7 +301,7 @@ impl CopyPlan {
             return Err(StridedError::NonInjectiveOutputLayout);
         }
         let fused = fuse_pair_traversal(dims, dst_strides, src_strides);
-        let (run_len, one_run) = copy_walk_runs(dims, dst_strides, src_strides);
+        let (run_len, one_run) = walk_runs(&fused);
         Ok(Self {
             dims: dims.into(),
             dst_strides: dst_strides.into(),
@@ -541,9 +541,6 @@ impl CopyPlan {
 /// `[-1, -512]` over `[512, 512]` with `-512` fastest (strided-rs#364 review).
 /// That walk's runs are one element long, and it is priced as the strided walk it
 /// is.
-/// The fused walk's run length and whole-walk flag, used by the tests to check
-/// the cached values [`CopyPlan::compile`] obtained from `strided-perm`.
-#[cfg(test)]
 fn walk_runs(fused: &PairTraversal) -> (usize, bool) {
     /// `(leading run length, that run is the whole walk)`.
     fn runs(axes: impl Iterator<Item = (usize, isize, isize)>) -> (usize, bool) {
@@ -580,7 +577,6 @@ fn walk_runs(fused: &PairTraversal) -> (usize, bool) {
 
 /// The axes of a fused walk in replay order (axis 0 fastest) as
 /// `(extent, destination stride, source stride)`.
-#[cfg(test)]
 fn inline_axes(layout: &FusedPairLayout) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
     (0..layout.rank).map(move |axis| {
         (
@@ -592,7 +588,6 @@ fn inline_axes(layout: &FusedPairLayout) -> impl Iterator<Item = (usize, isize, 
 }
 
 /// [`inline_axes`] for the spilled traversal.
-#[cfg(test)]
 fn spilled_axes(axes: &[FusedAxis]) -> impl Iterator<Item = (usize, isize, isize)> + '_ {
     axes.iter().map(|axis| (axis.dim, axis.dst, axis.src))
 }
@@ -609,7 +604,8 @@ fn plan_ns_per_element<D, S>(
     dst_span: usize,
     src_span: usize,
 ) -> f64 {
-    if one_run {
+    if one_run || run_len == 0 {
+        // A default-constructed plan has run_len 0 and prices at the row.
         return KernelClass::Copy.ns_per_element_of(host);
     }
     let bytes = dst_span
@@ -736,7 +732,7 @@ impl UpdatePlan {
             return Err(StridedError::NonInjectiveOutputLayout);
         }
         let fused = fuse_pair_traversal(dims, dst_strides, src_strides);
-        let (run_len, one_run) = copy_walk_runs(dims, dst_strides, src_strides);
+        let (run_len, one_run) = walk_runs(&fused);
         Ok(Self {
             dims: dims.into(),
             dst_strides: dst_strides.into(),
