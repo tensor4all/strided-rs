@@ -47,7 +47,7 @@ inline.
 
 ```toml
 [dependencies]
-strided-perm = { version = "0.18", features = ["parallel"] }
+strided-perm = { version = "0.19", features = ["parallel"] }
 ```
 
 ```rust
