@@ -39,8 +39,8 @@ Add the crates you use from crates.io, for example:
 
 ```toml
 [dependencies]
-strided-view = "0.18"
-strided-kernel = "0.18"
+strided-view = "0.19"
+strided-kernel = "0.19"
 ```
 
 ## Documentation
