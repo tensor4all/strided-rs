@@ -17,6 +17,12 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
   VJP carries no per-element branch on the weight or the mean. Same values as before.
 - New bench `strided-nn/benches/row_families.rs`.
 
+## 0.19.1
+
+Release all seven published crates from the same commit and pin their internal
+requirements to `=0.19.1`. The published 0.19.0 `strided-basic` referenced a
+copy-cost helper missing from the published `strided-perm` 0.19.0 (#583).
+
 ## 0.19.0 - 2026-12-16
 
 ### `strided-nn`: `SoftmaxRow` / `NormRow` row families; activations on `elem-simd-math`
