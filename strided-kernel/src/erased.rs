@@ -3427,6 +3427,13 @@ mod tests {
         assert_visits_every_element(&col_major, &[2, 3], &[1, 2], 0, 6, true);
         // Contiguous row-major, zero at the first element.
         assert_visits_every_element(&col_major, &[2, 3], &[3, 1], 0, 6, true);
+        // Contiguous with a nonzero origin and zeros in storage outside the view.
+        let padded = [0i32, 1, 2, 3, 4, 0];
+        assert_visits_every_element(&padded, &[2, 2], &[1, 2], 1, 4, false);
+        let padded_zero = [9i32, 0, 2, 3, 4, 9];
+        assert_visits_every_element(&padded_zero, &[2, 2], &[1, 2], 1, 4, true);
+        // Singleton axes ignore their stride in contiguity detection.
+        assert_visits_every_element(&padded, &[2, 1, 2], &[1, 99, 2], 1, 4, false);
         // Non-contiguous with holes, zero at the first reachable element.
         let holed = [0i32, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6];
         assert_visits_every_element(&holed, &[2, 3], &[2, 4], 0, 6, true);

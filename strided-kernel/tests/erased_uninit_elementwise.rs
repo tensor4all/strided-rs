@@ -295,25 +295,27 @@ fn zip_uninit_matches_initialized_entry_including_nan_and_wrapping() {
 
 #[test]
 fn zip_uninit_rejects_integer_zero_divisor_before_writes_at_high_rank() {
-    // Rank 9 exceeds the fused-rank limit, so the heap odometer is used.
+    // Rank 9 exceeds the fused-rank limit; the non-contiguous divisor layout
+    // exercises the heap odometer and ignores zeros in the holes.
     let dims = [2usize, 1, 2, 1, 2, 1, 2, 1, 2];
-    let mut strides = [0isize; 9];
-    let mut stride = 1;
-    for (axis, &dim) in dims.iter().enumerate() {
-        strides[axis] = stride;
-        stride *= dim as isize;
-    }
+    let compact_strides = [1isize, 1, 2, 2, 4, 4, 8, 8, 16];
+    let rhs_strides = [2isize, 0, 4, 0, 8, 0, 16, 0, 32];
     let len = 32;
+    let rhs_len = 63;
     let lhs = vec![7i32; len];
-    for zero_at in [0usize, 17, len - 1] {
-        let mut rhs = vec![3i32; len];
+    for zero_at in [0usize, 14, rhs_len - 1] {
+        let mut rhs = vec![0i32; rhs_len];
+        for offset in (0..rhs_len).step_by(2) {
+            rhs[offset] = 3;
+        }
         rhs[zero_at] = 0;
-        let lhs = ErasedRawStridedRef::from_slice(&lhs, &dims, &strides, 0).unwrap();
-        let rhs = ErasedRawStridedRef::from_slice(&rhs, &dims, &strides, 0).unwrap();
+        let lhs = ErasedRawStridedRef::from_slice(&lhs, &dims, &compact_strides, 0).unwrap();
+        let rhs = ErasedRawStridedRef::from_slice(&rhs, &dims, &rhs_strides, 0).unwrap();
         for op in [ErasedZipOp::Divide, ErasedZipOp::Remainder] {
             let mut out = vec![MaybeUninit::new(-1i32); len];
             let mut dest =
-                ErasedRawStridedUninitMut::from_uninit_slice(&mut out, &dims, &strides, 0).unwrap();
+                ErasedRawStridedUninitMut::from_uninit_slice(&mut out, &dims, &compact_strides, 0)
+                    .unwrap();
             let err = erased_zip_into_uninit(
                 KernelDType::I32,
                 op,

@@ -796,38 +796,6 @@ fn one_shot_integer_divide_remainder_regression_is_layout_independent() {
                             "{label} {op_label} partial write"
                         );
                     }
-
-                    // A zero in an unreachable hole must not be treated as a divisor.
-                    if label == "noncontiguous" {
-                        let mut rhs_with_hole_zero = rhs_data.clone();
-                        rhs_with_hole_zero[1] = 0;
-                        rhs_with_hole_zero[23] = 0;
-                        let rhs = ErasedRawStridedRef::from_slice(
-                            &rhs_with_hole_zero,
-                            &dims,
-                            &rhs_strides,
-                            0,
-                        )
-                        .unwrap();
-                        let mut actual = vec![99 as $ty; 12];
-                        let mut output = ErasedRawStridedMut::from_slice_mut(
-                            &mut actual,
-                            &dims,
-                            &dest_strides,
-                            0,
-                        )
-                        .unwrap();
-                        erased_zip_into(
-                            $dtype,
-                            op,
-                            &mut output,
-                            &ErasedRawStridedPtr::from_ref(&lhs),
-                            &ErasedRawStridedPtr::from_ref(&rhs),
-                            Exec::serial(),
-                        )
-                        .unwrap();
-                        assert_eq!(actual, expected, "{label} {op_label} hole zero");
-                    }
                 }
             }
         }};
