@@ -17,6 +17,13 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
   VJP carries no per-element branch on the weight or the mean. Same values as before.
 - New bench `strided-nn/benches/row_families.rs`.
 
+## 0.19.2
+
+Release all seven published crates from the same commit and pin their internal
+requirements to `=0.19.2`. Bumps past the `strided-kernel` 0.19.1 published
+content mismatch (#604): `src/erased.rs`, `tests/erased_one_shot.rs` and
+`tests/erased_uninit_elementwise.rs` changed on main after 0.19.1 was published.
+
 ## 0.19.1
 
 Release all seven published crates from the same commit and pin their internal
