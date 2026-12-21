@@ -709,10 +709,8 @@ fn one_shot_integer_divide_remainder_regression_is_layout_independent() {
             let dims = [4usize, 3];
             let dest_strides = [1isize, 4];
             let lhs_data: Vec<$ty> = (0..12).map(|i| (i as $ty + 1) * 7).collect();
-            let layouts: [(&str, [isize; 2], usize); 2] = [
-                ("contiguous", [1, 4], 12),
-                ("noncontiguous", [2, 8], 24),
-            ];
+            let layouts: [(&str, [isize; 2], usize); 2] =
+                [("contiguous", [1, 4], 12), ("noncontiguous", [2, 8], 24)];
             for (label, rhs_strides, rhs_len) in layouts {
                 let rhs_offset = |logical: usize| -> usize {
                     let i = logical % 4;
@@ -729,28 +727,14 @@ fn one_shot_integer_divide_remainder_regression_is_layout_independent() {
                     for logical in 0..12 {
                         rhs_data[rhs_offset(logical)] = ((logical + 2) * 3) as $ty;
                     }
-                    let lhs = ErasedRawStridedRef::from_slice(
-                        &lhs_data,
-                        &dims,
-                        &dest_strides,
-                        0,
-                    )
-                    .unwrap();
-                    let rhs = ErasedRawStridedRef::from_slice(
-                        &rhs_data,
-                        &dims,
-                        &rhs_strides,
-                        0,
-                    )
-                    .unwrap();
+                    let lhs = ErasedRawStridedRef::from_slice(&lhs_data, &dims, &dest_strides, 0)
+                        .unwrap();
+                    let rhs =
+                        ErasedRawStridedRef::from_slice(&rhs_data, &dims, &rhs_strides, 0).unwrap();
                     let mut actual = vec![99 as $ty; 12];
-                    let mut output = ErasedRawStridedMut::from_slice_mut(
-                        &mut actual,
-                        &dims,
-                        &dest_strides,
-                        0,
-                    )
-                    .unwrap();
+                    let mut output =
+                        ErasedRawStridedMut::from_slice_mut(&mut actual, &dims, &dest_strides, 0)
+                            .unwrap();
                     erased_zip_into(
                         $dtype,
                         op,
@@ -775,13 +759,9 @@ fn one_shot_integer_divide_remainder_regression_is_layout_independent() {
                     for zero_logical in [0usize, 5, 11] {
                         let mut rhs_with_zero = rhs_data.clone();
                         rhs_with_zero[rhs_offset(zero_logical)] = 0;
-                        let rhs = ErasedRawStridedRef::from_slice(
-                            &rhs_with_zero,
-                            &dims,
-                            &rhs_strides,
-                            0,
-                        )
-                        .unwrap();
+                        let rhs =
+                            ErasedRawStridedRef::from_slice(&rhs_with_zero, &dims, &rhs_strides, 0)
+                                .unwrap();
                         let mut actual = vec![99 as $ty; 12];
                         let mut output = ErasedRawStridedMut::from_slice_mut(
                             &mut actual,
@@ -806,8 +786,15 @@ fn one_shot_integer_divide_remainder_regression_is_layout_independent() {
                             ),
                             other => panic!("unexpected error for {label} {op_label}: {other:?}"),
                         }
-                        assert_eq!(err.to_string(), format!("integer {op_label} encountered a zero divisor"));
-                        assert_eq!(actual, vec![99 as $ty; 12], "{label} {op_label} partial write");
+                        assert_eq!(
+                            err.to_string(),
+                            format!("integer {op_label} encountered a zero divisor")
+                        );
+                        assert_eq!(
+                            actual,
+                            vec![99 as $ty; 12],
+                            "{label} {op_label} partial write"
+                        );
                     }
 
                     // A zero in an unreachable hole must not be treated as a divisor.
