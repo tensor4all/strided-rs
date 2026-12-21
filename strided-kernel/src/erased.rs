@@ -2288,6 +2288,52 @@ fn map_output_dtype(dtype: KernelDType, op: ErasedMapOp) -> Result<KernelDType> 
     }
 }
 
+fn is_contiguous_layout(dims: &[usize], strides: &[isize]) -> bool {
+    if dims.len() != strides.len() {
+        return false;
+    }
+    let col_major = dims
+        .iter()
+        .zip(strides)
+        .try_fold(1isize, |expected, (&dim, &stride)| {
+            if dim <= 1 {
+                Some(expected)
+            } else if stride == expected {
+                Some(expected.saturating_mul(dim as isize))
+            } else {
+                None
+            }
+        })
+        .is_some();
+    if col_major {
+        return true;
+    }
+    dims.iter()
+        .rev()
+        .zip(strides.iter().rev())
+        .try_fold(1isize, |expected, (&dim, &stride)| {
+            if dim <= 1 {
+                Some(expected)
+            } else if stride == expected {
+                Some(expected.saturating_mul(dim as isize))
+            } else {
+                None
+            }
+        })
+        .is_some()
+}
+
+/// Fold `predicate` over a contiguous run without an early exit so LLVM can
+/// vectorize it; returns whether any element matched.
+#[inline]
+fn raw_any_slice<T: Copy>(slice: &[T], predicate: impl Fn(T) -> bool) -> bool {
+    let mut any = 0u8;
+    for &value in slice {
+        any |= u8::from(predicate(value));
+    }
+    any != 0
+}
+
 fn raw_any<T: Copy>(
     src: &RawStridedRef<'_, T>,
     predicate: impl Fn(T) -> bool + Copy,
@@ -2299,6 +2345,18 @@ fn raw_any<T: Copy>(
         .ok_or(StridedError::OffsetOverflow)?;
     if total == 0 {
         return Ok(false);
+    }
+
+    if is_contiguous_layout(src.dims(), src.strides()) {
+        let start = usize::try_from(src.offset()).map_err(|_| StridedError::OffsetOverflow)?;
+        let end = start
+            .checked_add(total)
+            .ok_or(StridedError::OffsetOverflow)?;
+        let slice = src
+            .data()
+            .get(start..end)
+            .ok_or(StridedError::OffsetOverflow)?;
+        return Ok(raw_any_slice(slice, predicate));
     }
 
     let rank = src.dims().len();
@@ -2329,7 +2387,7 @@ fn raw_any_odometer<T: Copy>(
     let dims = src.dims();
     let strides = src.strides();
     // INVARIANT: the caller rejected empty extents, so every `dim - 1` is valid.
-    // (`raw_any` returns early for a zero element count at erased.rs:2185.)
+    // (`raw_any` returns early for a zero element count.)
     for axis in 0..dims.len() {
         let last = isize::try_from(dims[axis] - 1).map_err(|_| StridedError::OffsetOverflow)?;
         resets[axis] = strides[axis]
@@ -2339,6 +2397,7 @@ fn raw_any_odometer<T: Copy>(
     }
 
     let mut offset = src.offset();
+    let mut any = 0u8;
     loop {
         // SAFETY: every `RawStridedRef` keeps its reachable offsets inside `data`:
         // `RawStridedRef::new` checks them and `new_unchecked` (strided-view/src/raw.rs:1002)
@@ -2346,16 +2405,14 @@ fn raw_any_odometer<T: Copy>(
         // caller, `raw_any`, runs at erased.rs:1862), whose proof is at erased.rs:2148. The
         // odometer keeps `coordinates[axis] < dims[axis]` and moves `offset` by whole strides, so
         // `offset` is always `src.offset()` plus the offset of a reachable index.
-        if predicate(unsafe { *src.data().as_ptr().offset(offset) }) {
-            return Ok(true);
-        }
+        any |= u8::from(predicate(unsafe { *src.data().as_ptr().offset(offset) }));
 
         let mut axis = 0;
         while axis < dims.len() && coordinates[axis] == dims[axis] - 1 {
             axis += 1;
         }
         if axis == dims.len() {
-            return Ok(false);
+            return Ok(any != 0);
         }
         for reset_axis in 0..axis {
             coordinates[reset_axis] = 0;
@@ -3340,4 +3397,53 @@ where
     // picks, and rejects bool bytes other than 0 or 1; the other dtypes accept any bit pattern.
     // This safe helper depends on that validation: a shorter slice would be read out of bounds.
     unsafe { core::ptr::read_unaligned(bytes.as_ptr().cast::<T>()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn assert_visits_every_element(
+        data: &[i32],
+        dims: &[usize],
+        strides: &[isize],
+        offset: isize,
+        total: usize,
+        expected_any: bool,
+    ) {
+        let src = RawStridedRef::new(data, dims, strides, offset).unwrap();
+        let visits = Cell::new(0usize);
+        let predicate = |value: i32| {
+            visits.set(visits.get() + 1);
+            value == 0
+        };
+        assert_eq!(raw_any(&src, predicate).unwrap(), expected_any);
+        assert_eq!(visits.get(), total);
+    }
+
+    #[test]
+    fn raw_any_visits_every_element_without_early_exit() {
+        // Contiguous col-major, zero at the first element.
+        let col_major = [0i32, 2, 3, 4, 5, 6];
+        assert_visits_every_element(&col_major, &[2, 3], &[1, 2], 0, 6, true);
+        // Contiguous row-major, zero at the first element.
+        assert_visits_every_element(&col_major, &[2, 3], &[3, 1], 0, 6, true);
+        // Non-contiguous with holes, zero at the first reachable element.
+        let holed = [0i32, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6];
+        assert_visits_every_element(&holed, &[2, 3], &[2, 4], 0, 6, true);
+        // Rank 9 non-contiguous uses the heap odometer.
+        let high_rank = [0i32; 1024];
+        let dims = [2usize; 9];
+        let strides = [2isize, 4, 8, 16, 32, 64, 128, 256, 512];
+        assert_visits_every_element(&high_rank, &dims, &strides, 0, 512, true);
+
+        // A scan without zeros still visits every element and reports false.
+        let nonzero = [1i32, 2, 3, 4, 5, 6];
+        assert_visits_every_element(&nonzero, &[2, 3], &[1, 2], 0, 6, false);
+        let holed_nonzero = [1i32, 9, 2, 9, 3, 9, 4, 9, 5, 9, 6];
+        assert_visits_every_element(&holed_nonzero, &[2, 3], &[2, 4], 0, 6, false);
+        let high_rank = [1i32; 1024];
+        assert_visits_every_element(&high_rank, &dims, &strides, 0, 512, false);
+    }
 }

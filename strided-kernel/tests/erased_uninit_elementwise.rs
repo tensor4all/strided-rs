@@ -338,6 +338,117 @@ fn zip_uninit_rejects_integer_zero_divisor_before_writes_at_high_rank() {
     assert!(got.unwrap().iter().all(|&v| v == i32::MIN));
 }
 
+#[test]
+fn zip_uninit_integer_divide_remainder_regression_is_layout_independent() {
+    macro_rules! check {
+        ($ty:ty, $dtype:expr) => {{
+            let dims = [4usize, 3];
+            let dest_strides = [1isize, 4];
+            let lhs_data: Vec<$ty> = (0..12).map(|i| (i as $ty + 1) * 7).collect();
+            let layouts: [(&str, [isize; 2], usize); 2] = [
+                ("contiguous", [1, 4], 12),
+                ("noncontiguous", [2, 8], 24),
+            ];
+            for (label, rhs_strides, rhs_len) in layouts {
+                let rhs_offset = |logical: usize| -> usize {
+                    let i = logical % 4;
+                    let j = logical / 4;
+                    i * rhs_strides[0] as usize + j * rhs_strides[1] as usize
+                };
+                for op in [ErasedZipOp::Divide, ErasedZipOp::Remainder] {
+                    let op_label = match op {
+                        ErasedZipOp::Divide => "divide",
+                        ErasedZipOp::Remainder => "remainder",
+                        _ => unreachable!(),
+                    };
+                    let mut rhs_data = vec![0 as $ty; rhs_len];
+                    for logical in 0..12 {
+                        rhs_data[rhs_offset(logical)] = ((logical + 2) * 3) as $ty;
+                    }
+                    let lhs =
+                        ErasedRawStridedRef::from_slice(&lhs_data, &dims, &dest_strides, 0)
+                            .unwrap();
+                    let rhs =
+                        ErasedRawStridedRef::from_slice(&rhs_data, &dims, &rhs_strides, 0)
+                            .unwrap();
+                    let expected: Vec<$ty> = (0..12)
+                        .map(|logical| {
+                            let divisor = ((logical + 2) * 3) as $ty;
+                            match op {
+                                ErasedZipOp::Divide => lhs_data[logical].wrapping_div(divisor),
+                                ErasedZipOp::Remainder => lhs_data[logical].wrapping_rem(divisor),
+                                _ => unreachable!(),
+                            }
+                        })
+                        .collect();
+                    let mut out = vec![MaybeUninit::new(99 as $ty); 12];
+                    let mut dest = ErasedRawStridedUninitMut::from_uninit_slice(
+                        &mut out,
+                        &dims,
+                        &dest_strides,
+                        0,
+                    )
+                    .unwrap();
+                    erased_zip_into_uninit(
+                        $dtype,
+                        op,
+                        &mut dest,
+                        &ErasedRawStridedPtr::from_ref(&lhs),
+                        &ErasedRawStridedPtr::from_ref(&rhs),
+                        Exec::serial(),
+                    )
+                    .unwrap();
+                    assert_eq!(init(out), expected, "{label} {op_label} no zero");
+
+                    for zero_logical in [0usize, 5, 11] {
+                        let mut rhs_with_zero = rhs_data.clone();
+                        rhs_with_zero[rhs_offset(zero_logical)] = 0;
+                        let rhs = ErasedRawStridedRef::from_slice(
+                            &rhs_with_zero,
+                            &dims,
+                            &rhs_strides,
+                            0,
+                        )
+                        .unwrap();
+                        let mut out = vec![MaybeUninit::new(99 as $ty); 12];
+                        let mut dest = ErasedRawStridedUninitMut::from_uninit_slice(
+                            &mut out,
+                            &dims,
+                            &dest_strides,
+                            0,
+                        )
+                        .unwrap();
+                        let err = erased_zip_into_uninit(
+                            $dtype,
+                            op,
+                            &mut dest,
+                            &ErasedRawStridedPtr::from_ref(&lhs),
+                            &ErasedRawStridedPtr::from_ref(&rhs),
+                            Exec::serial(),
+                        )
+                        .unwrap_err();
+                        match &err {
+                            StridedError::IntegerDivisionByZero { op } => assert_eq!(
+                                *op, op_label,
+                                "{label} {op_label} zero at {zero_logical}"
+                            ),
+                            other => panic!("unexpected error for {label} {op_label}: {other:?}"),
+                        }
+                        assert_eq!(
+                            init(out),
+                            vec![99 as $ty; 12],
+                            "{label} {op_label} partial write"
+                        );
+                    }
+                }
+            }
+        }};
+    }
+
+    check!(i32, KernelDType::I32);
+    check!(i64, KernelDType::I64);
+}
+
 fn compare<T: KernelStorageElement + Copy>(
     dtype: KernelDType,
     op: CompareOp,
