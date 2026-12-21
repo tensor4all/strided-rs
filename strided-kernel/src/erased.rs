@@ -2327,11 +2327,9 @@ fn is_contiguous_layout(dims: &[usize], strides: &[isize]) -> bool {
 /// vectorize it; returns whether any element matched.
 #[inline]
 fn raw_any_slice<T: Copy>(slice: &[T], predicate: impl Fn(T) -> bool) -> bool {
-    let mut any = 0u8;
-    for &value in slice {
-        any |= u8::from(predicate(value));
-    }
-    any != 0
+    slice
+        .iter()
+        .fold(false, |any, &value| any | predicate(value))
 }
 
 fn raw_any<T: Copy>(
@@ -2397,7 +2395,7 @@ fn raw_any_odometer<T: Copy>(
     }
 
     let mut offset = src.offset();
-    let mut any = 0u8;
+    let mut any = false;
     loop {
         // SAFETY: every `RawStridedRef` keeps its reachable offsets inside `data`:
         // `RawStridedRef::new` checks them and `new_unchecked` (strided-view/src/raw.rs:1002)
@@ -2405,14 +2403,14 @@ fn raw_any_odometer<T: Copy>(
         // caller, `raw_any`, runs at erased.rs:1862), whose proof is at erased.rs:2148. The
         // odometer keeps `coordinates[axis] < dims[axis]` and moves `offset` by whole strides, so
         // `offset` is always `src.offset()` plus the offset of a reachable index.
-        any |= u8::from(predicate(unsafe { *src.data().as_ptr().offset(offset) }));
+        any |= predicate(unsafe { *src.data().as_ptr().offset(offset) });
 
         let mut axis = 0;
         while axis < dims.len() && coordinates[axis] == dims[axis] - 1 {
             axis += 1;
         }
         if axis == dims.len() {
-            return Ok(any != 0);
+            return Ok(any);
         }
         for reset_axis in 0..axis {
             coordinates[reset_axis] = 0;
