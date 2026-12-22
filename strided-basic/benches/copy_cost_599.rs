@@ -15,7 +15,7 @@
 //! [`Budget::samples`] samples of at least [`Budget::sample`] each; the row
 //! reports their median, minimum and maximum. `cpu` and `khz` are the CPU the
 //! process is on and its `scaling_cur_freq` right after the row's last sample,
-//! so pin the process to one CPU. The header records the host state.
+//! so pin the process to one CPU. `nproc` is the host's online CPU count. The header records the host state.
 //!
 //! ```text
 //! taskset -c 2 cargo bench -p strided-basic --bench copy_cost_599
@@ -156,6 +156,14 @@ fn cpu_and_khz() -> (String, String) {
     )
 }
 
+/// CPUs online on the host. Not the affinity count, which is 1 under the pin.
+fn online_cpus() -> usize {
+    read("/proc/cpuinfo")
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count()
+}
+
 fn print_header(host: HostClass) {
     let cpuinfo = read("/proc/cpuinfo");
     let model = cpuinfo
@@ -178,7 +186,7 @@ fn print_header(host: HostClass) {
     );
     println!("# loadavg_start={}", read("/proc/loadavg"));
     println!(
-        "engine,dtype,case,dims,elements,run_len,bytes,median_ns,min_ns,max_ns,model_ns,cpu,khz"
+        "engine,dtype,case,dims,elements,run_len,bytes,median_ns,min_ns,max_ns,model_ns,nproc,cpu,khz"
     );
 }
 
@@ -208,8 +216,9 @@ where
                 .collect::<Vec<_>>()
                 .join("x");
             println!(
-                "{engine},{dtype},{case},{shape},{elements},{},{bytes},{med:.4},{min:.4},{max:.4},{model:.4},{cpu},{khz}",
+                "{engine},{dtype},{case},{shape},{elements},{},{bytes},{med:.4},{min:.4},{max:.4},{model:.4},{},{cpu},{khz}",
                 run_len.unwrap_or(elements),
+                online_cpus(),
             );
         };
 
