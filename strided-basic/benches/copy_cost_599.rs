@@ -15,7 +15,9 @@
 //! [`Budget::samples`] samples of at least [`Budget::sample`] each; the row
 //! reports their median, minimum and maximum. `cpu` and `khz` are the CPU the
 //! process is on and its `scaling_cur_freq` right after the row's last sample,
-//! so pin the process to one CPU. `nproc` is the host's online CPU count. The header records the host state.
+//! so pin the process to one CPU. On a host without cpufreq sysfs, `khz` is
+//! that CPU's `cpu MHz` of `/proc/cpuinfo` instead, written `cpuinfo:<khz>`.
+//! `nproc` is the host's online CPU count. The header records the host state.
 //!
 //! ```text
 //! taskset -c 2 cargo bench -p strided-basic --bench copy_cost_599
@@ -151,9 +153,33 @@ fn cpu_and_khz() -> (String, String) {
         || ("n/a".into(), "n/a".into()),
         |cpu| {
             let path = format!("/sys/devices/system/cpu/cpu{cpu}/cpufreq/scaling_cur_freq");
-            (cpu.to_string(), read(&path))
+            let khz = fs::read_to_string(&path).map_or_else(
+                |_| cpuinfo_khz(cpu).map_or_else(|| "n/a".into(), |k| format!("cpuinfo:{k}")),
+                |s| s.trim().to_owned(),
+            );
+            (cpu.to_string(), khz)
         },
     )
+}
+
+/// `cpu MHz` of `/proc/cpuinfo` for `cpu`, in kHz.
+fn cpuinfo_khz(cpu: usize) -> Option<u64> {
+    let cpuinfo = read("/proc/cpuinfo");
+    let mut this_cpu = false;
+    for (key, value) in cpuinfo.lines().filter_map(|l| l.split_once(':')) {
+        match key.trim() {
+            "processor" => this_cpu = value.trim().parse() == Ok(cpu),
+            "cpu MHz" if this_cpu => {
+                return value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .map(|mhz| (mhz * 1e3) as u64);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// CPUs online on the host. Not the affinity count, which is 1 under the pin.
