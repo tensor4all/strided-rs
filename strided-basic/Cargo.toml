@@ -103,3 +103,7 @@ harness = false
 [[bench]]
 name = "stride0_533"
 harness = false
+
+[[bench]]
+name = "copy_cost_599"
+harness = false
