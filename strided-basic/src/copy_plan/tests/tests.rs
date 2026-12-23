@@ -1310,7 +1310,7 @@ fn an_update_plan_is_priced_like_a_copy_plan_of_the_same_walk() {
 /// The pooled replay of an `UpdatePlan` asks its forks at the plan's own rate, as
 /// the `CopyPlan` replay does: 1024 elements of a 4 MiB working set are 175 ns at
 /// the `x86_64-avx512` `Copy` row, below the 300 ns this pool asks for a fork, and
-/// 3.07 us at the plan's rate (strided-rs#364 item 5). The class is named and the
+/// 779 ns at the plan's rate (strided-rs#364 item 5, #599). The class is named and the
 /// control is the same plan priced for a class without a per-run term, so the fork
 /// is the rate's and not the pool's, on every host.
 #[cfg(feature = "parallel")]
