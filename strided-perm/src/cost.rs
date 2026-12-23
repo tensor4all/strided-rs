@@ -37,13 +37,13 @@ const COPY_BEYOND_L2_NS_PER_RUN_AVX512: f64 = 0.761;
 const COPY_NS_PER_RUN_RESIDENT_AVX512: f64 = 0.445;
 
 /// Provisional beyond-L2 one-element-run rate (ns/element, total including the
-/// `Copy` row) for `x86_64-avx2`, retained unchanged while the ohtaka Rome
-/// calibration rows (Slurm jobs 3271507-3271512, `strided-rs#599`) are pending.
+/// `Copy` row) for `x86_64-avx2`, retained unchanged until it is fitted from the
+/// ohtaka Rome rows of Slurm job 3270263 (`strided-rs#599`).
 const COPY_BEYOND_L2_NS_PER_RUN_AVX2: f64 = 3.0;
 
 /// Provisional in-L2 extra nanoseconds per run for `x86_64-avx2`, retained
-/// unchanged while the ohtaka Rome calibration rows (Slurm jobs
-/// 3271507-3271512, `strided-rs#599`) are pending.
+/// unchanged until it is fitted from the ohtaka Rome rows of Slurm job 3270263
+/// (`strided-rs#599`).
 const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 0.61;
 
 /// Serial throughput of a copy in nanoseconds per element on `host` for a plan
@@ -74,9 +74,9 @@ const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 0.61;
 /// `x86_64-avx2` retains the provisional `0.61` in-L2 extra and `3.0` beyond-L2
 /// total (within a factor of two of the `Complex<f64>` permutation measurements
 /// of strided-rs#363 on an EPYC 7702P, 3.37-5.59 ns per element at 65k-16M
-/// elements) while the ohtaka Rome calibration rows (Slurm jobs 3271507-3271512,
-/// `strided-rs#599`) are pending. Every other class keeps the row at every
-/// layout and size.
+/// elements) until both are fitted from the ohtaka Rome rows of Slurm job
+/// 3270263 (`strided-rs#599`). Every other class keeps the row at every layout
+/// and size.
 pub fn copy_ns_per_element_for_plan(host: HostClass, bytes: usize, run_len: usize) -> f64 {
     let row = copy_ns_per_element_of(host);
     let (resident, beyond_l2) = match host {
