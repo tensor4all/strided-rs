@@ -628,19 +628,20 @@ fn a_plan_prices_itself_by_its_runs_and_its_footprint() {
     let contiguous = CopyPlan::compile(&dims, &[1, 512], &[1, 512]).unwrap();
     let rate = strided.ns_per_element_on::<f64, f64>(avx512);
 
-    // The table of strided-rs#363 measures 3.09-3.24 ns per element for the
-    // 512 x 512 transposing case, so the plan must be within a factor of two of
-    // it.
+    // EVO-X2 (strided-rs#599, strided-rs-benchmark-suite#69, job 536) measures
+    // 0.817 ns/element for the 4 MiB transposing case; the shared beyond-L2 fit
+    // is 0.761 ns/element.
+    assert_eq!(rate, 0.761);
     assert!(
-        (3.09 / 2.0..=3.24 * 2.0).contains(&rate),
-        "the plan prices itself at {rate} ns per element, outside a factor of two \
-         of the 3.09-3.24 measured for this case"
+        (0.816999 / 1.25..=0.816999 * 1.25).contains(&rate),
+        "the plan prices itself at {rate} ns per element, outside 1.25x \
+         of the 0.817 measured for this case"
     );
-    // A transposing plan inside the class's L2 pays the hit line, not the DRAM
-    // one: 256 x 256 f64 is 1 MiB of source and destination together, so it sits
-    // at the L2, and 257 x 257 is past it.
+    // A transposing plan inside the class's L2 pays the hit line, not the
+    // beyond-L2 one: 256 x 256 f64 is 1 MiB of source and destination together,
+    // so it sits at the L2, and 257 x 257 is past it.
     let at_l2 = CopyPlan::compile(&[256usize, 256], &[256, 1], &[1, 256]).unwrap();
-    assert_eq!(at_l2.ns_per_element_on::<f64, f64>(avx512), row + 0.61);
+    assert_eq!(at_l2.ns_per_element_on::<f64, f64>(avx512), row + 0.445);
     let just_over = CopyPlan::compile(&[257usize, 257], &[257, 1], &[1, 257]).unwrap();
     assert!(
         just_over.ns_per_element_on::<f64, f64>(avx512)
@@ -663,11 +664,14 @@ fn a_plan_prices_itself_by_its_runs_and_its_footprint() {
             < single.ns_per_element_on::<f64, f64>(avx512),
         "runs of four elements walk a quarter of the lines of one-element runs"
     );
-    // The AVX-2 class has the same per-run term, so its plan rate is above its row.
-    assert!(
-        strided.ns_per_element_on::<f64, f64>(HostClass::X86_64Avx2)
-            > KernelClass::Copy.ns_per_element_of(HostClass::X86_64Avx2)
+    // The AVX-2 class retains its provisional per-run terms (0.61 in-L2 extra,
+    // 3.0 beyond-L2 total) while ohtaka Rome calibration rows are pending.
+    let avx2 = HostClass::X86_64Avx2;
+    assert_eq!(
+        at_l2.ns_per_element_on::<f64, f64>(avx2),
+        KernelClass::Copy.ns_per_element_of(avx2) + 0.61
     );
+    assert_eq!(strided.ns_per_element_on::<f64, f64>(avx2), 3.0);
     // A class without a per-run term prices the same plan at its row.
     for class in [
         HostClass::Aarch64Apple,
@@ -723,7 +727,7 @@ fn plan_footprint(
 /// A plan whose footprint is past its class's L2 forks at its own rate on the
 /// replay that is not tiled: 1024 elements of a 4 MiB working set are 175 ns at
 /// the `x86_64-avx512` `Copy` row, below the 300 ns this pool asks for a fork,
-/// and 3.07 us at the plan's beyond-L2 rate (strided-rs#364).
+/// and 779 ns at the plan's beyond-L2 rate (strided-rs#364, #599).
 ///
 /// Executed through `CopyPlan::replay_on` with the class named, so the rate the
 /// replay computes is the one under test on every host: a replay that handed the
@@ -787,7 +791,7 @@ fn a_strided_plan_past_l2_forks_untiled_at_its_own_rate() {
 }
 
 /// The same, on the tiled replay of strided-rs#422: a 128 x 32 transposing copy
-/// (2.6 MiB) is 700 ns at the `x86_64-avx512` row and 12.3 us at the plan's rate,
+/// (2.6 MiB) is 700 ns at the `x86_64-avx512` row and 3.12 us at the plan's rate,
 /// against a pool whose section costs 3 us for the first fork, so only the plan's
 /// rate opens the split at all. The class is named, as above, and the control is
 /// the same plan priced for a class without a beyond-L2 rate.
@@ -863,15 +867,17 @@ fn a_strided_plan_past_l2_splits_its_tiled_replay_at_its_own_rate() {
 /// gives at budget 96 for the plan's estimate is within one step (one
 /// participant) of the width `Exec::width_for(measured_serial, 1)` picks for
 /// the measured serial time, and the tiled replay of strided-rs#422 narrows its
-/// splitter to that width (23 and 47 leaves instead of the 96-slot budget;
-/// strided-rs#430).
+/// splitter to that width (12 and 23 leaves instead of the 96-slot budget;
+/// strided-rs#430, #599).
 ///
-/// The rows are the `n` = 512 and 1024 rows of #364's table
-/// (Xeon Platinum 9242, `x86_64-avx512`, serial and warm, `f64`), quoted as
-/// recorded constants because that host is not available here; the pool carries
-/// that class's dispatch costs, and the root token dispatches from outside the
-/// pool as a caller's thread does. The rows that fit L2 (`n` <= 256) no longer
-/// keep the row either: they pay the hit line per element of their walk
+/// The rows are the 4 MiB (`n` = 512, job 536: 0.816999 ns/element) and 16 MiB
+/// (`n` = 1024, job 542: 0.825002 ns/element) transposing rows recorded on
+/// EVO-X2 (`x86_64-avx512`, serial and warm, `f64`, `strided-rs#599`,
+/// `strided-rs-benchmark-suite#69`), quoted as recorded constants because that
+/// host is not available here; the pool carries that class's dispatch costs,
+/// and the root token dispatches from outside the pool as a caller's thread
+/// does. The rows that fit L2 (`n` <= 256) no longer keep the row either: they
+/// pay the hit line per element of their walk
 /// (`an_in_l2_transposing_plan_is_priced_above_the_flat_row`).
 #[cfg(feature = "parallel")]
 #[test]
@@ -884,7 +890,7 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
         .dispatch_costs(DispatchCosts::for_class(class))
         .build()
         .unwrap();
-    for (n, measured) in [(512usize, [3.09, 3.24]), (1024, [2.91, 3.07])] {
+    for (n, measured) in [(512usize, [0.816999]), (1024, [0.825002])] {
         let side = n as isize;
         let plan = CopyPlan::compile(&[n, n], &[side, 1], &[1, side]).unwrap();
         let total = n * n;
@@ -917,8 +923,8 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
             "{n} x {n}: the row asks for {at_row}, the plan {planned}"
         );
         // The tiled replay narrows the token to the width its rate asks for
-        // (`planned`: 23 and 47 leaves at budget 96, matching the measured width
-        // within one participant; strided-rs#430).
+        // (`planned`: 12 and 23 leaves at budget 96, matching the measured width
+        // within one participant; strided-rs#430, #599).
         let src = vec![1.5f64; total];
         let mut dst = vec![0.0f64; total];
         let src_dims = [n, n];
@@ -956,7 +962,7 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
 /// A reversed unit-stride run streams like a forward one, so it keeps the `Copy`
 /// row even when its working set is past the class's L2: 131072 `f64` at stride
 /// -1 on both sides is 2 MiB together. Treating it as strided would price it at
-/// 3.0 ns per element (strided-rs#364).
+/// the beyond-L2 rate (strided-rs#364, #599).
 #[test]
 fn a_reversed_run_past_l2_keeps_the_copy_row() {
     let dims = [131_072usize];
@@ -1176,13 +1182,13 @@ fn the_contiguous_exemption_is_the_walk_the_replay_takes() {
 /// The spilled tiled replay — a fused rank above the inline limit whose tiles
 /// the model applies to the compressed axes — prices its fork gate and its
 /// splitter at the plan rate too. #364's review found the rate was dropped on
-/// this branch: it gated at the `Copy` row, so a plan priced at 3.0 ns per
-/// element stayed serial where the same plan on the inline path forked.
+/// this branch: it gated at the `Copy` row, so a plan priced at the beyond-L2
+/// rate stayed serial where the same plan on the inline path forked.
 #[cfg(feature = "parallel")]
 #[test]
 fn a_spilled_tiled_plan_past_l2_prices_its_splitter_at_its_own_rate() {
     use threadteam::{ledger, DispatchCosts, DispatchKind, HostClass, Pool, WidthCosts};
-    let flat = WidthCosts::flat(core::time::Duration::from_micros(100));
+    let flat = WidthCosts::flat(core::time::Duration::from_micros(50));
     let costs = DispatchCosts::for_class(HostClass::Generic)
         .with(DispatchKind::Team, flat)
         .with(DispatchKind::InPool, flat)
@@ -1206,9 +1212,9 @@ fn a_spilled_tiled_plan_past_l2_prices_its_splitter_at_its_own_rate() {
     let class = HostClass::X86_64Avx512;
     let rate = plan.ns_per_element_on::<f64, f64>(class);
     let row = KernelClass::Copy.ns_per_element_of(class);
-    // 262144 elements: 44.8 us at the row, 786 us at the plan rate, against a
-    // 100 us fork.
-    assert!(rate > row * 10.0);
+    // 262144 elements: 44.8 us at the row, 199.5 us at the plan rate (0.761 ns),
+    // against a 50 us fork (PAYS = 3 requires 150 us).
+    assert!(rate > row * 4.0);
     let len = 262_144;
     let mut installs = Vec::new();
     for class in [HostClass::X86_64Avx512, HostClass::Generic] {
