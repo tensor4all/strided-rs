@@ -252,20 +252,19 @@ fn update_plan_execute_uninit_parallel_initializes_every_slot() {
 }
 
 /// At budget 96 on the `x86_64-avx512` class, the width the plan's estimate asks
-/// for on the five rows of strided-rs#363's table, as literals: `n` = 64, 128 the
-/// region is one participant, 256 asks for 6, 512 for 23 and 1024 for 47, against
+/// for on the five transposing sizes, as literals: `n` = 64, 128 the region is
+/// one participant, 256 asks for 6, 512 for 12 and 1024 for 23, against
 /// 1, 1, 1, 6, 11 for the flat `Copy` row the plan used to be priced at. The class
 /// and its dispatch costs are named, so these are the same numbers on every
-/// runner (strided-rs#364).
+/// runner (strided-rs#364, #599).
 ///
-/// #363 records 24 and 46-47 participants as the width the *measured* serial time
-/// of the 512 and 1024 rows wants; the plan's 3.0 ns per element asks for 23 and
-/// 47, i.e. within one participant (the assertion holds `width_for(measured, 1)`
-/// against the plan rate in
-/// `a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time`). The
-/// equal-layout column keeps the row at every `n`: 0.23-0.50 ns per element
-/// measured for a streamed copy is not a rate this change raises, which is why the
-/// contiguous widths are `main`'s.
+/// The EVO-X2 calibration (`strided-rs-benchmark-suite#69`, jobs 536 and 542)
+/// measures 0.817 and 0.825 ns per element for 4 MiB (512 x 512) and 16 MiB
+/// (1024 x 1024) transposes; the shared beyond-L2 fit of 0.761 ns per element
+/// asks for 12 and 23 participants, within one participant of the measured width
+/// (checked in `a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time`).
+/// The equal-layout column keeps the row at every `n`, so the contiguous widths
+/// are unchanged.
 #[cfg(feature = "parallel")]
 #[test]
 fn the_plan_rate_asks_for_these_widths_at_budget_96() {
@@ -281,8 +280,8 @@ fn the_plan_rate_asks_for_these_widths_at_budget_96() {
         (64usize, 1usize, 1usize),
         (128, 1, 1),
         (256, 6, 1),
-        (512, 23, 6),
-        (1024, 47, 11),
+        (512, 12, 6),
+        (1024, 23, 11),
     ] {
         let side = n as isize;
         let total = n * n;
