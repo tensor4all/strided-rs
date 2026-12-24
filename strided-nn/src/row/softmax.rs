@@ -568,8 +568,9 @@ fn tiled_forward<'m, T: Real>(
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
 /// The row sums (`sum(y * dy)`, `sum(dy)`) are accumulated in `f64` for `f32` and `f64` alike:
-/// the operands are widened before the product, the sum is narrowed to `T` once, and `dx` is
-/// then computed in `T`.
+/// plain softmax widens the operands before the product, then narrows the sum once and computes
+/// `dx` in `T`. Log-softmax evaluates `exp(y)` in `T`, widens it for the multiply and subtraction,
+/// and narrows only the final `dx`.
 ///
 /// With `mask` (the forward's mask), the sums run over kept entries only and a masked entry
 /// gets an exact `0` (module docs). `dx` may be uninitialized and is fully written; `scratch`
@@ -671,13 +672,18 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = T::narrow(zip_row_sum(gr, gr, c, |j, g, _| {
-                    if keep(j) {
-                        g.widen()
-                    } else {
-                        <T::Wide>::ZERO
-                    }
-                }));
+                let sm = zip_row_sum(
+                    gr,
+                    gr,
+                    c,
+                    |j, g, _| {
+                        if keep(j) {
+                            g.widen()
+                        } else {
+                            <T::Wide>::ZERO
+                        }
+                    },
+                );
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -699,13 +705,17 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = T::narrow(zip_sum(gr, gr, |j, g, _| {
-                if keep(j) {
-                    g.widen()
-                } else {
-                    <T::Wide>::ZERO
-                }
-            }));
+            let sm = zip_sum(
+                gr,
+                gr,
+                |j, g, _| {
+                    if keep(j) {
+                        g.widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    }
+                },
+            );
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -717,11 +727,15 @@ fn log_vjp_apply<T: Real>(
     e: &[T],
     gr: &[T],
     dr: &mut [MaybeUninit<T>],
-    sm: T,
+    sm: T::Wide,
     keep: impl Fn(usize) -> bool,
 ) {
     for (j, ((slot, &g), &e)) in dr.iter_mut().zip(gr).zip(e).enumerate() {
-        slot.write(if keep(j) { g - e * sm } else { T::ZERO });
+        slot.write(if keep(j) {
+            T::narrow(g.widen() - e.widen() * sm)
+        } else {
+            T::ZERO
+        });
     }
 }
 
@@ -757,20 +771,29 @@ fn tiled_vjp<'m, T: Real>(
             }
         });
     }
-    let acc = T::narrow_in_place(acc);
-    for j in 0..u.axis_len {
-        let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-        // SAFETY: as in the tiled forward.
-        let dr = unsafe { slots(dx_ptr, u.at(j), w) };
-        if spec.log {
+    if spec.log {
+        for j in 0..u.axis_len {
+            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+            // SAFETY: as in the tiled forward.
+            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
             let e = exp_slots(yr, &mut rest[..w]);
             with_keep!(seg(j), |keep| {
                 let terms = dr.iter_mut().zip(gr).zip(e.iter()).zip(acc.iter());
                 for (k, (((slot, &g), &e), &a)) in terms.enumerate() {
-                    slot.write(if keep(k) { g - e * a } else { T::ZERO });
+                    slot.write(if keep(k) {
+                        T::narrow(g.widen() - e.widen() * a)
+                    } else {
+                        T::ZERO
+                    });
                 }
             });
-        } else {
+        }
+    } else {
+        let acc = T::narrow_in_place(acc);
+        for j in 0..u.axis_len {
+            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+            // SAFETY: as in the tiled forward.
+            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
             with_keep!(seg(j), |keep| {
                 let terms = dr.iter_mut().zip(yr).zip(gr).zip(acc.iter());
                 for (k, (((slot, &y), &g), &a)) in terms.enumerate() {

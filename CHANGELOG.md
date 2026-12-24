@@ -8,9 +8,10 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ### `strided-nn`: `f32` softmax VJP sums in `f64`; `f32` row loops dispatch at run time (#607)
 
-- `softmax_row_vjp` accumulates `sum(y * dy)` / `sum(dy)` in `f64` for `f32` (operands widened before the product, the
-  sum narrowed once), so cancelling cotangents no longer lose terms. `f32` VJP values change accordingly; `f64` values
-  do not.
+- `softmax_row_vjp` accumulates `sum(y * dy)` / `sum(dy)` in `f64` for `f32`, preserving terms in cancelling cotangents.
+  Plain softmax widens the operands before the product and narrows the sum once; log-softmax keeps the sum,
+  multiplication, and subtraction in `f64` and narrows only the final `dx`. This avoids spurious infinities and NaNs
+  from narrowing the sum early. `f32` VJP values change; `f64` values do not.
 - The tiled (`inner > 1`) `f32` VJP needs more scratch. `softmax_row_scratch_len` reports it; a caller that sizes the
   buffer by hand gets `ScratchTooSmall`.
 - The `f32` `SoftmaxRow` loops run inside one `pulp` dispatch per task, so a baseline build uses AVX2 or AVX-512, and
