@@ -171,7 +171,8 @@ pub(crate) fn row_sum<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> T) -> T 
 
 /// [`lane_sum`] of the terms `f(j, a[j], b[j])`, `j in 0..a.len()`, in the same order. It walks
 /// the slices in fixed chunks of eight, so the lane loop has no bounds check and vectorizes.
-/// `a` and `b` have equal lengths.
+/// `a` and `b` have equal lengths. The chunked shape follows the lane reductions of tenferro-rs
+/// `crates/tenferro-cpu/src/softmax.rs` (same authors, `d92ff4834`), with this crate's order.
 #[inline(always)]
 fn zip_sum<T: Copy, W: Real>(a: &[T], b: &[T], f: impl Fn(usize, T, T) -> W) -> W {
     let mut acc = [W::ZERO; 8];
