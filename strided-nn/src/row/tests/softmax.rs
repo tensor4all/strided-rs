@@ -684,6 +684,20 @@ fn f32_vjp_widens_long_row_partials() {
 }
 
 #[test]
+fn f32_log_softmax_forward_and_vjp_with_negative_infinity() {
+    let s = shape(1, 3, 1);
+    let x = [0.0_f32, f32::NEG_INFINITY, f32::NEG_INFINITY];
+    let y = fwd(LOG, s, &x, None, Exec::serial(), 1);
+    assert_eq!(y, x);
+
+    // A finite f64 sum that would overflow f32. At exp(-inf) = 0 the
+    // correction must be zero, so each of those gradients equals its cotangent.
+    let big = f32::MAX;
+    let dx = vjp(LOG, s, &y, None, &[big, big, 0.0], Exec::serial(), 1);
+    assert_eq!(dx, [-big, big, 0.0]);
+}
+
+#[test]
 fn log_vjp_keeps_wide_sum_with_negative_infinity() {
     fn check<T: F<Wide = f64>>() {
         let big = T::narrow(f64::from(f32::MAX));
