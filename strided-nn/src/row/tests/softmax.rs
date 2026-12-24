@@ -623,15 +623,48 @@ fn f32_vjp_widens_cancelling_sums_contiguous_short() {
         axis_stride: 1,
         outer: Map::Linear(4),
     };
+    // Also exercise cancellation within a single lane of the 8-lane accumulator (`j = 0, 8, 16`).
+    let s_lane = shape(1, 20, 2);
+    let mut dy_lane = vec![0.0_f32; 40];
+    for row in 0..2 {
+        dy_lane[row * 20] = 16_777_216.0_f32;
+        dy_lane[row * 20 + 8] = 1.0_f32;
+        dy_lane[row * 20 + 16] = -16_777_216.0_f32;
+    }
+    let mask_lane = [1u8; 40];
+    let m_lane = MaskRef {
+        data: &mask_lane,
+        inner: Map::Linear(1),
+        axis_stride: 1,
+        outer: Map::Linear(20),
+    };
     for spec in [PLAIN, LOG] {
         let y_val = if spec.log { 0.25_f32.ln() } else { 0.25_f32 };
         let y = vec![y_val; 8];
+        let y_lane = vec![y_val; 40];
         let expected_last = if spec.log { -0.25_f32 } else { -0.0625_f32 };
         for mask in [None, Some(m_all)] {
             both_execs(|exec, budget| {
                 let dx = vjp(spec, s, &y, mask, &dy, exec, budget);
                 assert_eq!(dx[3], expected_last, "{spec:?} masked={}", mask.is_some());
                 assert_eq!(dx[7], expected_last, "{spec:?} masked={}", mask.is_some());
+            });
+        }
+        for mask in [None, Some(m_lane)] {
+            both_execs(|exec, budget| {
+                let dx = vjp(spec, s_lane, &y_lane, mask, &dy_lane, exec, budget);
+                assert_eq!(
+                    dx[19],
+                    expected_last,
+                    "same-lane {spec:?} masked={}",
+                    mask.is_some()
+                );
+                assert_eq!(
+                    dx[39],
+                    expected_last,
+                    "same-lane {spec:?} masked={}",
+                    mask.is_some()
+                );
             });
         }
     }
