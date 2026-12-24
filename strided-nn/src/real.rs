@@ -6,6 +6,10 @@
 use core::mem::MaybeUninit;
 use core::ops::{Add, AddAssign, Div, Mul, Neg, Sub};
 
+// Supertrait methods are callable through `RowFloat`; only this crate can pass this token.
+pub struct ConvertF64(());
+pub(crate) const CONVERT_F64: ConvertF64 = ConvertF64(());
+
 pub trait Real:
     Copy
     + Send
@@ -30,8 +34,8 @@ pub trait Real:
     const NAN: Self;
     fn is_nan(self) -> bool;
     fn from_usize(n: usize) -> Self;
-    fn to_f64(self) -> f64;
-    fn from_f64(v: f64) -> Self;
+    fn to_f64(self, token: ConvertF64) -> f64;
+    fn from_f64(v: f64, token: ConvertF64) -> Self;
     fn sqrt(self) -> Self;
     /// Vectorized `exp(src)` into `dst`, or `false` when the slice lengths differ.
     fn exp_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
@@ -64,11 +68,11 @@ macro_rules! real {
                 n as $t
             }
             #[inline(always)]
-            fn to_f64(self) -> f64 {
+            fn to_f64(self, _: ConvertF64) -> f64 {
                 f64::from(self)
             }
             #[inline(always)]
-            fn from_f64(v: f64) -> Self {
+            fn from_f64(v: f64, _: ConvertF64) -> Self {
                 $from_f64(v)
             }
             #[inline(always)]

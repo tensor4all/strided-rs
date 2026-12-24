@@ -10,7 +10,7 @@ use super::{
     RowFloat, Schedule, Seg, SoftmaxEntry, SoftmaxRow,
 };
 use crate::error::SoftmaxError;
-use crate::real::{lane_sum, Real};
+use crate::real::{lane_sum, Real, CONVERT_F64};
 
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
@@ -585,13 +585,16 @@ fn contiguous_vjp<'m, T: Real>(
     if !spec.log {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let dot = T::from_f64(row_sum(n, c, |j| {
-                    if keep(j) {
-                        yr[j].to_f64() * gr[j].to_f64()
-                    } else {
-                        0.0
-                    }
-                }));
+                let dot = T::from_f64(
+                    row_sum(n, c, |j| {
+                        if keep(j) {
+                            yr[j].to_f64(CONVERT_F64) * gr[j].to_f64(CONVERT_F64)
+                        } else {
+                            0.0
+                        }
+                    }),
+                    CONVERT_F64,
+                );
                 for (j, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(j) {
                         yr[j] * (gr[j] - dot)
@@ -606,7 +609,13 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = row_sum(n, c, |j| if keep(j) { gr[j].to_f64() } else { 0.0 });
+                let sm = row_sum(n, c, |j| {
+                    if keep(j) {
+                        gr[j].to_f64(CONVERT_F64)
+                    } else {
+                        0.0
+                    }
+                });
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -628,7 +637,13 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = lane_sum(n, |j| if keep(j) { gr[j].to_f64() } else { 0.0 });
+            let sm = lane_sum(n, |j| {
+                if keep(j) {
+                    gr[j].to_f64(CONVERT_F64)
+                } else {
+                    0.0
+                }
+            });
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -645,7 +660,10 @@ fn log_vjp_apply<T: Real>(
 ) {
     for (j, slot) in dr.iter_mut().enumerate() {
         slot.write(if keep(j) {
-            T::from_f64(gr[j].to_f64() - e[j].to_f64() * sm)
+            T::from_f64(
+                gr[j].to_f64(CONVERT_F64) - e[j].to_f64(CONVERT_F64) * sm,
+                CONVERT_F64,
+            )
         } else {
             T::ZERO
         });
@@ -691,12 +709,16 @@ fn tiled_vjp<'m, T: Real>(
         with_keep!(seg(j), |keep| {
             if spec.log {
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { gr[k].to_f64() } else { 0.0 };
+                    *a += if keep(k) {
+                        gr[k].to_f64(CONVERT_F64)
+                    } else {
+                        0.0
+                    };
                 }
             } else {
                 for (k, a) in acc.iter_mut().enumerate() {
                     *a += if keep(k) {
-                        yr[k].to_f64() * gr[k].to_f64()
+                        yr[k].to_f64(CONVERT_F64) * gr[k].to_f64(CONVERT_F64)
                     } else {
                         0.0
                     };
@@ -713,7 +735,10 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        T::from_f64(gr[k].to_f64() - e[k].to_f64() * acc[k])
+                        T::from_f64(
+                            gr[k].to_f64(CONVERT_F64) - e[k].to_f64(CONVERT_F64) * acc[k],
+                            CONVERT_F64,
+                        )
                     } else {
                         T::ZERO
                     });
@@ -723,7 +748,7 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        yr[k] * (gr[k] - T::from_f64(acc[k]))
+                        yr[k] * (gr[k] - T::from_f64(acc[k], CONVERT_F64))
                     } else {
                         T::ZERO
                     });

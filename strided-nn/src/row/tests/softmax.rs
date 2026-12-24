@@ -609,7 +609,7 @@ fn all_neg_inf_row_vjp_is_zero() {
 #[test]
 fn log_vjp_keeps_wide_sum_with_negative_infinity() {
     fn check<T: F>() {
-        let big = T::from_f64(f64::from(f32::MAX));
+        let big = T::from_f64(f64::from(f32::MAX), crate::real::CONVERT_F64);
         for (inner, n) in [(1, 2), (1, chunk_elems::<T>() + 1), (2, 2)] {
             let mut y = vec![T::NEG_INFINITY; inner * n];
             y[..inner].fill(T::ZERO);

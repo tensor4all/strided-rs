@@ -114,6 +114,18 @@ mod sealed {
 }
 
 /// Element types of the row families: `f32` and `f64`. Sealed.
+///
+/// The row kernels' conversions cannot be called through this bound:
+///
+/// ```compile_fail
+/// use strided_nn::row::RowFloat;
+/// fn widen<T: RowFloat>(x: T) -> f64 { x.to_f64() }
+/// ```
+///
+/// ```compile_fail
+/// use strided_nn::row::RowFloat;
+/// fn narrow<T: RowFloat>(x: f64) -> T { T::from_f64(x) }
+/// ```
 pub trait RowFloat: sealed::Sealed {}
 impl RowFloat for f32 {}
 impl RowFloat for f64 {}
