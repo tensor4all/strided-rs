@@ -16,6 +16,8 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 - The `f32` `SoftmaxRow` loops run inside one `pulp` dispatch per task, so a baseline build uses AVX2 or AVX-512, and
   their reductions walk fixed-size slice chunks so that they vectorize. Neither changes a result. `NormRow` is not
   dispatched.
+- The serial column block of a tiled row call spans at least 8 KiB of a row (all of a shorter one); the thread
+  split is unchanged. This applies to both row families and changes no result.
 
 ### `strided-nn`: row-family speed (`SoftmaxRow`, `NormRow`)
 

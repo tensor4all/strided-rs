@@ -88,8 +88,8 @@ use strided_basic::execution::{tree_width, KernelClass, SendPtr};
 use strided_basic::Exec;
 
 use crate::softmax::fan_out;
-use crate::softmax_axis::block_for_budget;
 pub use crate::softmax_axis::AxisShape;
+use crate::softmax_axis::{block_width, block_within};
 
 mod norm;
 mod softmax;
@@ -104,6 +104,12 @@ mod tests;
 /// partials are added in ascending order. Fixed, so the summation order of a shape never
 /// depends on the thread count.
 pub const ROW_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Fewest bytes of a row a serial tiled block spans (all of a shorter row). A narrower block of
+/// a long `inner` walks the tensor with a large stride: at `1024 x 1024` `f32`, blocks of 512
+/// columns made the tiled VJP about 1.35x slower than whole 4 KiB rows. The column block never
+/// changes a result, since every column sums in source order.
+const ROW_MIN_BLOCK_BYTES: usize = 8 * 1024;
 
 /// Outer slabs per `NormRow` parameter-VJP partial (the 128-row chunk of the contiguous case).
 pub const PARAM_CHUNK: usize = 128;
@@ -299,7 +305,9 @@ impl Schedule {
     /// Tiled: a unit is one column block of one outer slab.
     pub(crate) fn tiled<T>(shape: AxisShape, budget: usize) -> Self {
         let size = core::mem::size_of::<T>();
-        let block = block_for_budget(shape.inner, shape.axis_len, shape.outer, size, budget);
+        let cache = block_width(shape.inner, shape.axis_len, size)
+            .max(shape.inner.min(ROW_MIN_BLOCK_BYTES / size));
+        let block = block_within(cache, shape.inner, shape.outer, size, budget);
         let blocks = shape.inner.div_ceil(block);
         Self {
             block,
