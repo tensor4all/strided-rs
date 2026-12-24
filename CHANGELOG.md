@@ -6,6 +6,21 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-nn`: `f32` softmax VJP sums in `f64`; `f32` row loops dispatch at run time (#607)
+
+- `softmax_row_vjp` accumulates `sum(y * dy)` / `sum(dy)` in `f64` for `f32`, preserving terms in cancelling cotangents.
+  Plain softmax widens the operands before the product and narrows the sum once; log-softmax keeps the sum,
+  multiplication, and subtraction in `f64` and narrows only the final `dx`. This avoids spurious infinities and NaNs
+  from narrowing the sum early. `f32` VJP values change; `f64` values do not.
+- The tiled (`inner > 1`) `f32` VJP needs more scratch. `softmax_row_scratch_len` reports it; a caller that sizes the
+  buffer by hand gets `ScratchTooSmall`.
+- The `f32` `SoftmaxRow` loops run inside one `pulp` dispatch per task, so a baseline build uses AVX2 or AVX-512, and
+  their reductions walk fixed-size slice chunks so that they vectorize. Neither changes a result. `NormRow` is not
+  dispatched.
+- The serial column block of a tiled row call spans at least 8 KiB of a row (all of a shorter one); the thread
+  split is unchanged. This applies to both row families and changes no result; the tiled scratch lengths grow with the
+  block, as the `*_scratch_len` functions report.
+
 ### `strided-basic`: transposed `[n, n, batch]` zip, copy and map (strided-rs#590)
 
 - `zip_map2_into`, `copy_into`, `copy_into_uninit` and `map_into` over a dense rank-3 `[n, n, batch]` shape with

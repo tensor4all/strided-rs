@@ -76,7 +76,7 @@ const PAR_BLOCK_BYTES: usize = 512;
 const CLASS: KernelClass = KernelClass::Transcendental;
 
 /// Columns per block for a strided softmax.
-fn block_width(inner: usize, axis_len: usize, size: usize) -> usize {
+pub(crate) fn block_width(inner: usize, axis_len: usize, size: usize) -> usize {
     let per_column = axis_len.saturating_mul(size).max(1);
     let by_cache = (BLOCK_BYTES / per_column) / MIN_BLOCK * MIN_BLOCK;
     by_cache.max(MIN_BLOCK).min(inner)
@@ -119,7 +119,23 @@ pub(crate) fn block_for_budget(
     size: usize,
     budget: usize,
 ) -> usize {
-    let cache = block_width(inner, axis_len, size);
+    block_within(
+        block_width(inner, axis_len, size),
+        inner,
+        outer,
+        size,
+        budget,
+    )
+}
+
+/// [`block_for_budget`] starting from the cache block `cache`.
+pub(crate) fn block_within(
+    cache: usize,
+    inner: usize,
+    outer: usize,
+    size: usize,
+    budget: usize,
+) -> usize {
     if budget <= 1 {
         return cache;
     }
