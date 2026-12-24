@@ -664,14 +664,13 @@ fn a_plan_prices_itself_by_its_runs_and_its_footprint() {
             < single.ns_per_element_on::<f64, f64>(avx512),
         "runs of four elements walk a quarter of the lines of one-element runs"
     );
-    // The AVX-2 class retains its provisional per-run terms (0.61 in-L2 extra,
-    // 3.0 beyond-L2 total) while ohtaka Rome calibration rows are pending.
+    // The AVX-2 class uses the provisional ohtaka Rome fit (job 3270263).
     let avx2 = HostClass::X86_64Avx2;
     assert_eq!(
         at_l2.ns_per_element_on::<f64, f64>(avx2),
-        KernelClass::Copy.ns_per_element_of(avx2) + 0.61
+        KernelClass::Copy.ns_per_element_of(avx2) + 1.489
     );
-    assert_eq!(strided.ns_per_element_on::<f64, f64>(avx2), 3.0);
+    assert_eq!(strided.ns_per_element_on::<f64, f64>(avx2), 4.057);
     // A class without a per-run term prices the same plan at its row.
     for class in [
         HostClass::Aarch64Apple,

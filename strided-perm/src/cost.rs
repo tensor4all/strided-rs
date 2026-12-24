@@ -36,15 +36,17 @@ const COPY_BEYOND_L2_NS_PER_RUN_AVX512: f64 = 0.761;
 /// (`strided-rs-benchmark-suite#69`; see [`COPY_BEYOND_L2_NS_PER_RUN_AVX512`]).
 const COPY_NS_PER_RUN_RESIDENT_AVX512: f64 = 0.445;
 
-/// Provisional beyond-L2 one-element-run rate (ns/element, total including the
-/// `Copy` row) for `x86_64-avx2`, retained unchanged while the ohtaka Rome
-/// calibration rows (Slurm jobs 3271507-3271512, `strided-rs#599`) are pending.
-const COPY_BEYOND_L2_NS_PER_RUN_AVX2: f64 = 3.0;
+/// Provisional `x86_64-avx2` beyond-cutoff total, including the 0.090 `Copy` row.
+/// Equal-weight least squares on the seven strided/transpose cells above 1 MiB
+/// combined span in `strided-rs-benchmark-suite#71` (`summary.tsv`, job 3270263,
+/// ohtaka Rome, AMD EPYC 7702, AVX2, `-C target-cpu=znver2`). The untiled probe
+/// fit has RMSE 3.863 and maximum absolute error 5.619 ns/element in this bucket.
+const COPY_BEYOND_L2_NS_PER_RUN_AVX2: f64 = 4.057;
 
-/// Provisional in-L2 extra nanoseconds per run for `x86_64-avx2`, retained
-/// unchanged while the ohtaka Rome calibration rows (Slurm jobs
-/// 3271507-3271512, `strided-rs#599`) are pending.
-const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 0.61;
+/// Provisional extra ns/run over the 0.090 `Copy` row, fitted to the five
+/// strided/transpose cells at or below 1 MiB combined span from the same job.
+/// RMSE 1.105 and maximum absolute error 1.389 ns/element in this bucket.
+const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 1.489;
 
 /// Serial throughput of a copy in nanoseconds per element on `host` for a plan
 /// whose source and destination span `bytes` bytes together and whose walk covers
@@ -71,12 +73,10 @@ const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 0.61;
 /// A *contiguous* copy stays near the `Copy` row at every footprint, so a plan
 /// that is one unit-stride run keeps the row at every footprint.
 ///
-/// `x86_64-avx2` retains the provisional `0.61` in-L2 extra and `3.0` beyond-L2
-/// total (within a factor of two of the `Complex<f64>` permutation measurements
-/// of strided-rs#363 on an EPYC 7702P, 3.37-5.59 ns per element at 65k-16M
-/// elements) while the ohtaka Rome calibration rows (Slurm jobs 3271507-3271512,
-/// `strided-rs#599`) are pending. Every other class keeps the row at every
-/// layout and size.
+/// The `x86_64-avx2` rates are provisional fits to standalone untiled probes,
+/// not production replay measurements (`strided-rs#599`). The six contiguous
+/// cells do not enter the fit; the base row and 1 MiB model cutoff are fixed.
+/// Every other class keeps the row at every layout and size.
 pub fn copy_ns_per_element_for_plan(host: HostClass, bytes: usize, run_len: usize) -> f64 {
     let row = copy_ns_per_element_of(host);
     let (resident, beyond_l2) = match host {

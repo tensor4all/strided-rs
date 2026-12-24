@@ -44,8 +44,7 @@ fn fixed_layouts_price_at_the_plan_aware_rates() {
         Duration::from_secs_f64(16.0 * (row + COPY_NS_PER_RUN_RESIDENT_AVX512 / 4.0) * 1e-9)
     );
 
-    // The AVX-2 class retains its provisional constants (0.090 row, 0.61 in-L2
-    // extra, 3.0 beyond-L2 total) while ohtaka Rome calibration rows are pending.
+    // The AVX-2 class uses the provisional ohtaka Rome fit over the 0.090 row.
     let avx2_row = copy_ns_per_element_of(HostClass::X86_64Avx2);
     assert_eq!(
         serial_cost_for_layout::<f64, f64>(HostClass::X86_64Avx2, &[64, 64], &[1, 64], &[64, 1]),
@@ -151,8 +150,7 @@ fn engine_copy_prices_its_128_element_runs_not_one_element_runs() {
 
 /// Table-driven check pinning the fitted AVX-512 copy-cost constants
 /// (`strided-rs#599`, `strided-rs-benchmark-suite#69`) and verifying that the
-/// pending AVX2 provisional constants and uncalibrated host classes remain
-/// unchanged on fixed inputs.
+/// provisional AVX2 fit and flat rates of uncalibrated classes on fixed inputs.
 #[test]
 fn plan_rates_pin_avx512_fit_and_keep_avx2_provisional() {
     let cases: &[(HostClass, usize, usize, f64)] = &[
@@ -172,15 +170,15 @@ fn plan_rates_pin_avx512_fit_and_keep_avx2_provisional() {
             16,
             0.171 + (0.761 - 0.171) / 16.0,
         ),
-        // AVX2 provisional (unchanged while ohtaka Rome jobs 3271507-3271512 are pending)
-        (HostClass::X86_64Avx2, COPY_L2_BYTES, 1, 0.090 + 0.61),
-        (HostClass::X86_64Avx2, 64 << 10, 4, 0.090 + 0.61 / 4.0),
-        (HostClass::X86_64Avx2, COPY_L2_BYTES + 1, 1, 3.0),
+        // AVX2 provisional ohtaka Rome fit (job 3270263).
+        (HostClass::X86_64Avx2, COPY_L2_BYTES, 1, 0.090 + 1.489),
+        (HostClass::X86_64Avx2, 64 << 10, 4, 0.090 + 1.489 / 4.0),
+        (HostClass::X86_64Avx2, COPY_L2_BYTES + 1, 1, 4.057),
         (
             HostClass::X86_64Avx2,
             4 << 20,
             16,
-            0.090 + (3.0 - 0.090) / 16.0,
+            0.090 + (4.057 - 0.090) / 16.0,
         ),
         // Uncalibrated classes keep their flat Copy row at every footprint
         (HostClass::Aarch64Apple, 4 << 20, 1, 0.090),
