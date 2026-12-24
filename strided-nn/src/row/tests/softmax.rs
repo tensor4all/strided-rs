@@ -606,6 +606,27 @@ fn all_neg_inf_row_vjp_is_zero() {
     assert_eq!(dx, [0.0; 3]);
 }
 
+#[test]
+fn log_vjp_keeps_wide_sum_with_negative_infinity() {
+    fn check<T: F>() {
+        let big = T::from_f64(f64::from(f32::MAX));
+        for (inner, n) in [(1, 2), (1, chunk_elems::<T>() + 1), (2, 2)] {
+            let mut y = vec![T::NEG_INFINITY; inner * n];
+            y[..inner].fill(T::ZERO);
+            let mut dy = vec![T::ZERO; inner * n];
+            dy[..2 * inner].fill(big);
+            let mut expected = dy.clone();
+            expected[..inner].fill(T::ZERO - big);
+            assert_eq!(
+                vjp(LOG, shape(inner, n, 1), &y, None, &dy, Exec::serial(), 1),
+                expected,
+            );
+        }
+    }
+    check::<f32>();
+    check::<f64>();
+}
+
 /// Cancelling `f32` cotangents (`2^24 + 1 - 2^24`) lose the `1` when summed in `f32`,
 /// producing `0.0` at the trailing zero entry instead of `-0.0625` (plain) or `-0.25` (log).
 /// Widening inputs to `f64` during the reduction preserves the cancellation on contiguous

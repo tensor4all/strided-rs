@@ -503,8 +503,8 @@ fn tiled_forward<'m, T: Real>(
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
-/// The row reductions widen `f32` inputs to `f64`, accumulate in `f64`, and cast the reduced
-/// sum back to `T` once before forming `dx` (module docs). With `mask` (the forward's mask),
+/// The row reductions widen `f32` inputs to `f64` and accumulate in `f64`. Plain softmax casts
+/// the sum to `T` before forming `dx`; log-softmax casts only the final `dx`. With `mask`,
 /// the sums run over kept entries only and a masked entry gets an exact `0`. `dx` may be
 /// uninitialized and is fully written; `scratch` is sized by [`softmax_row_scratch_len`] with
 /// [`SoftmaxEntry::Vjp`].
@@ -606,17 +606,7 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = T::from_f64(row_sum(
-                    n,
-                    c,
-                    |j| {
-                        if keep(j) {
-                            gr[j].to_f64()
-                        } else {
-                            0.0
-                        }
-                    },
-                ));
+                let sm = row_sum(n, c, |j| if keep(j) { gr[j].to_f64() } else { 0.0 });
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -638,7 +628,7 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = T::from_f64(lane_sum(n, |j| if keep(j) { gr[j].to_f64() } else { 0.0 }));
+            let sm = lane_sum(n, |j| if keep(j) { gr[j].to_f64() } else { 0.0 });
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -650,20 +640,20 @@ fn log_vjp_apply<T: Real>(
     e: &[T],
     gr: &[T],
     dr: &mut [MaybeUninit<T>],
-    sm: T,
+    sm: f64,
     keep: impl Fn(usize) -> bool,
 ) {
     for (j, slot) in dr.iter_mut().enumerate() {
-        slot.write(if keep(j) { gr[j] - e[j] * sm } else { T::ZERO });
+        slot.write(if keep(j) {
+            T::from_f64(gr[j].to_f64() - e[j].to_f64() * sm)
+        } else {
+            T::ZERO
+        });
     }
 }
 
-/// Accumulate `w` `f64` values in `acc_raw` and narrow them back to `T` once in `acc_raw[..w]`.
-fn accumulate_f64_into_t<T: Real>(
-    acc_raw: &mut [MaybeUninit<T>],
-    w: usize,
-    accumulate: impl FnOnce(&mut [f64]),
-) -> &mut [T] {
+/// Initialize `w` aligned `f64` accumulators in `acc_raw`.
+fn f64_accumulators<T: Real>(acc_raw: &mut [MaybeUninit<T>], w: usize) -> &mut [f64] {
     let len = acc_raw.len();
     let ratio = core::mem::size_of::<f64>() / core::mem::size_of::<T>();
     let base = acc_raw.as_mut_ptr();
@@ -676,34 +666,12 @@ fn accumulate_f64_into_t<T: Real>(
         len >= offset + w * ratio,
         "f64 accumulator scratch too small"
     );
-    {
-        // SAFETY: `offset + w * ratio <= len` and `base.add(offset)` is aligned for
-        // `MaybeUninit<f64>`, so the slice lies inside `acc_raw` with valid alignment.
-        // `MaybeUninit<T>` and `MaybeUninit<f64>` have no validity invariants.
-        let acc_slots = unsafe {
-            core::slice::from_raw_parts_mut(base.add(offset).cast::<MaybeUninit<f64>>(), w)
-        };
-        let acc = fill(acc_slots, 0.0_f64);
-        accumulate(acc);
-    }
-    if core::any::TypeId::of::<T>() != core::any::TypeId::of::<f64>() {
-        // SAFETY: `acc` / `acc_slots` have been dropped and `base.add(offset)` holds `w`
-        // initialized `f64` values inside `acc_raw`. For each `k` in `0..w`, we read element
-        // `k` before writing `T` at `base.add(k)`. Because `size_of::<T>() <= size_of::<f64>()`
-        // and `ratio >= 1`, every later read `m > k` starts at byte offset
-        // `offset * size_of::<T>() + m * size_of::<f64>() >= (k + 1) * size_of::<f64>()
-        // >= (k + 1) * size_of::<T>()`, so writes never overwrite unread accumulators.
-        unsafe {
-            let src = base.add(offset).cast::<f64>();
-            for k in 0..w {
-                let v = src.add(k).read();
-                base.add(k).write(MaybeUninit::new(T::from_f64(v)));
-            }
-        }
-    }
-    // SAFETY: when `T` is `f64`, `offset == 0` and `fill` + `accumulate` already initialized
-    // `acc_raw[..w]` as `T`; otherwise the loop above initialized every slot of `acc_raw[..w]`.
-    unsafe { init(&mut acc_raw[..w]) }
+    // SAFETY: `offset + w * ratio <= len` and `base.add(offset)` is aligned for
+    // `MaybeUninit<f64>`, so the slice lies inside `acc_raw` with valid alignment.
+    // `MaybeUninit<T>` and `MaybeUninit<f64>` have no validity invariants.
+    let acc_slots =
+        unsafe { core::slice::from_raw_parts_mut(base.add(offset).cast::<MaybeUninit<f64>>(), w) };
+    fill(acc_slots, 0.0_f64)
 }
 
 fn tiled_vjp<'m, T: Real>(
@@ -717,26 +685,25 @@ fn tiled_vjp<'m, T: Real>(
 ) {
     let w = u.width;
     let (acc_raw, rest) = region.split_at_mut(f64_acc_slots::<T>(u.block));
-    let acc = accumulate_f64_into_t(acc_raw, w, |acc| {
-        for j in 0..u.axis_len {
-            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-            with_keep!(seg(j), |keep| {
-                if spec.log {
-                    for (k, a) in acc.iter_mut().enumerate() {
-                        *a += if keep(k) { gr[k].to_f64() } else { 0.0 };
-                    }
-                } else {
-                    for (k, a) in acc.iter_mut().enumerate() {
-                        *a += if keep(k) {
-                            yr[k].to_f64() * gr[k].to_f64()
-                        } else {
-                            0.0
-                        };
-                    }
+    let acc = f64_accumulators(acc_raw, w);
+    for j in 0..u.axis_len {
+        let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+        with_keep!(seg(j), |keep| {
+            if spec.log {
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a += if keep(k) { gr[k].to_f64() } else { 0.0 };
                 }
-            });
-        }
-    });
+            } else {
+                for (k, a) in acc.iter_mut().enumerate() {
+                    *a += if keep(k) {
+                        yr[k].to_f64() * gr[k].to_f64()
+                    } else {
+                        0.0
+                    };
+                }
+            }
+        });
+    }
     for j in 0..u.axis_len {
         let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
         // SAFETY: as in the tiled forward.
@@ -746,7 +713,7 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        gr[k] - e[k] * acc[k]
+                        T::from_f64(gr[k].to_f64() - e[k].to_f64() * acc[k])
                     } else {
                         T::ZERO
                     });
@@ -756,7 +723,7 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        yr[k] * (gr[k] - acc[k])
+                        yr[k] * (gr[k] - T::from_f64(acc[k]))
                     } else {
                         T::ZERO
                     });
