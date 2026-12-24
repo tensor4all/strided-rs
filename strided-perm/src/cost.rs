@@ -10,90 +10,68 @@ use core::time::Duration;
 use crate::host::{copy_ns_per_element_of, HostClass};
 
 /// Working set, in bytes, past which a copy pays L3/DRAM traffic instead of the
-/// L2-resident rate: 1 MiB per core on the Zen 5 hosts behind the
-/// `x86_64-avx512` `Copy` row and calibration (EVO-X2, AMD Ryzen AI MAX+ 395,
-/// `strided-rs#599`, and the Zen 5 / Xeon Platinum 9242 hosts of
-/// `strided-rs#363`, `#364`).
+/// L2-resident rate: the L2 size of both hosts behind the `x86_64-avx512` `Copy`
+/// row (1 MiB per core on the Zen 5 host of the worklog of `strided-rs#364` and
+/// on the Xeon Platinum 9242 of `strided-rs#363`).
 const COPY_L2_BYTES: usize = 1 << 20;
 
-/// Serial throughput of a copy whose working set is past the class's L2 cache
-/// and whose runs are one element long, in nanoseconds per element, on
-/// `x86_64-avx512`: 0.761 ns/element total (including the 0.171 `Copy` row),
-/// fitted by equal-weight least squares over the 6 beyond-L2 one-element-run
-/// cells (strided and transpose at 4, 16, and 64 MiB; Slurm jobs 534, 536, 540,
-/// 542, 546, 548) on EVO-X2 (`evo2`, AMD Ryzen AI MAX+ 395, Zen 5, `nproc = 16`,
-/// governor `performance`, boost off, `scaling_cur_freq` 2970-2985 MHz,
-/// `-C target-cpu=znver5`, `strided-rs`
-/// `c10b86911f65ee24a3e68cc0b61d2fdf1a5eda4f`, `strided-rs-benchmark-suite#69`
-/// `result/amd-cpu/strided-599-evo2-2026-12-20.md`; `strided-rs#599`).
-const COPY_BEYOND_L2_NS_PER_RUN_AVX512: f64 = 0.761;
+/// Serial throughput of a copy whose working set is past the class's L2 cache and
+/// whose runs are one element long, in nanoseconds per element: the sum of the
+/// `Copy` row and one DRAM line per element, 3.0 on the `x86_64-avx512` class
+/// (the derivation is in the docs of [`copy_ns_per_element_for_plan`]).
+const COPY_BEYOND_L2_NS_PER_RUN: f64 = 3.0;
 
 /// Extra nanoseconds per run of the walk while the working set fits the class's
-/// L2 cache, on `x86_64-avx512`: 0.445 ns/element over the 0.171 `Copy` row
-/// (0.616 ns/element total for one-element runs), fitted by equal-weight least
-/// squares over the 6 in-L2 one-element-run cells (strided and transpose at 8,
-/// 32, and 128 KiB; Slurm jobs 514, 516, 520, 522, 526, 528) on EVO-X2
-/// (`strided-rs-benchmark-suite#69`; see [`COPY_BEYOND_L2_NS_PER_RUN_AVX512`]).
-const COPY_NS_PER_RUN_RESIDENT_AVX512: f64 = 0.445;
-
-/// Provisional beyond-L2 one-element-run rate (ns/element, total including the
-/// `Copy` row) for `x86_64-avx2`, retained unchanged while the ohtaka Rome
-/// calibration rows (Slurm jobs 3271507-3271512, `strided-rs#599`) are pending.
-const COPY_BEYOND_L2_NS_PER_RUN_AVX2: f64 = 3.0;
-
-/// Provisional in-L2 extra nanoseconds per run for `x86_64-avx2`, retained
-/// unchanged while the ohtaka Rome calibration rows (Slurm jobs
-/// 3271507-3271512, `strided-rs#599`) are pending.
-const COPY_NS_PER_RUN_RESIDENT_AVX2: f64 = 0.61;
+/// L2 cache: one further cache line touched per run, on the line-hitting side.
+///
+/// Derived from the three in-L2 transposing rows of strided-rs#363's table (Intel
+/// Xeon Platinum 9242, serial and warm, `f64`, one-element runs) minus the 0.171
+/// row: `n` = 64 measures 0.65-0.68 (0.48-0.51 over the row), 128 measures 0.78
+/// (0.61 over) and 256 measures 0.90-0.94 (0.73-0.77 over). The median is 0.609
+/// and is rounded to 0.61, which puts every one of those rows within 1.25x: 64
+/// prices at 0.781 against 0.65-0.68 (1.20x), 128 at 0.781 against the measured
+/// 0.78, and 256 at 0.781 against 0.90-0.94 (1.20x).
+const COPY_NS_PER_RUN_RESIDENT: f64 = 0.61;
 
 /// Serial throughput of a copy in nanoseconds per element on `host` for a plan
 /// whose source and destination span `bytes` bytes together and whose walk covers
 /// `run_len` elements per run: `Copy` row + one cache line per run (a hit line
-/// while the working set fits `COPY_L2_BYTES`, one beyond-L2 line past it), i.e.
-/// the `segments * per_segment + elements * per_element` cost of strided-rs#364
+/// while the working set fits `COPY_L2_BYTES`, one DRAM line past it), i.e. the
+/// `segments * per_segment + elements * per_element` cost of strided-rs#364
 /// divided by `elements`, since `segments = elements / run_len`.
 ///
-/// A run is a contiguous stretch of the walk on both sides; a transposing or
-/// strided plan that walks one element per run pays a line per element. Inside
-/// the class's L2 that line is a hit (`COPY_NS_PER_RUN_RESIDENT_*`); past it the
-/// plan pays `COPY_BEYOND_L2_NS_PER_RUN_*` minus the row.
+/// A run is a contiguous stretch of the walk on both sides; a transposing plan
+/// walks one element per run, so it pays a cache line per element. Inside the
+/// class's L2 that line is a hit (`COPY_NS_PER_RUN_RESIDENT`); past it the plan
+/// touches a new line per element and the line costs
+/// `COPY_BEYOND_L2_NS_PER_RUN` minus the row.
 ///
-/// On `x86_64-avx512`, both terms are fitted from the 12 one-element-run cells
-/// (6 in-L2 at 8/32/128 KiB, 6 beyond-L2 at 4/16/64 MiB; strided and transpose
-/// on warm reused `f64` buffers) recorded on EVO-X2 (`evo2`, AMD Ryzen AI MAX+
-/// 395, Zen 5, 16 CPUs, 2970-2985 MHz, boost off, governor `performance`) in
-/// `strided-rs-benchmark-suite#69` (`result/amd-cpu/strided-599-evo2-2026-12-20.md`)
-/// at fixed base `0.171` ns/element: `0.445` ns/element in-L2 extra (`0.616`
-/// total) and `0.761` ns/element beyond-L2 total. Warm copies reuse the same
-/// buffers so beyond-L2 is not necessarily DRAM-only, and no cells lie between
-/// 128 KiB and 4 MiB.
+/// Past `COPY_L2_BYTES` this is a calibration of the *tiled* transposing path;
+/// a transposing `n x n` `f64` copy measures 2.33-2.45 ns per element at `n` =
+/// 512 and 1024 on the Zen 5 host of
+/// `docs/worklogs/2026-11-09-issue-364-copy-plan-footprint.md`, and 2.91-3.24 on
+/// the Xeon Platinum 9242 (`n` = 512 and 1024, quoted from the table of #364), so
+/// the beyond-L2 rate is 3.0: 3.0 / 2.33 = 1.29, 3.0 / 3.24 = 0.93, i.e. within
+/// 1.3x of every one of those medians.
 ///
-/// A *contiguous* copy stays near the `Copy` row at every footprint, so a plan
-/// that is one unit-stride run keeps the row at every footprint.
+/// A *contiguous* copy streams 0.176-0.177 ns per element at 2 and 16 MiB on
+/// that host, which is the row within 4%, so a plan that is one unit-stride run
+/// keeps the row at every footprint.
 ///
-/// `x86_64-avx2` retains the provisional `0.61` in-L2 extra and `3.0` beyond-L2
-/// total (within a factor of two of the `Complex<f64>` permutation measurements
-/// of strided-rs#363 on an EPYC 7702P, 3.37-5.59 ns per element at 65k-16M
-/// elements) while the ohtaka Rome calibration rows (Slurm jobs 3271507-3271512,
-/// `strided-rs#599`) are pending. Every other class keeps the row at every
-/// layout and size.
+/// `x86_64-avx2` uses the same per-run model: the beyond-L2 rate is within a
+/// factor of two of the `Complex<f64>` permutation measurements of strided-rs#363
+/// on an EPYC 7702P (3.37-5.59 ns per element at 65k-16M elements), and the
+/// in-L2 line-hit term is the shared cache-line model (not separately measured
+/// on that host). Every other class keeps the row at every layout and size.
 pub fn copy_ns_per_element_for_plan(host: HostClass, bytes: usize, run_len: usize) -> f64 {
     let row = copy_ns_per_element_of(host);
-    let (resident, beyond_l2) = match host {
-        HostClass::X86_64Avx512 => (
-            COPY_NS_PER_RUN_RESIDENT_AVX512,
-            COPY_BEYOND_L2_NS_PER_RUN_AVX512,
-        ),
-        HostClass::X86_64Avx2 => (
-            COPY_NS_PER_RUN_RESIDENT_AVX2,
-            COPY_BEYOND_L2_NS_PER_RUN_AVX2,
-        ),
-        _ => return row,
-    };
+    if !matches!(host, HostClass::X86_64Avx512 | HostClass::X86_64Avx2) {
+        return row;
+    }
     let per_run = if bytes > COPY_L2_BYTES {
-        beyond_l2 - row
+        COPY_BEYOND_L2_NS_PER_RUN - row
     } else {
-        resident
+        COPY_NS_PER_RUN_RESIDENT
     };
     row + per_run / run_len.max(1) as f64
 }
