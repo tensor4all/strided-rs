@@ -54,23 +54,6 @@ const MIN_RUN: usize = TILE_MAX;
 /// flat from a quarter to three quarters of L1 and rises sharply past it.
 const TILE_BUDGET_BYTES: usize = crate::BLOCK_MEMORY_SIZE / 4 * 3;
 
-/// Leading levels of `dims` whose extents multiply to at most [`TILE_MAX`],
-/// with that product.
-fn tile_levels(dims: &[usize], max: usize) -> (usize, usize) {
-    let mut levels = 0usize;
-    let mut elements = 1usize;
-    while levels < dims.len() {
-        match elements.checked_mul(dims[levels]) {
-            Some(next) if next <= max => {
-                elements = next;
-                levels += 1;
-            }
-            _ => break,
-        }
-    }
-    (levels, elements)
-}
-
 /// The tile levels of `dims` when it is exactly a small tile under one long
 /// axis: every level but the last multiplies to at most [`TILE_MAX`]
 /// elements, the last is at least [`MIN_RUN`] long, and no axis is empty.
@@ -80,12 +63,14 @@ fn tile_shape(dims: &[usize]) -> Option<(usize, usize)> {
 
 /// [`tile_shape`] with the tile bound `max` instead of [`TILE_MAX`].
 fn tile_shape_upto(dims: &[usize], max: usize) -> Option<(usize, usize)> {
-    let rank = dims.len();
-    if rank < 2 || dims.contains(&0) {
+    let (&last, tile_dims) = dims.split_last()?;
+    if tile_dims.is_empty() || last < MIN_RUN || tile_dims.contains(&0) {
         return None;
     }
-    let (levels, elements) = tile_levels(dims, max);
-    (levels == rank - 1 && dims[levels] >= MIN_RUN).then_some((levels, elements))
+    let elements = tile_dims
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))?;
+    (elements <= max).then_some((tile_dims.len(), elements))
 }
 
 /// Whether `dims`, taken in any axis order, is a small tile under one long axis

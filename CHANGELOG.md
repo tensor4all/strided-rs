@@ -21,6 +21,12 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
   split is unchanged. This applies to both row families and changes no result; the tiled scratch lengths grow with the
   block, as the `*_scratch_len` functions report.
 
+### `strided-basic`: transposed `[n, n, batch]` zip, copy and map (strided-rs#590)
+
+- `zip_map2_into`, `copy_into`, `copy_into_uninit` and `map_into` over a dense rank-3 `[n, n, batch]` shape with
+  `n` in {2, 3, 4, 8}, `batch >= 16`, a column-major destination and a source with its two block axes swapped now use
+  a kernel with a compile-time block extent. Results are bitwise unchanged. Other layouts keep the planned walk.
+
 ### `strided-nn`: row-family speed (`SoftmaxRow`, `NormRow`)
 
 - `SoftmaxRow` forward scales by the reciprocal of the row sum instead of dividing each element (within one extra
