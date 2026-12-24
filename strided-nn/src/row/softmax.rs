@@ -15,6 +15,21 @@ use crate::real::{lane_sum, Real};
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 
+/// `T` scratch slots needed to hold `n` aligned `f64` accumulators.
+///
+/// `f64` needs `n` slots; `f32` needs `2 * n + 1` so any 4-byte-aligned `&mut [MaybeUninit<f32>]`
+/// always contains an 8-byte-aligned `[MaybeUninit<f64>]` subslice of length `n`.
+const fn f64_acc_slots<T>(n: usize) -> usize {
+    if core::mem::size_of::<T>() >= core::mem::size_of::<f64>()
+        && core::mem::align_of::<T>() >= core::mem::align_of::<f64>()
+    {
+        n
+    } else {
+        let ratio = core::mem::size_of::<f64>() / core::mem::size_of::<T>();
+        n * ratio + (ratio - 1)
+    }
+}
+
 /// Scratch elements one task of `entry` needs.
 fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Schedule) -> usize {
     let log = usize::from(spec.log);
@@ -30,11 +45,10 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
             SoftmaxEntry::Vjp => log * span,
         }
     } else {
-        let rows = match entry {
-            SoftmaxEntry::Forward => 3 + log,
-            SoftmaxEntry::Vjp => 1 + log,
-        };
-        rows * s.block
+        match entry {
+            SoftmaxEntry::Forward => (3 + log) * s.block,
+            SoftmaxEntry::Vjp => f64_acc_slots::<T>(s.block) + log * s.block,
+        }
     }
 }
 
@@ -44,7 +58,9 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
 /// Contiguous rows (`inner == 1`): the forward stages one group of whole short rows (or one
 /// [`ROW_CHUNK_BYTES`](super::ROW_CHUNK_BYTES) chunk of a long row) per task; the VJP needs
 /// that only for `log`. Tiled rows: `3` (`4` with `log`) block-width rows per task for the
-/// forward, `1` (`2` with `log`) for the VJP. A zero-element shape needs none.
+/// forward; for the VJP, enough `T` slots for one block-width row of aligned `f64`
+/// accumulators (`block` for `f64`, `2 * block + 1` for `f32`), plus `block` slots with `log`.
+/// A zero-element shape needs none.
 ///
 /// # Examples
 ///
@@ -487,9 +503,11 @@ fn tiled_forward<'m, T: Real>(
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
-/// With `mask` (the forward's mask), the sums run over kept entries only and a masked entry
-/// gets an exact `0` (module docs). `dx` may be uninitialized and is fully written; `scratch`
-/// is sized by [`softmax_row_scratch_len`] with [`SoftmaxEntry::Vjp`].
+/// The row reductions widen `f32` inputs to `f64`, accumulate in `f64`, and cast the reduced
+/// sum back to `T` once before forming `dx` (module docs). With `mask` (the forward's mask),
+/// the sums run over kept entries only and a masked entry gets an exact `0`. `dx` may be
+/// uninitialized and is fully written; `scratch` is sized by [`softmax_row_scratch_len`] with
+/// [`SoftmaxEntry::Vjp`].
 ///
 /// # Errors
 ///
@@ -567,7 +585,13 @@ fn contiguous_vjp<'m, T: Real>(
     if !spec.log {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let dot = row_sum(n, c, |j| if keep(j) { yr[j] * gr[j] } else { T::ZERO });
+                let dot = T::from_f64(row_sum(n, c, |j| {
+                    if keep(j) {
+                        yr[j].to_f64() * gr[j].to_f64()
+                    } else {
+                        0.0
+                    }
+                }));
                 for (j, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(j) {
                         yr[j] * (gr[j] - dot)
@@ -582,7 +606,17 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = row_sum(n, c, |j| if keep(j) { gr[j] } else { T::ZERO });
+                let sm = T::from_f64(row_sum(
+                    n,
+                    c,
+                    |j| {
+                        if keep(j) {
+                            gr[j].to_f64()
+                        } else {
+                            0.0
+                        }
+                    },
+                ));
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -604,7 +638,7 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = lane_sum(n, |j| if keep(j) { gr[j] } else { T::ZERO });
+            let sm = T::from_f64(lane_sum(n, |j| if keep(j) { gr[j].to_f64() } else { 0.0 }));
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -634,18 +668,25 @@ fn tiled_vjp<'m, T: Real>(
     seg: impl Fn(usize) -> Seg<'m>,
 ) {
     let w = u.width;
-    let (acc, rest) = region.split_at_mut(u.block);
-    let acc = fill(&mut acc[..w], T::ZERO);
+    let (acc_raw, rest) = region.split_at_mut(f64_acc_slots::<T>(u.block));
+    // SAFETY: `MaybeUninit<T>` and `MaybeUninit<f64>` have no validity invariants, and
+    // `f64_acc_slots::<T>(u.block)` guarantees `acc_slots.len() >= u.block >= w`.
+    let (_, acc_slots, _) = unsafe { acc_raw.align_to_mut::<MaybeUninit<f64>>() };
+    let acc = fill(&mut acc_slots[..w], 0.0_f64);
     for j in 0..u.axis_len {
         let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
         with_keep!(seg(j), |keep| {
             if spec.log {
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { gr[k] } else { T::ZERO };
+                    *a += if keep(k) { gr[k].to_f64() } else { 0.0 };
                 }
             } else {
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { yr[k] * gr[k] } else { T::ZERO };
+                    *a += if keep(k) {
+                        yr[k].to_f64() * gr[k].to_f64()
+                    } else {
+                        0.0
+                    };
                 }
             }
         });
@@ -659,7 +700,7 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        gr[k] - e[k] * acc[k]
+                        gr[k] - e[k] * T::from_f64(acc[k])
                     } else {
                         T::ZERO
                     });
@@ -669,7 +710,7 @@ fn tiled_vjp<'m, T: Real>(
             with_keep!(seg(j), |keep| {
                 for (k, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(k) {
-                        yr[k] * (gr[k] - acc[k])
+                        yr[k] * (gr[k] - T::from_f64(acc[k]))
                     } else {
                         T::ZERO
                     });

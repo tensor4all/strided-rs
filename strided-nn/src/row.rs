@@ -33,10 +33,12 @@
 //! `elem-simd-math`'s.
 //!
 //! `SoftmaxRow` VJP, from the saved output `y`: `dx = y * (dy - sum(y * dy))`, or with `log`
-//! `dx = dy - exp(y) * sum(dy)`. With a mask, the sums run over the kept entries only and a
-//! masked entry gets an exact `0` written by a select (never `0 * dy`), so a `NaN` / `Inf` in
-//! `dy` or `y` at a masked entry cannot reach the row. This is option (a) of the open
-//! decision D2e of the design document.
+//! `dx = dy - exp(y) * sum(dy)`. The row reductions (`sum(y * dy)` and `sum(dy)`) widen `f32`
+//! inputs to `f64`, accumulate in `f64`, and cast the reduced sum back to `T` once before
+//! forming `dx`, so cancelling sums in `f32` do not lose precision. With a mask, the sums run
+//! over the kept entries only and a masked entry gets an exact `0` written by a select (never
+//! `0 * dy`), so a `NaN` / `Inf` in `dy` or `y` at a masked entry cannot reach the row. This
+//! is option (a) of the open decision D2e of the design document.
 //!
 //! `NormRow` forward: `mean = sum x / n` (`center`; RMSNorm skips it), `c = x - mean`,
 //! `inv = 1 / sqrt(sum c^2 / n + eps)`, `y = ((c * inv) * w) + b` with the weight and bias

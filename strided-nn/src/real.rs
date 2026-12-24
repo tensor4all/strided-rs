@@ -30,6 +30,8 @@ pub trait Real:
     const NAN: Self;
     fn is_nan(self) -> bool;
     fn from_usize(n: usize) -> Self;
+    fn to_f64(self) -> f64;
+    fn from_f64(v: f64) -> Self;
     fn sqrt(self) -> Self;
     /// Vectorized `exp(src)` into `dst`, or `false` when the slice lengths differ.
     fn exp_into(src: &[Self], dst: &mut [MaybeUninit<Self>]) -> bool;
@@ -45,7 +47,7 @@ pub trait Real:
 }
 
 macro_rules! real {
-    ($t:ident) => {
+    ($t:ident, $from_f64:expr) => {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -60,6 +62,14 @@ macro_rules! real {
             #[inline(always)]
             fn from_usize(n: usize) -> Self {
                 n as $t
+            }
+            #[inline(always)]
+            fn to_f64(self) -> f64 {
+                f64::from(self)
+            }
+            #[inline(always)]
+            fn from_f64(v: f64) -> Self {
+                $from_f64(v)
             }
             #[inline(always)]
             fn sqrt(self) -> Self {
@@ -80,8 +90,8 @@ macro_rules! real {
         }
     };
 }
-real!(f32);
-real!(f64);
+real!(f32, |v: f64| v as f32);
+real!(f64, |v: f64| v);
 
 /// `sum_i f(i)` for `i in 0..n` over eight fixed lanes.
 #[inline(always)]

@@ -606,6 +606,169 @@ fn all_neg_inf_row_vjp_is_zero() {
     assert_eq!(dx, [0.0; 3]);
 }
 
+/// Cancelling `f32` cotangents (`2^24 + 1 - 2^24`) lose the `1` when summed in `f32`,
+/// producing `0.0` at the trailing zero entry instead of `-0.0625` (plain) or `-0.25` (log).
+/// Widening inputs to `f64` during the reduction preserves the cancellation on contiguous
+/// short rows, contiguous long rows (both within-chunk and across-chunk), and tiled rows
+/// (including odd-offset 4-byte-only scratch alignment).
+#[test]
+fn f32_vjp_widens_cancelling_sums_contiguous_short() {
+    let s = shape(1, 4, 2);
+    let row_dy = [16_777_216.0_f32, 1.0, -16_777_216.0, 0.0];
+    let dy: Vec<f32> = row_dy.iter().copied().chain(row_dy).collect();
+    let mask_all = [1u8; 8];
+    let m_all = MaskRef {
+        data: &mask_all,
+        inner: Map::Linear(1),
+        axis_stride: 1,
+        outer: Map::Linear(4),
+    };
+    for spec in [PLAIN, LOG] {
+        let y_val = if spec.log { 0.25_f32.ln() } else { 0.25_f32 };
+        let y = vec![y_val; 8];
+        let expected_last = if spec.log { -0.25_f32 } else { -0.0625_f32 };
+        for mask in [None, Some(m_all)] {
+            both_execs(|exec, budget| {
+                let dx = vjp(spec, s, &y, mask, &dy, exec, budget);
+                assert_eq!(dx[3], expected_last, "{spec:?} masked={}", mask.is_some());
+                assert_eq!(dx[7], expected_last, "{spec:?} masked={}", mask.is_some());
+            });
+        }
+    }
+}
+
+#[test]
+fn f32_vjp_widens_cancelling_sums_contiguous_long() {
+    let c = chunk_elems::<f32>();
+    let n = 2 * c + 4;
+    let s = shape(1, n, 2);
+    // Row 0: cancellation within chunk 0 (`j = 0, 1, 2`).
+    // Row 1: cancellation across chunks (`j = 0` in chunk 0, `j = c` in chunk 1, `j = 2*c` in chunk 2).
+    let mut dy = vec![0.0_f32; 2 * n];
+    dy[0] = 16_777_216.0_f32;
+    dy[1] = 1.0_f32;
+    dy[2] = -16_777_216.0_f32;
+    dy[n] = 16_777_216.0_f32;
+    dy[n + c] = 1.0_f32;
+    dy[n + 2 * c] = -16_777_216.0_f32;
+    let mask_all = vec![1u8; 2 * n];
+    let m_all = MaskRef {
+        data: &mask_all,
+        inner: Map::Linear(1),
+        axis_stride: 1,
+        outer: Map::Linear(n),
+    };
+    for spec in [PLAIN, LOG] {
+        let y_val = if spec.log { 0.25_f32.ln() } else { 0.25_f32 };
+        let y = vec![y_val; 2 * n];
+        let expected_last = if spec.log { -0.25_f32 } else { -0.0625_f32 };
+        for mask in [None, Some(m_all)] {
+            both_execs(|exec, budget| {
+                let dx = vjp(spec, s, &y, mask, &dy, exec, budget);
+                assert_eq!(
+                    dx[n - 1],
+                    expected_last,
+                    "within-chunk {spec:?} masked={}",
+                    mask.is_some()
+                );
+                assert_eq!(
+                    dx[2 * n - 1],
+                    expected_last,
+                    "across-chunk {spec:?} masked={}",
+                    mask.is_some()
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn f32_vjp_widens_cancelling_sums_tiled() {
+    let row_dy = [16_777_216.0_f32, 1.0, -16_777_216.0, 0.0];
+    for s in [shape(2, 4, 2), shape(3, 4, 2)] {
+        let total = s.inner * s.axis_len * s.outer;
+        let mut dy = vec![0.0_f32; total];
+        for o in 0..s.outer {
+            for j in 0..s.axis_len {
+                for i in 0..s.inner {
+                    dy[idx(s, i, j, o)] = row_dy[j];
+                }
+            }
+        }
+        let mask_all = vec![1u8; total];
+        let m_all = MaskRef {
+            data: &mask_all,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        for spec in [PLAIN, LOG] {
+            let y_val = if spec.log { 0.25_f32.ln() } else { 0.25_f32 };
+            let y = vec![y_val; total];
+            let expected_last = if spec.log { -0.25_f32 } else { -0.0625_f32 };
+            for mask in [None, Some(m_all)] {
+                both_execs(|exec, budget| {
+                    let dx = vjp(spec, s, &y, mask, &dy, exec, budget);
+                    for o in 0..s.outer {
+                        for i in 0..s.inner {
+                            assert_eq!(
+                                dx[idx(s, i, 3, o)],
+                                expected_last,
+                                "{s:?} {spec:?} masked={} ({i}, {o})",
+                                mask.is_some()
+                            );
+                        }
+                    }
+                });
+            }
+            // Shift the scratch slice by 1 `f32` so the starting pointer is 4-byte-only aligned.
+            let need = softmax_row_scratch_len::<f32>(spec, s, SoftmaxEntry::Vjp, 1);
+            let mut scratch = uninit::<f32>(need + 1);
+            let mut dx = uninit::<f32>(total);
+            softmax_row_vjp(
+                spec,
+                s,
+                &y,
+                None,
+                &dy,
+                &mut dx,
+                &mut scratch[1..],
+                Exec::serial(),
+            )
+            .unwrap();
+            // SAFETY: the VJP writes every element.
+            let dx = unsafe { assume(&dx) };
+            for o in 0..s.outer {
+                for i in 0..s.inner {
+                    assert_eq!(
+                        dx[idx(s, i, 3, o)],
+                        expected_last,
+                        "unaligned {s:?} {spec:?}"
+                    );
+                }
+            }
+            // One slot short of the f64-accumulator requirement is rejected before writing `dx`.
+            let err = softmax_row_vjp(
+                spec,
+                s,
+                &y,
+                None,
+                &dy,
+                &mut uninit::<f32>(total),
+                &mut scratch[..need - 1],
+                Exec::serial(),
+            );
+            assert_eq!(
+                err,
+                Err(SoftmaxError::ScratchTooSmall {
+                    need,
+                    got: need - 1,
+                })
+            );
+        }
+    }
+}
+
 // ----------------------------------------------------------------------- threading
 
 /// Results are bitwise identical at one and four threads, on every schedule, and the scratch
