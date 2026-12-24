@@ -300,6 +300,23 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
         .iter()
         .try_fold(1usize, |n, &dim| n.checked_mul(dim))
         .ok_or(StridedError::OffsetOverflow)?;
+    if copy_into_uninit_uses_map::<T>(dest.dims(), dest.strides(), src.strides()) {
+        return copy_map_into(dest, src, MaybeUninit::new, exec);
+    }
+    // INVARIANT: the permutation engine selects its float paths by the
+    // source element type and only stores into the destination, so an
+    // uninitialized destination with an initialized source is valid.
+    crate::threading::copy_permuted_uninit(dest, src, exec)
+}
+
+/// Whether [`copy_into_uninit`] takes the element-map path (which also owns the
+/// contiguous parallel shortcut and `BatchedTile`) instead of the permutation
+/// engine.
+pub(crate) fn copy_into_uninit_uses_map<T: 'static>(
+    dims: &[usize],
+    dst_strides: &[isize],
+    src_strides: &[isize],
+) -> bool {
     // The permutation engine's 4/8-byte paths reinterpret storage as native
     // floats. Restrict that path to those exact types: arbitrary Copy types can
     // contain uninitialized padding or have weaker alignment (e.g. Complex32).
@@ -315,16 +332,9 @@ pub fn copy_into_uninit<T: Copy + Send + Sync + 'static>(
     // outermost (the common column-major case), and where it does not, the
     // map's generic walk still measured faster than the engine's per-block
     // plan for these extents.
-    if !native_float
-        || crate::kernel::is_thin_under_long_axis(dest.dims(), crate::kernel::ENGINE_TILE_MAX)
-        || same_contiguous_layout(dest.dims(), &[dest.strides(), src.strides()]).is_some()
-    {
-        return copy_map_into(dest, src, MaybeUninit::new, exec);
-    }
-    // INVARIANT: the permutation engine selects its float paths by the
-    // source element type and only stores into the destination, so an
-    // uninitialized destination with an initialized source is valid.
-    crate::threading::copy_permuted_uninit(dest, src, exec)
+    !native_float
+        || crate::kernel::is_thin_under_long_axis(dims, crate::kernel::ENGINE_TILE_MAX)
+        || same_contiguous_layout(dims, &[dst_strides, src_strides]).is_some()
 }
 
 /// Copy elements from `src` to `dst`, optimized for col-major destination.

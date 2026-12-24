@@ -22,6 +22,9 @@ use crate::fuse::compute_costs;
 use crate::threading::{is_parallel, mapreduce_threaded};
 use crate::Exec;
 
+mod batched_tile;
+use batched_tile::BatchedTile;
+
 type AxisVec<T> = crate::inline::InlineVec<T>;
 
 /// Largest fused inner:row aspect at which the tiled transposed-scalar kernel
@@ -1627,6 +1630,14 @@ fn map_parts_into_validated<
         return Ok(());
     }
 
+    if let Some(tile) = BatchedTile::of(dst_dims, dst_strides, [src_strides]) {
+        let exec = for_len(exec, class, total_len(dst_dims)?);
+        // SAFETY: the match proves both layouts are dense over the shape; the
+        // destination layout was validated and does not overlap the source.
+        unsafe { tile.map::<D, A, Op>(dst_ptr, src_ptr, f, exec) };
+        return Ok(());
+    }
+
     let strides_list: [&[isize]; 2] = [dst_strides, src_strides];
     let total = total_len(dst_dims)?;
     let (fused_dims, ordered_strides, plan) = pointwise_plan(
@@ -2022,6 +2033,14 @@ fn zip_map2_parts_into_validated<
                 )
             };
         }
+        return Ok(());
+    }
+
+    if let Some(tile) = BatchedTile::of(dst_dims, dst_strides, [a_strides, b_strides]) {
+        let exec = for_len(exec, KernelClass::Map, total);
+        // SAFETY: the match proves all three layouts are dense over the shape;
+        // the destination is validated and does not overlap the sources.
+        unsafe { tile.zip_map2::<D, A, B, OpA, OpB>(dst_ptr, a_ptr, b_ptr, f, exec) };
         return Ok(());
     }
 
