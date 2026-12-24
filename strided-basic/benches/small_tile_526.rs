@@ -15,8 +15,8 @@
 //!   16384, f64 and `Complex<f64>`, column-major with `b` permuted
 //!   `[1, 0, 2]` (strides `[n, 1, n²]`): `zip_map2_into` a − bᵀ, `copy_into`
 //!   bᵀ, `copy_into_uninit` bᵀ, the same on contiguous operands, and a naive
-//!   pointer loop over the batch (block unrolled inside), which is the
-//!   baseline the issue measures against.
+//!   pointer loop over the batch (loops over the block inside), which is the
+//!   baseline the issue measures against, for the zip and for the copy.
 //! - Regression: the `[512, 512]` transpose (`copy_into`, `copy_into_uninit`,
 //!   `zip_map2_into`), the strided-rs#466 power-of-two permutations (3D
 //!   `[d, d, d]` with perm `[1, 2, 0]` and `[2, 1, 0]`, d = 31, 32, 64; 2D
@@ -141,6 +141,18 @@ fn tile_row<T: Elem>(n: usize, batch: usize) {
             }
         }
     });
+    let naive_copy = median_ns(len, || {
+        let (dp, bp) = (out.as_mut_ptr(), black_box(b.as_ptr()));
+        let nn = n * n;
+        for k in 0..batch {
+            for j in 0..n {
+                for i in 0..n {
+                    // SAFETY: every index is below `len` = n * n * batch.
+                    unsafe { *dp.add(k * nn + i + n * j) = *bp.add(k * nn + j + n * i) };
+                }
+            }
+        }
+    });
     print_row(
         &format!("{} [{n},{n},{batch}]", T::NAME),
         n * n,
@@ -151,6 +163,7 @@ fn tile_row<T: Elem>(n: usize, batch: usize) {
             ("copyT", copy_t),
             ("copy", copy_c),
             ("uninitT", uninit_t),
+            ("naiveCopyT", naive_copy),
         ],
     );
 }
@@ -225,6 +238,7 @@ fn main() {
         (4, 4096),
         (4, 16384),
         (8, 4096),
+        (8, 16384),
     ] {
         tile_row::<f64>(n, batch);
         tile_row::<Complex64>(n, batch);
