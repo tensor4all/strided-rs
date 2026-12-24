@@ -140,6 +140,7 @@ fn tile_row<T: Elem>(n: usize, batch: usize) {
                 }
             }
         }
+        black_box(out.as_slice());
     });
     let naive_copy = median_ns(len, || {
         let (dp, bp) = (out.as_mut_ptr(), black_box(b.as_ptr()));
@@ -152,6 +153,7 @@ fn tile_row<T: Elem>(n: usize, batch: usize) {
                 }
             }
         }
+        black_box(out.as_slice());
     });
     print_row(
         &format!("{} [{n},{n},{batch}]", T::NAME),
