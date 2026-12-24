@@ -3,8 +3,8 @@
 //! It runs one representative arithmetic body of each runtime-dispatched SIMD
 //! path: a `map_into` square root (the path tenferro's `sqrt` takes), a
 //! `zip_map2_into` sum, a chunk-replayed fused chain, the four-input fused
-//! `sqrt`/`rsqrt` specialization, both softmax dtypes and the `f32` row
-//! families. A
+//! `sqrt`/`rsqrt` specialization, both softmax dtypes and the `f32` softmax
+//! row entries. A
 //! baseline release build (no `-C target-cpu`) must hold AVX2 and AVX-512
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
@@ -401,9 +401,8 @@ fn main() {
     println!("runtime SIMD probe: ok");
 }
 
-/// The `f32` row families (`strided_nn::row`): each entry's tasks are one dispatched body.
-/// Every row holds equal values (`x = 0`), so softmax is `1 / 64` and each VJP and
-/// normalization result is exact.
+/// The `f32` softmax row family (`strided_nn::row`): each entry's tasks are one dispatched
+/// body. Every row holds equal values (`x = 0`), so softmax is `1 / 64` and the VJP is exact.
 fn probe_rows(like: &[f32]) {
     use core::mem::MaybeUninit;
     use strided_nn::row::*;
@@ -448,59 +447,5 @@ fn probe_rows(like: &[f32]) {
         .unwrap();
         // SAFETY: the VJP wrote every element.
         assert_eq!(unsafe { dx[n - 1].assume_init() }, 0.0);
-
-        let norm = NormRow { center: true };
-        let (mut mean, mut inv) = (vec![0.0f32; inner * outer], vec![0.0f32; inner * outer]);
-        let mut out = vec![MaybeUninit::<f32>::uninit(); n];
-        norm_row_forward(
-            norm,
-            shape,
-            1.0,
-            &ones,
-            None,
-            None,
-            &mut out,
-            Some(NormStats {
-                mean: Some(&mut mean),
-                inv: &mut inv,
-            }),
-            &mut scratch,
-            Exec::serial(),
-        )
-        .unwrap();
-        // SAFETY: the forward wrote every element.
-        assert_eq!(unsafe { out[n - 1].assume_init() }, 0.0);
-        let stats = NormStatsRef {
-            mean: Some(&mean),
-            inv: &inv,
-        };
-        norm_row_vjp_input(
-            norm,
-            shape,
-            &ones,
-            stats,
-            None,
-            &ones,
-            &mut dx,
-            &mut scratch,
-            Exec::serial(),
-        )
-        .unwrap();
-        // SAFETY: the VJP wrote every element.
-        assert_eq!(unsafe { dx[n - 1].assume_init() }, 0.0);
-        let mut dbias = vec![0.0f32; 64];
-        norm_row_vjp_params(
-            norm,
-            shape,
-            &ones,
-            stats,
-            &ones,
-            None,
-            Some(&mut dbias),
-            &mut scratch,
-            Exec::serial(),
-        )
-        .unwrap();
-        assert_eq!(dbias[0], 64.0);
     }
 }

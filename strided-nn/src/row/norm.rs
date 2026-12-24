@@ -214,14 +214,14 @@ pub fn norm_row_forward<T: RowFloat>(
             unsafe { *p.as_ptr().add(r) = v };
         }
     };
-    run_units::<T, _>(
+    run_units(
         sched.units,
         len,
         CLASS,
         per,
         scratch.len(),
         exec,
-        #[inline(always)]
+        false,
         |task, u0, u1| {
             // SAFETY: `run_units` hands out disjoint regions `task < scratch.len() / per`.
             let region = unsafe { slots(s_ptr, task * per, per) };
@@ -357,14 +357,14 @@ pub fn norm_row_vjp_input<T: RowFloat>(
     let mu = |r: usize| mean.map_or(T::ZERO, |m| m[r]);
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     let s_ptr = SendPtr(scratch.as_mut_ptr());
-    run_units::<T, _>(
+    run_units(
         sched.units,
         len,
         CLASS,
         per,
         scratch.len(),
         exec,
-        #[inline(always)]
+        false,
         |task, u0, u1| {
             // SAFETY: as in the forward.
             let region = unsafe { slots(s_ptr, task * per, per) };
@@ -518,14 +518,14 @@ pub fn norm_row_vjp_params<T: RowFloat>(
     let s_ptr = SendPtr(scratch.as_mut_ptr());
 
     // Stage 1: one partial per chunk of outer slabs; slabs in order, `i` in eight lanes.
-    let stage1 = run_units::<T, _>(
+    let stage1 = run_units(
         chunks,
         len,
         CLASS,
         0,
         0,
         exec.reborrow(),
-        #[inline(always)]
+        false,
         |_, c0, c1| {
             for c in c0..c1 {
                 // SAFETY: `scratch.len() >= planes * chunks * n` (checked) and `c < chunks`; chunk
@@ -574,14 +574,14 @@ pub fn norm_row_vjp_params<T: RowFloat>(
     let dw_ptr = dweight.map(|d| SendPtr(d.as_mut_ptr()));
     let db_ptr = dbias.map(|d| SendPtr(d.as_mut_ptr()));
     let blocks = n.div_ceil(COLUMN_BLOCK);
-    let stage2 = run_units::<T, _>(
+    let stage2 = run_units(
         blocks,
         plane * planes,
         CLASS,
         0,
         0,
         exec,
-        #[inline(always)]
+        false,
         |_, b0, b1| {
             let (j0, j1) = (b0 * COLUMN_BLOCK, (b1 * COLUMN_BLOCK).min(n));
             for (out, off) in [(dw_ptr, 0), (db_ptr, b_off)] {

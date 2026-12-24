@@ -59,8 +59,8 @@
 //!   one thread. The budget changes how many units run at once, never what a unit sums, so
 //!   results are bitwise identical at every thread count, and the reductions do not depend
 //!   on the SIMD level either.
-//! - **SIMD level.** The `f32` row loops of a task run inside one `pulp` dispatch, so a
-//!   baseline build uses AVX2 or AVX-512 where the host has them. The level changes the speed
+//! - **SIMD level.** The `f32` `SoftmaxRow` loops of a task run inside one `pulp` dispatch, so
+//!   a baseline build uses AVX2 or AVX-512 where the host has them. The level changes the speed
 //!   only: the loops are auto-vectorized, which keeps the order of every floating-point
 //!   operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
@@ -330,16 +330,18 @@ impl Schedule {
 /// count is capped by the regions `scratch_len` holds. Returns the region count needed when
 /// the scratch holds none.
 ///
-/// With [`Real::ROW_DISPATCH`](crate::real::Real::ROW_DISPATCH) (`T = f32`) each task runs
-/// inside one runtime SIMD dispatch. `body` and every helper of it that loops over elements
-/// must then be `#[inline(always)]`, or they keep the build target's instructions.
-pub(crate) fn run_units<T: crate::real::Real, F: Fn(usize, usize, usize) + Sync>(
+/// With `dispatch` each task runs inside one runtime SIMD dispatch. `body` and every helper of
+/// it that loops over elements must then be `#[inline(always)]`, or they keep the build target's
+/// instructions.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     units: usize,
     elements: usize,
     class: KernelClass,
     per_task: usize,
     scratch_len: usize,
     exec: Exec<'_>,
+    dispatch: bool,
     body: F,
 ) -> Result<(), (usize, usize)> {
     let capacity = scratch_len.checked_div(per_task).unwrap_or(usize::MAX);
@@ -360,7 +362,7 @@ pub(crate) fn run_units<T: crate::real::Real, F: Fn(usize, usize, usize) + Sync>
     fan_out(tasks, exec.limit(limit), |task| {
         let first = task * per;
         let end = (first + per).min(units);
-        if T::ROW_DISPATCH {
+        if dispatch {
             pulp::Arch::new().dispatch(RowTask {
                 body: &body,
                 task,

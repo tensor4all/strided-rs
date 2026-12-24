@@ -420,6 +420,21 @@ fn special_values() {
     }
 }
 
+/// The maximum runs over 32 lanes and a tail: a row of 70 whose only finite entries are two
+/// equal maxima, one in a full chunk and one in the tail, gives `1 / 2` each; a `NaN` in a full
+/// chunk makes the row `NaN`.
+#[test]
+fn exact_wide_row_maximum() {
+    let s = shape(1, 70, 1);
+    let mut x = vec![f64::NEG_INFINITY; 70];
+    (x[40], x[69]) = (5.0, 5.0);
+    let mut want = vec![0.0; 70];
+    (want[40], want[69]) = (0.5, 0.5);
+    assert_eq!(fwd1(PLAIN, s, &x, None), want);
+    x[33] = f64::NAN;
+    assert!(fwd1(PLAIN, s, &x, None).iter().all(|v| v.is_nan()));
+}
+
 // ----------------------------------------------------------- general values (tolerance)
 
 /// Random rows against the `f64` reference: contiguous short rows, long rows (above
