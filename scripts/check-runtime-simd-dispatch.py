@@ -71,10 +71,6 @@ CHECKS = [
         "vaddpd",
     ),
     (
-        "strided_nn::row::RowTask<strided_nn::row::softmax::softmax_row_vjp<f32>::",
-        "vmulps",
-    ),
-    (
         "strided_nn::row::RowTask<strided_nn::row::norm::norm_row_forward<f32>::",
         "vmulps",
     ),

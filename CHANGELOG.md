@@ -6,6 +6,16 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-nn`: `f32` softmax VJP sums in `f64`; `f32` row loops dispatch at run time (#607)
+
+- `softmax_row_vjp` accumulates `sum(y * dy)` / `sum(dy)` in `f64` for `f32` (operands widened before the product, the
+  sum narrowed once), so cancelling cotangents no longer lose terms. `f32` VJP values change accordingly; `f64` values
+  do not.
+- The tiled (`inner > 1`) `f32` VJP needs more scratch. `softmax_row_scratch_len` reports it; a caller that sizes the
+  buffer by hand gets `ScratchTooSmall`.
+- The `f32` loops of `strided_nn::row` (`SoftmaxRow` and `NormRow`) run inside one `pulp` dispatch per task, so a
+  baseline build uses AVX2 or AVX-512. Dispatch changes no result.
+
 ### `strided-nn`: row-family speed (`SoftmaxRow`, `NormRow`)
 
 - `SoftmaxRow` forward scales by the reciprocal of the row sum instead of dividing each element (within one extra
