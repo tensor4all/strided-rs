@@ -59,6 +59,10 @@
 //!   one thread. The budget changes how many units run at once, never what a unit sums, so
 //!   results are bitwise identical at every thread count, and the reductions do not depend
 //!   on the SIMD level either.
+//! - **SIMD level.** The `f32` row loops of a task run inside one `pulp` dispatch, so a
+//!   baseline build uses AVX2 or AVX-512 where the host has them. The level changes the speed
+//!   only: the loops are auto-vectorized, which keeps the order of every floating-point
+//!   operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
 //!   reduction over `inner`) into caller scratch, combined in ascending chunk order.
 //!
@@ -325,7 +329,11 @@ impl Schedule {
 /// `exec`. A task gets the scratch region `task * per_task .. (task + 1) * per_task`; the task
 /// count is capped by the regions `scratch_len` holds. Returns the region count needed when
 /// the scratch holds none.
-pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
+///
+/// With [`Real::ROW_DISPATCH`](crate::real::Real::ROW_DISPATCH) (`T = f32`) each task runs
+/// inside one runtime SIMD dispatch. `body` and every helper of it that loops over elements
+/// must then be `#[inline(always)]`, or they keep the build target's instructions.
+pub(crate) fn run_units<T: crate::real::Real, F: Fn(usize, usize, usize) + Sync>(
     units: usize,
     elements: usize,
     class: KernelClass,
@@ -351,9 +359,36 @@ pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     let limit = NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN);
     fan_out(tasks, exec.limit(limit), |task| {
         let first = task * per;
-        body(task, first, (first + per).min(units));
+        let end = (first + per).min(units);
+        if T::ROW_DISPATCH {
+            pulp::Arch::new().dispatch(RowTask {
+                body: &body,
+                task,
+                first,
+                end,
+            });
+        } else {
+            body(task, first, end);
+        }
     });
     Ok(())
+}
+
+/// One task of [`run_units`] at the dispatched SIMD level.
+struct RowTask<'a, F> {
+    body: &'a F,
+    task: usize,
+    first: usize,
+    end: usize,
+}
+
+impl<F: Fn(usize, usize, usize)> pulp::WithSimd for RowTask<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) {
+        (self.body)(self.task, self.first, self.end);
+    }
 }
 
 /// `len` slots of the buffer behind `ptr` starting at `start`.

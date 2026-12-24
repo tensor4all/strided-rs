@@ -242,13 +242,14 @@ pub fn softmax_row_forward<T: RowFloat>(
     let y_ptr = SendPtr(y.as_mut_ptr());
     let s_ptr = SendPtr(scratch.as_mut_ptr());
     let n = shape.axis_len;
-    run_units(
+    run_units::<T, _>(
         sched.units,
         len,
         FORWARD_CLASS,
         per,
         scratch.len(),
         exec,
+        #[inline(always)]
         |task, u0, u1| {
             // SAFETY: `run_units` hands out `task < scratch.len() / per` with disjoint regions,
             // and `scratch` is borrowed `&mut` for the call.
@@ -277,6 +278,7 @@ pub fn softmax_row_forward<T: RowFloat>(
 
 /// Rows `r0..` of a contiguous group: `x`/`y` hold whole rows of `n`; `seg(o)` is the mask
 /// run of row `o`.
+#[inline(always)]
 fn contiguous_forward<'m, T: Real>(
     spec: SoftmaxRow,
     n: usize,
@@ -430,6 +432,7 @@ impl TiledUnit {
 }
 
 /// One tiled unit; `seg(j)` is the mask run of the unit's columns at axis index `j`.
+#[inline(always)]
 fn tiled_forward<'m, T: Real>(
     spec: SoftmaxRow,
     u: &TiledUnit,
@@ -551,13 +554,14 @@ pub fn softmax_row_vjp<T: RowFloat>(
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     let s_ptr = SendPtr(scratch.as_mut_ptr());
     let n = shape.axis_len;
-    run_units(
+    run_units::<T, _>(
         sched.units,
         len,
         class,
         per,
         scratch.len(),
         exec,
+        #[inline(always)]
         |task, u0, u1| {
             // SAFETY: as in the forward.
             let tmp = unsafe { slots(s_ptr, task * per, per) };
@@ -584,6 +588,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn contiguous_vjp<'m, T: Real>(
     spec: SoftmaxRow,
     n: usize,
@@ -674,6 +679,7 @@ fn log_vjp_apply<T: Real>(
     }
 }
 
+#[inline(always)]
 fn tiled_vjp<'m, T: Real>(
     spec: SoftmaxRow,
     u: &TiledUnit,

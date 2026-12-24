@@ -34,6 +34,8 @@ pub trait Real:
     fn narrow(wide: Self::Wide) -> Self;
     /// `narrow` of every element, written over the front of the same buffer.
     fn narrow_in_place(wide: &mut [Self::Wide]) -> &mut [Self];
+    /// Whether the row loops of this type run inside one runtime SIMD dispatch per task.
+    const ROW_DISPATCH: bool;
     fn is_nan(self) -> bool;
     fn from_usize(n: usize) -> Self;
     fn sqrt(self) -> Self;
@@ -51,7 +53,7 @@ pub trait Real:
 }
 
 macro_rules! real {
-    ($t:ident, $narrow_in_place:expr) => {
+    ($t:ident, $narrow_in_place:expr, $row_dispatch:literal) => {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -60,6 +62,7 @@ macro_rules! real {
             const MIN_POSITIVE: Self = $t::MIN_POSITIVE;
             const NAN: Self = $t::NAN;
             type Wide = f64;
+            const ROW_DISPATCH: bool = $row_dispatch;
             #[inline(always)]
             fn widen(self) -> f64 {
                 f64::from(self)
@@ -99,8 +102,8 @@ macro_rules! real {
         }
     };
 }
-real!(f32, narrow_in_place_f32);
-real!(f64, |wide| wide);
+real!(f32, narrow_in_place_f32, true);
+real!(f64, |wide| wide, false);
 
 #[inline(always)]
 fn narrow_in_place_f32(wide: &mut [f64]) -> &mut [f32] {
