@@ -28,6 +28,12 @@ pub trait Real:
     /// The smallest positive normal value.
     const MIN_POSITIVE: Self;
     const NAN: Self;
+    /// The type the softmax VJP accumulates its row sums in: `f64` for both element types.
+    type Wide: Real;
+    fn widen(self) -> Self::Wide;
+    fn narrow(wide: Self::Wide) -> Self;
+    /// `narrow` of every element, written over the front of the same buffer.
+    fn narrow_in_place(wide: &mut [Self::Wide]) -> &mut [Self];
     fn is_nan(self) -> bool;
     fn from_usize(n: usize) -> Self;
     fn sqrt(self) -> Self;
@@ -45,7 +51,7 @@ pub trait Real:
 }
 
 macro_rules! real {
-    ($t:ident) => {
+    ($t:ident, $narrow_in_place:expr) => {
         impl Real for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -53,6 +59,19 @@ macro_rules! real {
             const LOWEST: Self = $t::MIN;
             const MIN_POSITIVE: Self = $t::MIN_POSITIVE;
             const NAN: Self = $t::NAN;
+            type Wide = f64;
+            #[inline(always)]
+            fn widen(self) -> f64 {
+                f64::from(self)
+            }
+            #[inline(always)]
+            fn narrow(wide: f64) -> Self {
+                wide as $t
+            }
+            #[inline(always)]
+            fn narrow_in_place(wide: &mut [f64]) -> &mut [Self] {
+                $narrow_in_place(wide)
+            }
             #[inline(always)]
             fn is_nan(self) -> bool {
                 $t::is_nan(self)
@@ -80,8 +99,23 @@ macro_rules! real {
         }
     };
 }
-real!(f32);
-real!(f64);
+real!(f32, narrow_in_place_f32);
+real!(f64, |wide| wide);
+
+#[inline(always)]
+fn narrow_in_place_f32(wide: &mut [f64]) -> &mut [f32] {
+    let len = wide.len();
+    let src = wide.as_mut_ptr();
+    let dst = src.cast::<f32>();
+    for k in 0..len {
+        // SAFETY: `k < len`. Writing `f32` element `k` touches only `f64` element `k / 2 <= k`,
+        // which has been read already; both pointers come from the same `&mut` borrow.
+        unsafe { dst.add(k).write(src.add(k).read() as f32) };
+    }
+    // SAFETY: the first `len` `f32`s of the buffer were just written, and `f64` alignment
+    // satisfies `f32` alignment.
+    unsafe { core::slice::from_raw_parts_mut(dst, len) }
+}
 
 /// `sum_i f(i)` for `i in 0..n` over eight fixed lanes.
 #[inline(always)]

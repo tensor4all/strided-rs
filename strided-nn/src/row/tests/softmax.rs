@@ -606,6 +606,68 @@ fn all_neg_inf_row_vjp_is_zero() {
     assert_eq!(dx, [0.0; 3]);
 }
 
+/// The `f32` VJP accumulates its row sums in `f64`. In `dy = [2^24, 1, -2^24, 0]` an `f32`
+/// running sum loses the `1`; widened it survives, so with `y = 1/4` the sum is `dot = 1/4`
+/// (`log`: `sum(dy) = 1`) and every entry of `dx` is exact. Contiguous short rows and tiled
+/// columns, with and without a mask.
+#[test]
+fn f32_vjp_widens_cancelling_sums() {
+    let big = 16_777_216.0f32;
+    let dy_row = [big, 1.0, -big, 0.0];
+    // `2^24 - 1/4` rounds back to `2^24` in `f32`.
+    let want_row = [big / 4.0, 0.1875, -big / 4.0, -0.0625];
+    let want_log_row = [big, 0.75, -big, -0.25];
+    for s in [shape(1, 4, 2), shape(2, 4, 1)] {
+        let lay = |row: [f32; 4]| {
+            let mut v = vec![0.0f32; 8];
+            for r in 0..2 {
+                for (j, &e) in row.iter().enumerate() {
+                    let (i, o) = if s.inner == 1 { (0, r) } else { (r, 0) };
+                    v[idx(s, i, j, o)] = e;
+                }
+            }
+            v
+        };
+        let dy = lay(dy_row);
+        let data = [1u8; 8];
+        let m = MaskRef {
+            data: &data,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(4),
+        };
+        let y_log = fwd(LOG, s, &[0.0f32; 8], None, Exec::serial(), 1);
+        for mask in [None, Some(m)] {
+            let dx = vjp(PLAIN, s, &[0.25f32; 8], mask, &dy, Exec::serial(), 1);
+            assert_eq!(dx, lay(want_row), "{s:?}");
+            let dx = vjp(LOG, s, &y_log, mask, &dy, Exec::serial(), 1);
+            assert_eq!(dx, lay(want_log_row), "{s:?} log");
+        }
+    }
+}
+
+/// The same cancellation across two chunks of a long row: the chunk partials are added in
+/// `f64` too.
+#[test]
+fn f32_vjp_widens_long_row_partials() {
+    let big = 16_777_216.0f32;
+    let c = chunk_elems::<f32>();
+    let n = c + 3;
+    let s = shape(1, n, 1);
+    let mut dy = vec![0.0f32; n];
+    (dy[0], dy[1], dy[c]) = (big, 1.0, -big);
+    let dx = vjp(PLAIN, s, &vec![0.25f32; n], None, &dy, Exec::serial(), 1);
+    let mut want = vec![-0.0625f32; n];
+    (want[0], want[1], want[c]) = (big / 4.0, 0.1875, -big / 4.0);
+    assert_eq!(dx, want);
+    // Log: every `exp(y)` is the same value `e`, and `sum(dy) = 1`.
+    let y = fwd(LOG, shape(1, 4, 1), &[0.0f32; 4], None, Exec::serial(), 1)[0];
+    let dx = vjp(LOG, s, &vec![y; n], None, &dy, Exec::serial(), 1);
+    let mut want = vec![-0.25f32; n];
+    (want[0], want[1], want[c]) = (big, 0.75, -big);
+    assert_eq!(dx, want);
+}
+
 // ----------------------------------------------------------------------- threading
 
 /// Results are bitwise identical at one and four threads, on every schedule, and the scratch

@@ -16,7 +16,12 @@ use crate::real::{lane_sum, Real};
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 
 /// Scratch elements one task of `entry` needs.
-fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Schedule) -> usize {
+fn per_task<T: Real>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    entry: SoftmaxEntry,
+    s: &Schedule,
+) -> usize {
     let log = usize::from(spec.log);
     if shape.inner == 1 {
         let c = chunk_elems::<T>();
@@ -30,12 +35,33 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
             SoftmaxEntry::Vjp => log * span,
         }
     } else {
-        let rows = match entry {
-            SoftmaxEntry::Forward => 3 + log,
-            SoftmaxEntry::Vjp => 1 + log,
-        };
-        rows * s.block
+        match entry {
+            SoftmaxEntry::Forward => (3 + log) * s.block,
+            SoftmaxEntry::Vjp => wide_len::<T>(s.block) + log * s.block,
+        }
     }
+}
+
+/// Slots of `T` that hold `len` values of `T::Wide` wherever the region starts: the values
+/// themselves plus the padding up to the wider alignment.
+fn wide_len<T: Real>(len: usize) -> usize {
+    let ratio = core::mem::size_of::<T::Wide>() / core::mem::size_of::<T>();
+    len * ratio + (ratio - 1)
+}
+
+/// `len` zeroed `T::Wide` values inside `region` (`wide_len::<T>(len)` slots).
+fn wide_zeros<T: Real>(region: &mut [MaybeUninit<T>], len: usize) -> &mut [T::Wide] {
+    debug_assert_eq!(region.len(), wide_len::<T>(len));
+    let align = core::mem::align_of::<T::Wide>();
+    let skip = (region.as_ptr() as usize).wrapping_neg() % align / core::mem::size_of::<T>();
+    let region = &mut region[skip..];
+    assert!(region.len() * core::mem::size_of::<T>() >= len * core::mem::size_of::<T::Wide>());
+    // SAFETY: the start is aligned for `T::Wide`, the length was just checked, and
+    // `MaybeUninit` imposes no validity requirement; the borrow of `region` is carried over.
+    let wide = unsafe {
+        core::slice::from_raw_parts_mut(region.as_mut_ptr().cast::<MaybeUninit<T::Wide>>(), len)
+    };
+    fill(wide, <T::Wide>::ZERO)
 }
 
 /// Elements of caller scratch `entry` of `spec` needs over `shape` when its [`Exec`] has the
@@ -44,7 +70,9 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
 /// Contiguous rows (`inner == 1`): the forward stages one group of whole short rows (or one
 /// [`ROW_CHUNK_BYTES`](super::ROW_CHUNK_BYTES) chunk of a long row) per task; the VJP needs
 /// that only for `log`. Tiled rows: `3` (`4` with `log`) block-width rows per task for the
-/// forward, `1` (`2` with `log`) for the VJP. A zero-element shape needs none.
+/// forward. The tiled VJP keeps one `f64` sum per column (for `f32`, two elements per column
+/// plus one for alignment) and, with `log`, one more block-width row. A zero-element shape needs
+/// none.
 ///
 /// # Examples
 ///
@@ -487,6 +515,10 @@ fn tiled_forward<'m, T: Real>(
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
+/// The row sums (`sum(y * dy)`, `sum(dy)`) are accumulated in `f64` for `f32` and `f64` alike:
+/// the operands are widened before the product, the sum is narrowed to `T` once, and `dx` is
+/// then computed in `T`.
+///
 /// With `mask` (the forward's mask), the sums run over kept entries only and a masked entry
 /// gets an exact `0` (module docs). `dx` may be uninitialized and is fully written; `scratch`
 /// is sized by [`softmax_row_scratch_len`] with [`SoftmaxEntry::Vjp`].
@@ -567,7 +599,13 @@ fn contiguous_vjp<'m, T: Real>(
     if !spec.log {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let dot = row_sum(n, c, |j| if keep(j) { yr[j] * gr[j] } else { T::ZERO });
+                let dot = T::narrow(row_sum(n, c, |j| {
+                    if keep(j) {
+                        yr[j].widen() * gr[j].widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    }
+                }));
                 for (j, slot) in dr.iter_mut().enumerate() {
                     slot.write(if keep(j) {
                         yr[j] * (gr[j] - dot)
@@ -582,7 +620,13 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = row_sum(n, c, |j| if keep(j) { gr[j] } else { T::ZERO });
+                let sm = T::narrow(row_sum(n, c, |j| {
+                    if keep(j) {
+                        gr[j].widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    }
+                }));
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -604,7 +648,13 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = lane_sum(n, |j| if keep(j) { gr[j] } else { T::ZERO });
+            let sm = T::narrow(lane_sum(n, |j| {
+                if keep(j) {
+                    gr[j].widen()
+                } else {
+                    <T::Wide>::ZERO
+                }
+            }));
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -634,22 +684,32 @@ fn tiled_vjp<'m, T: Real>(
     seg: impl Fn(usize) -> Seg<'m>,
 ) {
     let w = u.width;
-    let (acc, rest) = region.split_at_mut(u.block);
-    let acc = fill(&mut acc[..w], T::ZERO);
+    let (acc, rest) = region.split_at_mut(wide_len::<T>(u.block));
+    // The last block of a slab may be narrower than `u.block`; the region is sized for `u.block`.
+    let acc = &mut wide_zeros::<T>(acc, u.block)[..w];
     for j in 0..u.axis_len {
         let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
         with_keep!(seg(j), |keep| {
             if spec.log {
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { gr[k] } else { T::ZERO };
+                    *a += if keep(k) {
+                        gr[k].widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    };
                 }
             } else {
                 for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { yr[k] * gr[k] } else { T::ZERO };
+                    *a += if keep(k) {
+                        yr[k].widen() * gr[k].widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    };
                 }
             }
         });
     }
+    let acc = T::narrow_in_place(acc);
     for j in 0..u.axis_len {
         let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
         // SAFETY: as in the tiled forward.
