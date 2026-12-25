@@ -60,6 +60,7 @@ MAINTAINED_CRATES = (
     "strided-perm",
     "strided-basic",
     "strided-fused",
+    "strided-nn",
     "strided-kernel",
 )
 
