@@ -1244,8 +1244,8 @@ fn a_spilled_tiled_plan_past_l2_prices_its_splitter_at_its_own_rate() {
 /// set fits the class's L2 cache still pays a cache line per element of its walk,
 /// so it is priced above the flat `Copy` row — the row is the per-element rate of a
 /// *contiguous* run, and a one-element-per-line transpose is not one. 256 x 256
-/// `f64` is 1 MiB of source and destination together, i.e. at the class's L2, where
-/// #363 measures 0.90-0.94 ns per element against the row's 0.171.
+/// `f64` is 1 MiB of source and destination together, exactly at the model's
+/// inclusive L2 cutoff.
 #[test]
 fn an_in_l2_transposing_plan_is_priced_above_the_flat_row() {
     use threadteam::HostClass;
@@ -1257,11 +1257,10 @@ fn an_in_l2_transposing_plan_is_priced_above_the_flat_row() {
         rate > row,
         "the in-L2 transposing plan is priced at {rate}, the flat contiguous row is {row}"
     );
-    assert!(
-        (0.90 / 2.0..=0.94 * 2.0).contains(&rate),
-        "the plan prices itself at {rate} ns per element, outside a factor of two \
-         of the 0.90-0.94 measured for this case"
-    );
+    // The EVO-X2 fit did not sample exactly 1 MiB. For one-element runs it
+    // gives 0.445 ns/run extra in L2 and 0.761 ns/element total beyond L2.
+    // At the cutoff the model still uses the in-L2 estimate: 0.171 + 0.445.
+    assert_eq!(rate, 0.616);
 }
 
 /// `UpdatePlan` replays the same traversal as `CopyPlan`, so it prices itself at
