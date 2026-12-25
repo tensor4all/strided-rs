@@ -48,8 +48,10 @@ there. This page records only what is specific to the strided crates.
   walk it replays on top of the `Copy` row — a hit line while its working set fits
   the class's L2 cache, a DRAM line past it (`strided-basic/src/cost.rs`
   `copy_ns_per_element_for_plan`; strided-rs#364), and that rate is the one the
-  replay's width rule (`for_len_at_rate`, strided-rs#430), fork gate and
-  splitter ask at (`is_parallel_at_rate`). A contiguous
+  replay's width rule asks at (`for_len_at_rate`, strided-rs#430): a tiled
+  replay opens one flat section at that width (strided-rs#617), while the view
+  path's recursive splitter gates each node at its own rate
+  (`is_parallel_at_rate`). A contiguous
   run keeps the row at every size, which is why contiguous callers' widths did not
   move. The plan and leaf-kernel minimums select a plan or a leaf kernel, not
   a gate: `SMALL_TENSOR_THRESHOLD`
@@ -59,7 +61,8 @@ there. This page records only what is specific to the strided crates.
   `AXIS_OUTPUT_BLOCK_MIN_LEN`, `strided-basic/src/erased/reduce_kernel.rs:31,35`)
   pick a leaf kernel.
 - `sections` is the number of dispatches the entry performs: 1 for a flat entry
-  (`for_ranges`: copies, fills, the permutation engine, axis-chunked kernels),
+  (`for_ranges`: copies, fills, the permutation engine, axis-chunked kernels,
+  tiled plan replays),
   `ceil(log2 width)` for a tree entry (`parallel_map_reduce`), and 1 per node for
   the dimension splitter, which decides again for the work each child has left.
   The softmax of `strided-nn` is a tree entry of the transcendental class.

@@ -3,7 +3,8 @@
 //! It runs one representative arithmetic body of each runtime-dispatched SIMD
 //! path: a `map_into` square root (the path tenferro's `sqrt` takes), a
 //! `zip_map2_into` sum, a chunk-replayed fused chain, the four-input fused
-//! `sqrt`/`rsqrt` specialization and both softmax dtypes. A
+//! `sqrt`/`rsqrt` specialization, both softmax dtypes and the `f32` softmax
+//! row entries. A
 //! baseline release build (no `-C target-cpu`) must hold AVX2 and AVX-512
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
@@ -395,5 +396,56 @@ fn main() {
         assert_eq!(axis1_out[63], expected_axis1);
     }
 
+    probe_rows(&logits32);
+
     println!("runtime SIMD probe: ok");
+}
+
+/// The `f32` softmax row family (`strided_nn::row`): each entry's tasks are one dispatched
+/// body. Every row holds equal values (`x = 0`), so softmax is `1 / 64` and the VJP is exact.
+fn probe_rows(like: &[f32]) {
+    use core::mem::MaybeUninit;
+    use strided_nn::row::*;
+
+    let n = like.len();
+    let zeros = vec![0.0f32; n];
+    let ones = vec![1.0f32; n];
+    // Contiguous rows, then tiled rows.
+    for (inner, outer) in [(1, 64), (64, 1)] {
+        let shape = AxisShape {
+            inner,
+            axis_len: 64,
+            outer,
+        };
+        let spec = SoftmaxRow { log: false };
+        let mut y = vec![MaybeUninit::<f32>::uninit(); n];
+        let mut scratch = vec![MaybeUninit::uninit(); 4 * n];
+        softmax_row_forward(
+            spec,
+            shape,
+            &zeros,
+            None,
+            &mut y,
+            &mut scratch,
+            Exec::serial(),
+        )
+        .unwrap();
+        // SAFETY: the forward wrote every element.
+        let y: Vec<f32> = y.iter().map(|v| unsafe { v.assume_init() }).collect();
+        assert_eq!(y[n - 1], 1.0 / 64.0);
+        let mut dx = vec![MaybeUninit::<f32>::uninit(); n];
+        softmax_row_vjp(
+            spec,
+            shape,
+            &y,
+            None,
+            &ones,
+            &mut dx,
+            &mut scratch,
+            Exec::serial(),
+        )
+        .unwrap();
+        // SAFETY: the VJP wrote every element.
+        assert_eq!(unsafe { dx[n - 1].assume_init() }, 0.0);
+    }
 }

@@ -454,6 +454,62 @@ fn compute_blocks(
     blocks
 }
 
+/// Block extent along one axis after taking every decrement step whose
+/// cost-weighted score `k * cost` (`k = block - 1` down to `1`) is strictly
+/// above `threshold`.
+fn block_after_steps_above(block: usize, cost: u128, threshold: u128) -> usize {
+    if cost == 0 {
+        return block;
+    }
+    let keep = threshold / cost + 1;
+    if keep >= block as u128 {
+        block
+    } else {
+        keep as usize
+    }
+}
+
+/// Memory region of `blocks` after taking every decrement step whose score is
+/// above `threshold`, in the same arithmetic as [`memory_region`].
+fn memory_region_after_steps_above(
+    blocks: &[usize],
+    costs: &[isize],
+    threshold: u128,
+    rows: &Rows<'_>,
+    offset: usize,
+) -> u128 {
+    match region_after_steps_above_in::<u64>(blocks, costs, threshold, rows, offset) {
+        Some(region) => u128::from(region),
+        None => region_after_steps_above_in::<u128>(blocks, costs, threshold, rows, offset)
+            .unwrap_or(u128::MAX),
+    }
+}
+
+fn region_after_steps_above_in<T: RegionInt>(
+    blocks: &[usize],
+    costs: &[isize],
+    threshold: u128,
+    rows: &Rows<'_>,
+    offset: usize,
+) -> Option<T> {
+    let mut memory_region = T::ZERO;
+    for (strides, &elem_size) in rows.strides.iter().zip(rows.elem_sizes) {
+        let axes = blocks
+            .iter()
+            .zip(costs)
+            .zip(strides[offset..].iter().copied())
+            .map(|((&block, &cost), stride)| {
+                (
+                    block_after_steps_above(block, cost as u128, threshold),
+                    stride,
+                )
+            });
+        let region = region_of::<T>(axes, elem_size)?;
+        memory_region = memory_region.add(region)?;
+    }
+    Some(memory_region)
+}
+
 /// Recursive core of Julia's `_computeblocks` on the axes `offset..` of
 /// `blocks`, which hold the full dimensions there on entry and the blocks on
 /// return. The leading `offset` axes are already fixed.
@@ -528,12 +584,83 @@ fn compute_blocks_at(
         tail[i] = tail[i].div_ceil(2);
     }
 
-    // Phase 2: Decrement until within target
-    while region(tail) > block_size_bytes {
-        let Some(i) = last_argmax_weighted(tail, costs) else {
-            break;
-        };
-        tail[i] -= 1;
+    // Phase 2: decrement the axis with the largest cost-weighted excess
+    // `(block - 1) * cost` (ties to the last axis) until the region fits.
+    // One axis's decrement steps have scores `cost, 2*cost, ..., (block-1)*cost`,
+    // so the greedy loop takes the largest remaining score: the whole order is
+    // the merge of those sequences sorted by score descending and, on a tie, by
+    // axis descending. Binary-search the score of the step that crosses the
+    // budget and apply the steps in bulk, so the cost does not grow with the
+    // block extent (strided-rs#617).
+    if region(tail) <= block_size_bytes {
+        return;
+    }
+    let max_score = tail
+        .iter()
+        .zip(costs.iter())
+        .filter(|&(&block, _)| block > 1)
+        .map(|(&block, &cost)| (block - 1) as u128 * cost as u128)
+        .max()
+        .unwrap_or(0);
+    // `region_after(threshold)` is the region after every step whose score is
+    // strictly above `threshold`; it is nondecreasing in `threshold`. The
+    // smallest threshold whose region is still above the budget is the score
+    // of the crossing step: take every step above it, then the steps equal to
+    // it in axis-descending order until the region fits.
+    let (mut lo, mut hi) = (0u128, max_score);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if memory_region_after_steps_above(tail, costs, mid, rows, offset) > block_size_bytes {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    let crossing = lo;
+    for (block, &cost) in tail.iter_mut().zip(costs) {
+        *block = block_after_steps_above(*block, cost as u128, crossing);
+    }
+    for axis in (0..tail.len()).rev() {
+        let cost = costs[axis] as u128;
+        if cost == 0 {
+            if crossing != 0 || tail[axis] <= 1 {
+                continue;
+            }
+            let current = tail[axis];
+            // Every remaining step of this axis scores zero and precedes the
+            // lower axes' zero-score steps; take as many as the budget needs.
+            tail[axis] = 1;
+            if region(tail) <= block_size_bytes {
+                tail[axis] = current;
+                let (mut low, mut high) = (1usize, current - 1);
+                while low < high {
+                    let mid = low + (high - low) / 2;
+                    tail[axis] = current - mid;
+                    let fits = region(tail) <= block_size_bytes;
+                    tail[axis] = current;
+                    if fits {
+                        high = mid;
+                    } else {
+                        low = mid + 1;
+                    }
+                }
+                tail[axis] = current - low;
+                return;
+            }
+            continue;
+        }
+        if crossing == 0 || !crossing.is_multiple_of(cost) {
+            continue;
+        }
+        let k = crossing / cost;
+        // The crossing step exists on this axis when its score is `crossing`
+        // and it has not been taken above: the bulk pass leaves `k + 1`.
+        if k >= 1 && tail[axis] as u128 == k + 1 {
+            tail[axis] -= 1;
+            if region(tail) <= block_size_bytes {
+                return;
+            }
+        }
     }
 }
 

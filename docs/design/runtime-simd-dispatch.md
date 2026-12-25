@@ -43,6 +43,13 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
   copies can stay `memcpy`). A loop written with zipped iterators instead of indexed slices also
   keeps a closure small enough to inline, because there are no bounds checks. The fused chunk replay
   (`ReplayBlock`) and the `strided-nn` group kernels do this.
+- `strided_nn::row`'s `SoftmaxRow` dispatches once per task for `f32`, in the fan-out helper
+  (tensor4all/strided-rs#607). The task closures and their element-loop helpers are
+  `#[inline(always)]`. The reductions walk fixed-size slice chunks (`as_chunks`), not an indexing
+  closure, so LLVM vectorizes them without bounds checks; their sums keep a fixed eight-lane or
+  source order, so the level does not change a result. The `f64` loops and `NormRow` are not
+  dispatched: dispatch alone made several `NormRow` loops slower, so they need the same rewrite
+  and a measurement first.
 - `strided-nn`'s `f32` max/sum reductions do not auto-vectorize without fast-math, so they are
   written over pulp's generic vectors (`splat`/`max`/`add`/`div`/`reduce_*`). One kernel serves
   every level. Its sum order depends on the lane count, as it did with the earlier AVX2 kernel.

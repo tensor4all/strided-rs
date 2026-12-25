@@ -59,6 +59,10 @@
 //!   one thread. The budget changes how many units run at once, never what a unit sums, so
 //!   results are bitwise identical at every thread count, and the reductions do not depend
 //!   on the SIMD level either.
+//! - **SIMD level.** The `f32` `SoftmaxRow` loops of a task run inside one `pulp` dispatch, so
+//!   a baseline build uses AVX2 or AVX-512 where the host has them. The level changes the speed
+//!   only: the loops are auto-vectorized, which keeps the order of every floating-point
+//!   operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
 //!   reduction over `inner`) into caller scratch, combined in ascending chunk order.
 //!
@@ -84,8 +88,8 @@ use strided_basic::execution::{tree_width, KernelClass, SendPtr};
 use strided_basic::Exec;
 
 use crate::softmax::fan_out;
-use crate::softmax_axis::block_for_budget;
 pub use crate::softmax_axis::AxisShape;
+use crate::softmax_axis::{block_width, block_within};
 
 mod norm;
 mod softmax;
@@ -100,6 +104,12 @@ mod tests;
 /// partials are added in ascending order. Fixed, so the summation order of a shape never
 /// depends on the thread count.
 pub const ROW_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Fewest bytes of a row a serial tiled block spans (all of a shorter row). A narrower block of
+/// a long `inner` walks the tensor with a large stride: at `1024 x 1024` `f32`, blocks of 512
+/// columns made the tiled VJP about 1.35x slower than whole 4 KiB rows. The column block never
+/// changes a result, since every column sums in source order.
+const ROW_MIN_BLOCK_BYTES: usize = 8 * 1024;
 
 /// Outer slabs per `NormRow` parameter-VJP partial (the 128-row chunk of the contiguous case).
 pub const PARAM_CHUNK: usize = 128;
@@ -295,7 +305,9 @@ impl Schedule {
     /// Tiled: a unit is one column block of one outer slab.
     pub(crate) fn tiled<T>(shape: AxisShape, budget: usize) -> Self {
         let size = core::mem::size_of::<T>();
-        let block = block_for_budget(shape.inner, shape.axis_len, shape.outer, size, budget);
+        let cache = block_width(shape.inner, shape.axis_len, size)
+            .max(shape.inner.min(ROW_MIN_BLOCK_BYTES / size));
+        let block = block_within(cache, shape.inner, shape.outer, size, budget);
         let blocks = shape.inner.div_ceil(block);
         Self {
             block,
@@ -325,6 +337,11 @@ impl Schedule {
 /// `exec`. A task gets the scratch region `task * per_task .. (task + 1) * per_task`; the task
 /// count is capped by the regions `scratch_len` holds. Returns the region count needed when
 /// the scratch holds none.
+///
+/// With `dispatch` each task runs inside one runtime SIMD dispatch. `body` and every helper of
+/// it that loops over elements must then be `#[inline(always)]`, or they keep the build target's
+/// instructions.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     units: usize,
     elements: usize,
@@ -332,6 +349,7 @@ pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     per_task: usize,
     scratch_len: usize,
     exec: Exec<'_>,
+    dispatch: bool,
     body: F,
 ) -> Result<(), (usize, usize)> {
     let capacity = scratch_len.checked_div(per_task).unwrap_or(usize::MAX);
@@ -351,9 +369,36 @@ pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     let limit = NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN);
     fan_out(tasks, exec.limit(limit), |task| {
         let first = task * per;
-        body(task, first, (first + per).min(units));
+        let end = (first + per).min(units);
+        if dispatch {
+            pulp::Arch::new().dispatch(RowTask {
+                body: &body,
+                task,
+                first,
+                end,
+            });
+        } else {
+            body(task, first, end);
+        }
     });
     Ok(())
+}
+
+/// One task of [`run_units`] at the dispatched SIMD level.
+struct RowTask<'a, F> {
+    body: &'a F,
+    task: usize,
+    first: usize,
+    end: usize,
+}
+
+impl<F: Fn(usize, usize, usize)> pulp::WithSimd for RowTask<'_, F> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) {
+        (self.body)(self.task, self.first, self.end);
+    }
 }
 
 /// `len` slots of the buffer behind `ptr` starting at `start`.

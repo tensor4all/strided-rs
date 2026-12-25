@@ -343,9 +343,17 @@ fn is_small_tile_matches_the_tile_shape() {
     assert!(is_small_tile(&[4, 4096, 4]));
     assert!(!is_small_tile(&[8, 8, 4096]));
     // The engine bypass is wider: an 8 x 8 tile is thin, 16 x 16 and a cube are not.
+    // Shapes whose full product is at most ENGINE_TILE_MAX (e.g. [2, 2, 16]) must
+    // still keep the last axis as the long axis instead of consuming it into the tile.
     let thin = |d: &[usize]| super::is_thin_under_long_axis(d, super::ENGINE_TILE_MAX);
+    assert!(thin(&[2, 2, 16]));
+    assert!(thin(&[2, 16]));
+    assert!(thin(&[4, 16]));
+    assert!(thin(&[8, 8, 16]));
     assert!(thin(&[8, 8, 4096]));
     assert!(thin(&[4096, 8, 8]));
+    assert!(!thin(&[2, 2, 15]));
+    assert!(!thin(&[8, 8, 15]));
     assert!(!thin(&[16, 16, 4096]));
     assert!(!thin(&[64, 64, 64]));
     assert!(!thin(&[512, 512]));

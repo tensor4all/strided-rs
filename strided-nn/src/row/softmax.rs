@@ -16,7 +16,12 @@ use crate::real::{lane_sum, Real};
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 
 /// Scratch elements one task of `entry` needs.
-fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Schedule) -> usize {
+fn per_task<T: Real>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    entry: SoftmaxEntry,
+    s: &Schedule,
+) -> usize {
     let log = usize::from(spec.log);
     if shape.inner == 1 {
         let c = chunk_elems::<T>();
@@ -30,12 +35,33 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
             SoftmaxEntry::Vjp => log * span,
         }
     } else {
-        let rows = match entry {
-            SoftmaxEntry::Forward => 3 + log,
-            SoftmaxEntry::Vjp => 1 + log,
-        };
-        rows * s.block
+        match entry {
+            SoftmaxEntry::Forward => (3 + log) * s.block,
+            SoftmaxEntry::Vjp => wide_len::<T>(s.block) + log * s.block,
+        }
     }
+}
+
+/// Slots of `T` that hold `len` values of `T::Wide` wherever the region starts: the values
+/// themselves plus the padding up to the wider alignment.
+fn wide_len<T: Real>(len: usize) -> usize {
+    let ratio = core::mem::size_of::<T::Wide>() / core::mem::size_of::<T>();
+    len * ratio + (ratio - 1)
+}
+
+/// `len` zeroed `T::Wide` values inside `region` (`wide_len::<T>(len)` slots).
+fn wide_zeros<T: Real>(region: &mut [MaybeUninit<T>], len: usize) -> &mut [T::Wide] {
+    debug_assert_eq!(region.len(), wide_len::<T>(len));
+    let align = core::mem::align_of::<T::Wide>();
+    let skip = (region.as_ptr() as usize).wrapping_neg() % align / core::mem::size_of::<T>();
+    let region = &mut region[skip..];
+    assert!(region.len() * core::mem::size_of::<T>() >= len * core::mem::size_of::<T::Wide>());
+    // SAFETY: the start is aligned for `T::Wide`, the length was just checked, and
+    // `MaybeUninit` imposes no validity requirement; the borrow of `region` is carried over.
+    let wide = unsafe {
+        core::slice::from_raw_parts_mut(region.as_mut_ptr().cast::<MaybeUninit<T::Wide>>(), len)
+    };
+    fill(wide, <T::Wide>::ZERO)
 }
 
 /// Elements of caller scratch `entry` of `spec` needs over `shape` when its [`Exec`] has the
@@ -44,7 +70,9 @@ fn per_task<T>(spec: SoftmaxRow, shape: AxisShape, entry: SoftmaxEntry, s: &Sche
 /// Contiguous rows (`inner == 1`): the forward stages one group of whole short rows (or one
 /// [`ROW_CHUNK_BYTES`](super::ROW_CHUNK_BYTES) chunk of a long row) per task; the VJP needs
 /// that only for `log`. Tiled rows: `3` (`4` with `log`) block-width rows per task for the
-/// forward, `1` (`2` with `log`) for the VJP. A zero-element shape needs none.
+/// forward. The tiled VJP keeps one `f64` sum per column (for `f32`, two elements per column
+/// plus one for alignment) and, with `log`, one more block-width row. A zero-element shape needs
+/// none.
 ///
 /// # Examples
 ///
@@ -141,27 +169,83 @@ pub(crate) fn row_sum<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> T) -> T 
     total
 }
 
-/// NaN-propagating max of `n` terms over eight independent lanes (a single running max is a
-/// loop-carried compare-select chain, one element per latency). A maximum is exact, so the
-/// lanes give the value of the serial fold; with a `NaN` among the terms the result is `NaN`.
+/// [`lane_sum`] of the terms `f(j, a[j], b[j])`, `j in 0..a.len()`, in the same order. It walks
+/// the slices in fixed chunks of eight, so the lane loop has no bounds check and vectorizes.
+/// `a` and `b` have equal lengths. The chunked shape follows the lane reductions of tenferro-rs
+/// `crates/tenferro-cpu/src/softmax.rs` (same authors, `d92ff4834`), with this crate's order.
 #[inline(always)]
-fn row_max<T: Real>(n: usize, f: impl Fn(usize) -> T) -> T {
-    let mut acc = [T::NEG_INFINITY; 8];
-    let body = n - n % 8;
-    let mut j = 0;
-    while j < body {
-        for (k, a) in acc.iter_mut().enumerate() {
-            *a = nan_max(*a, f(j + k));
+fn zip_sum<T: Copy, W: Real>(a: &[T], b: &[T], f: impl Fn(usize, T, T) -> W) -> W {
+    let mut acc = [W::ZERO; 8];
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (i, (x, y)) in ac.iter().zip(bc).enumerate() {
+        for k in 0..8 {
+            acc[k] += f(8 * i + k, x[k], y[k]);
         }
-        j += 8;
     }
-    for (k, a) in acc.iter_mut().enumerate().take(n - body) {
-        *a = nan_max(*a, f(body + k));
+    let body = 8 * ac.len();
+    for (k, ((a, &x), &y)) in acc.iter_mut().zip(ar).zip(br).enumerate() {
+        *a += f(body + k, x, y);
     }
-    nan_max(
-        nan_max(nan_max(acc[0], acc[1]), nan_max(acc[2], acc[3])),
-        nan_max(nan_max(acc[4], acc[5]), nan_max(acc[6], acc[7])),
-    )
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+/// [`row_sum`] over slices: [`zip_sum`] per chunk of `c`, chunks added in ascending order;
+/// `f` gets the index within the row.
+#[inline(always)]
+fn zip_row_sum<T: Copy, W: Real>(a: &[T], b: &[T], c: usize, f: impl Fn(usize, T, T) -> W) -> W {
+    if a.len() <= c {
+        return zip_sum(a, b, f);
+    }
+    let mut total = W::ZERO;
+    for (i, (x, y)) in a.chunks(c).zip(b.chunks(c)).enumerate() {
+        total += zip_sum(x, y, |k, x, y| f(i * c + k, x, y));
+    }
+    total
+}
+
+/// Lanes of [`row_max`]: several vectors at every level, so the loop is bound by throughput and
+/// not by the latency of one compare-select.
+const MAX_LANES: usize = 32;
+
+/// NaN-propagating max of the kept entries of `x` over independent lanes. A maximum is exact, so
+/// the lanes give the value of the serial fold; with a `NaN` among the kept terms the result is
+/// `NaN`.
+#[inline(always)]
+fn row_max<T: Real>(x: &[T], keep: impl Fn(usize) -> bool) -> T {
+    let mut acc = [T::NEG_INFINITY; MAX_LANES];
+    let (chunks, rem) = x.as_chunks::<MAX_LANES>();
+    for (i, c) in chunks.iter().enumerate() {
+        for k in 0..MAX_LANES {
+            let v = if keep(MAX_LANES * i + k) {
+                c[k]
+            } else {
+                T::NEG_INFINITY
+            };
+            acc[k] = nan_max(acc[k], v);
+        }
+    }
+    let body = MAX_LANES * chunks.len();
+    for (k, (a, &v)) in acc.iter_mut().zip(rem).enumerate() {
+        let v = if keep(body + k) { v } else { T::NEG_INFINITY };
+        *a = nan_max(*a, v);
+    }
+    let mut width = MAX_LANES;
+    while width > 1 {
+        width /= 2;
+        for k in 0..width {
+            acc[k] = nan_max(acc[k], acc[k + width]);
+        }
+    }
+    acc[0]
+}
+
+/// `out[j] = x'[j] - m`, `x'` the masked run.
+#[inline(always)]
+fn shift_into<T: Real>(x: &[T], out: &mut [MaybeUninit<T>], m: T, keep: impl Fn(usize) -> bool) {
+    for (j, (slot, &v)) in out.iter_mut().zip(x).enumerate() {
+        slot.write(if keep(j) { v } else { T::NEG_INFINITY } - m);
+    }
 }
 
 // ------------------------------------------------------------------------ forward
@@ -221,6 +305,8 @@ pub fn softmax_row_forward<T: RowFloat>(
         per,
         scratch.len(),
         exec,
+        T::ROW_DISPATCH,
+        #[inline(always)]
         |task, u0, u1| {
             // SAFETY: `run_units` hands out `task < scratch.len() / per` with disjoint regions,
             // and `scratch` is borrowed `&mut` for the call.
@@ -249,6 +335,7 @@ pub fn softmax_row_forward<T: RowFloat>(
 
 /// Rows `r0..` of a contiguous group: `x`/`y` hold whole rows of `n`; `seg(o)` is the mask
 /// run of row `o`.
+#[inline(always)]
 fn contiguous_forward<'m, T: Real>(
     spec: SoftmaxRow,
     n: usize,
@@ -285,12 +372,12 @@ fn contiguous_forward<'m, T: Real>(
     let e = exp_slots(s, e_dst);
     if spec.log {
         for (sr, er) in s.chunks_mut(n).zip(e.chunks(n)) {
-            let sum = clamp_sum(lane_sum(n, |j| er[j]));
+            let sum = clamp_sum(zip_sum(er, er, |_, v, _| v));
             finish_row(spec, sr, sum);
         }
     } else {
         for er in e.chunks_mut(n) {
-            let sum = clamp_sum(lane_sum(n, |j| er[j]));
+            let sum = clamp_sum(zip_sum(er, er, |_, v, _| v));
             finish_row(spec, er, sum);
         }
     }
@@ -299,11 +386,8 @@ fn contiguous_forward<'m, T: Real>(
 /// `sr = x' - m'` for one short row, `x'` the masked row.
 #[inline(always)]
 fn shift_row<T: Real>(xr: &[T], sr: &mut [MaybeUninit<T>], keep: impl Fn(usize) -> bool) {
-    let xm = |j: usize| if keep(j) { xr[j] } else { T::NEG_INFINITY };
-    let m = clamp_max(row_max(xr.len(), xm));
-    for (j, slot) in sr.iter_mut().enumerate() {
-        slot.write(xm(j) - m);
-    }
+    let m = clamp_max(row_max(xr, &keep));
+    shift_into(xr, sr, m, keep);
 }
 
 /// One long row: max pass, then chunk by chunk shift, `exp` and partial sum, then finish.
@@ -317,29 +401,24 @@ fn long_row_forward<T: Real>(
     keep: impl Fn(usize) -> bool,
 ) {
     let n = xr.len();
-    let xm = |j: usize| if keep(j) { xr[j] } else { T::NEG_INFINITY };
-    let m = clamp_max(row_max(n, xm));
+    let m = clamp_max(row_max(xr, &keep));
     let mut total = T::ZERO;
     let mut lo = 0;
     while lo < n {
         let w = c.min(n - lo);
         let t = &mut tmp[..w];
         let partial = if spec.log {
-            for (j, slot) in yr[lo..lo + w].iter_mut().enumerate() {
-                slot.write(xm(lo + j) - m);
-            }
+            shift_into(&xr[lo..lo + w], &mut yr[lo..lo + w], m, |j| keep(lo + j));
             // SAFETY: every slot of the chunk was just written.
             let s = unsafe { init(&mut yr[lo..lo + w]) };
             let e = exp_slots(s, t);
-            lane_sum(w, |j| e[j])
+            zip_sum(e, e, |_, v, _| v)
         } else {
-            for (j, slot) in t.iter_mut().enumerate() {
-                slot.write(xm(lo + j) - m);
-            }
+            shift_into(&xr[lo..lo + w], t, m, |j| keep(lo + j));
             // SAFETY: every slot of `t` was just written.
             let s = unsafe { init(t) };
             let e = exp_slots(s, &mut yr[lo..lo + w]);
-            lane_sum(w, |j| e[j])
+            zip_sum(e, e, |_, v, _| v)
         };
         total += partial;
         lo += w;
@@ -402,6 +481,7 @@ impl TiledUnit {
 }
 
 /// One tiled unit; `seg(j)` is the mask run of the unit's columns at axis index `j`.
+#[inline(always)]
 fn tiled_forward<'m, T: Real>(
     spec: SoftmaxRow,
     u: &TiledUnit,
@@ -418,8 +498,8 @@ fn tiled_forward<'m, T: Real>(
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
         with_keep!(seg(j), |keep| {
-            for (k, m) in mx.iter_mut().enumerate() {
-                *m = nan_max(*m, if keep(k) { xr[k] } else { T::NEG_INFINITY });
+            for (k, (m, &v)) in mx.iter_mut().zip(xr).enumerate() {
+                *m = nan_max(*m, if keep(k) { v } else { T::NEG_INFINITY });
             }
         });
     }
@@ -441,8 +521,8 @@ fn tiled_forward<'m, T: Real>(
             (&mut *tmp, &mut *yr)
         };
         with_keep!(seg(j), |keep| {
-            for (k, slot) in s_dst.iter_mut().enumerate() {
-                slot.write(if keep(k) { xr[k] } else { T::NEG_INFINITY } - mx[k]);
+            for (k, ((slot, &v), &m)) in s_dst.iter_mut().zip(xr).zip(mx.iter()).enumerate() {
+                slot.write(if keep(k) { v } else { T::NEG_INFINITY } - m);
             }
         });
         // SAFETY: every slot of `s_dst` was just written.
@@ -487,6 +567,11 @@ fn tiled_forward<'m, T: Real>(
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
+/// The row sums (`sum(y * dy)`, `sum(dy)`) are accumulated in `f64` for `f32` and `f64` alike:
+/// plain softmax widens the operands before the product, then narrows the sum once and computes
+/// `dx` in `T`. Log-softmax evaluates `exp(y)` in `T`, widens it for the multiply and subtraction,
+/// and narrows only the final `dx`.
+///
 /// With `mask` (the forward's mask), the sums run over kept entries only and a masked entry
 /// gets an exact `0` (module docs). `dx` may be uninitialized and is fully written; `scratch`
 /// is sized by [`softmax_row_scratch_len`] with [`SoftmaxEntry::Vjp`].
@@ -526,6 +611,8 @@ pub fn softmax_row_vjp<T: RowFloat>(
         per,
         scratch.len(),
         exec,
+        T::ROW_DISPATCH,
+        #[inline(always)]
         |task, u0, u1| {
             // SAFETY: as in the forward.
             let tmp = unsafe { slots(s_ptr, task * per, per) };
@@ -552,6 +639,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline(always)]
 fn contiguous_vjp<'m, T: Real>(
     spec: SoftmaxRow,
     n: usize,
@@ -567,13 +655,15 @@ fn contiguous_vjp<'m, T: Real>(
     if !spec.log {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let dot = row_sum(n, c, |j| if keep(j) { yr[j] * gr[j] } else { T::ZERO });
-                for (j, slot) in dr.iter_mut().enumerate() {
-                    slot.write(if keep(j) {
-                        yr[j] * (gr[j] - dot)
+                let dot = T::narrow(zip_row_sum(yr, gr, c, |j, y, g| {
+                    if keep(j) {
+                        y.widen() * g.widen()
                     } else {
-                        T::ZERO
-                    });
+                        <T::Wide>::ZERO
+                    }
+                }));
+                for (j, ((slot, &y), &g)) in dr.iter_mut().zip(yr).zip(gr).enumerate() {
+                    slot.write(if keep(j) { y * (g - dot) } else { T::ZERO });
                 }
             });
         }
@@ -582,7 +672,18 @@ fn contiguous_vjp<'m, T: Real>(
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
-                let sm = row_sum(n, c, |j| if keep(j) { gr[j] } else { T::ZERO });
+                let sm = zip_row_sum(
+                    gr,
+                    gr,
+                    c,
+                    |j, g, _| {
+                        if keep(j) {
+                            g.widen()
+                        } else {
+                            <T::Wide>::ZERO
+                        }
+                    },
+                );
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
@@ -604,7 +705,17 @@ fn contiguous_vjp<'m, T: Real>(
         .enumerate()
     {
         with_keep!(seg(r0 + k), |keep| {
-            let sm = lane_sum(n, |j| if keep(j) { gr[j] } else { T::ZERO });
+            let sm = zip_sum(
+                gr,
+                gr,
+                |j, g, _| {
+                    if keep(j) {
+                        g.widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    }
+                },
+            );
             log_vjp_apply(er, gr, dr, sm, keep);
         });
     }
@@ -616,14 +727,19 @@ fn log_vjp_apply<T: Real>(
     e: &[T],
     gr: &[T],
     dr: &mut [MaybeUninit<T>],
-    sm: T,
+    sm: T::Wide,
     keep: impl Fn(usize) -> bool,
 ) {
-    for (j, slot) in dr.iter_mut().enumerate() {
-        slot.write(if keep(j) { gr[j] - e[j] * sm } else { T::ZERO });
+    for (j, ((slot, &g), &e)) in dr.iter_mut().zip(gr).zip(e).enumerate() {
+        slot.write(if keep(j) {
+            T::narrow(g.widen() - e.widen() * sm)
+        } else {
+            T::ZERO
+        });
     }
 }
 
+#[inline(always)]
 fn tiled_vjp<'m, T: Real>(
     spec: SoftmaxRow,
     u: &TiledUnit,
@@ -634,45 +750,54 @@ fn tiled_vjp<'m, T: Real>(
     seg: impl Fn(usize) -> Seg<'m>,
 ) {
     let w = u.width;
-    let (acc, rest) = region.split_at_mut(u.block);
-    let acc = fill(&mut acc[..w], T::ZERO);
+    let (acc, rest) = region.split_at_mut(wide_len::<T>(u.block));
+    // The last block of a slab may be narrower than `u.block`; the region is sized for `u.block`.
+    let acc = &mut wide_zeros::<T>(acc, u.block)[..w];
     for j in 0..u.axis_len {
         let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
         with_keep!(seg(j), |keep| {
             if spec.log {
-                for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { gr[k] } else { T::ZERO };
+                for (k, (a, &g)) in acc.iter_mut().zip(gr).enumerate() {
+                    *a += if keep(k) { g.widen() } else { <T::Wide>::ZERO };
                 }
             } else {
-                for (k, a) in acc.iter_mut().enumerate() {
-                    *a += if keep(k) { yr[k] * gr[k] } else { T::ZERO };
+                for (k, ((a, &y), &g)) in acc.iter_mut().zip(yr).zip(gr).enumerate() {
+                    *a += if keep(k) {
+                        y.widen() * g.widen()
+                    } else {
+                        <T::Wide>::ZERO
+                    };
                 }
             }
         });
     }
-    for j in 0..u.axis_len {
-        let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-        // SAFETY: as in the tiled forward.
-        let dr = unsafe { slots(dx_ptr, u.at(j), w) };
-        if spec.log {
+    if spec.log {
+        for j in 0..u.axis_len {
+            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+            // SAFETY: as in the tiled forward.
+            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
             let e = exp_slots(yr, &mut rest[..w]);
             with_keep!(seg(j), |keep| {
-                for (k, slot) in dr.iter_mut().enumerate() {
+                let terms = dr.iter_mut().zip(gr).zip(e.iter()).zip(acc.iter());
+                for (k, (((slot, &g), &e), &a)) in terms.enumerate() {
                     slot.write(if keep(k) {
-                        gr[k] - e[k] * acc[k]
+                        T::narrow(g.widen() - e.widen() * a)
                     } else {
                         T::ZERO
                     });
                 }
             });
-        } else {
+        }
+    } else {
+        let acc = T::narrow_in_place(acc);
+        for j in 0..u.axis_len {
+            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+            // SAFETY: as in the tiled forward.
+            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
             with_keep!(seg(j), |keep| {
-                for (k, slot) in dr.iter_mut().enumerate() {
-                    slot.write(if keep(k) {
-                        yr[k] * (gr[k] - acc[k])
-                    } else {
-                        T::ZERO
-                    });
+                let terms = dr.iter_mut().zip(yr).zip(gr).zip(acc.iter());
+                for (k, (((slot, &y), &g), &a)) in terms.enumerate() {
+                    slot.write(if keep(k) { y * (g - a) } else { T::ZERO });
                 }
             });
         }

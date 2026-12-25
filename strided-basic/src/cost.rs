@@ -53,13 +53,13 @@
 //! (`copy_ns_per_element_for_plan`, which carries the measurement of both
 //! regimes; strided-rs#364). A run is a contiguous stretch of the walk on both
 //! sides, so a transposing plan walks one element per run and pays a line per
-//! element: a hit inside the class's L2, one DRAM line past it. The footprint and
+//! element: a hit inside the class's L2, one beyond-L2 line past it. The footprint and
 //! the run structure are both known in `CopyPlan::compile`, so the plan carries
 //! them and nothing is probed at run time, and the rate reaches every scheduling
 //! decision the replay makes: the width of both the untiled and tiled replays
-//! (`for_len_at_rate`) and the fork gate and every node of the recursive
-//! splitter of the tiled replay of strided-rs#422 (`is_parallel_at_rate`,
-//! narrowed by strided-rs#430). A
+//! (`for_len_at_rate`); the tiled replay opens one flat section at that width
+//! (strided-rs#617), while the view path's recursive splitter gates every node
+//! on its own fork (`is_parallel_at_rate`, narrowed by strided-rs#430). A
 //! contiguous run keeps the row at every size:
 //! a streamed unit-stride copy measures the row's rate past L2 as well, which is
 //! why the row itself is not raised. Every other kernel still prices itself at
@@ -70,8 +70,8 @@
 //! `sections` is the number of dispatches the entry performs, counted truthfully:
 //!
 //! * A *flat* entry (`Exec::for_ranges`: the copy and fill helpers, the
-//!   permutation engine, the axis-chunked kernels) publishes the region once:
-//!   1 section at the chosen width.
+//!   permutation engine, the axis-chunked kernels, the tiled plan replay)
+//!   publishes the region once: 1 section at the chosen width.
 //! * A *tree* entry (the recursive halving of `parallel_map_reduce` and of the
 //!   dimension splitter) forks twice per level and the children fork again on
 //!   half of the budget, so the critical path holds `ceil(log2 width)` sections.
@@ -101,7 +101,7 @@ pub enum KernelClass {
     /// Copies, fills, permutations and index gathers.
     ///
     /// A `CopyPlan` prices itself above this row by one cache line per run of its
-    /// walk, and past the class's L2 cache by one DRAM line per run
+    /// walk, and past the class's L2 cache by one beyond-L2 line per run
     /// (`strided_perm::copy_ns_per_element_for_plan`,
     /// strided-rs#364).
     Copy,
@@ -260,9 +260,7 @@ pub(crate) fn is_parallel(class: KernelClass, len: usize, exec: &Exec<'_>) -> bo
 /// pays: the gate of a node of the dimension splitter, at the rate its caller
 /// prices the work at.
 ///
-/// [`is_parallel`] is this function at the rate of a class. A `CopyPlan` passes its
-/// own rate, so the tiled splitter of strided-rs#422 opens the same fork the plan's
-/// width rule asks for (`copy_ns_per_element_for_plan`, strided-rs#364).
+/// [`is_parallel`] is this function at the rate of a class.
 pub(crate) fn is_parallel_at_rate(len: usize, ns_per_element: f64, exec: &Exec<'_>) -> bool {
     if exec.is_serial() {
         return false;

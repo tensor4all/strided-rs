@@ -507,9 +507,7 @@ where
 }
 
 /// [`mapreduce_threaded`] at an explicit serial rate per element instead of a
-/// class: the gates of the recursive splitter ask `exec.pays` at that rate, so a
-/// `CopyPlan` whose footprint is past its class's L2 splits at its own rate
-/// (strided-rs#364).
+/// class: the gates of the recursive splitter ask `exec.pays` at that rate.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn mapreduce_threaded_at_rate<S: AsRef<[isize]>, F>(
     dims: &[usize],
@@ -526,6 +524,102 @@ where
 {
     let refs: SVec<&[isize]> = strided_slices(strides_list);
     mapreduce_threaded_dyn(dims, blocks, &refs, offsets, costs, ns_per_element, exec, f)
+}
+
+/// Runs `f` over the leaves of one flat split of a tiled box.
+///
+/// The caller has already made the one width decision and narrowed `exec` to
+/// that width. This cuts the box into one contiguous range per slot and runs
+/// the ranges in one section, so it never asks a second fork gate at width 2
+/// (strided-rs#617). The axis [`split_axis`] picks is split first; when its
+/// extent cannot supply the chosen width, the remaining axes take the rest in
+/// descending split-score order. A token of budget 1, or a box with no
+/// splittable axis, calls `f` once on the whole box.
+pub(crate) fn mapreduce_threaded_flat<S, F>(
+    dims: &[usize],
+    blocks: &[usize],
+    strides_list: &[S],
+    offsets: &[isize],
+    costs: &[isize],
+    exec: Exec<'_>,
+    f: &F,
+) where
+    S: AsRef<[isize]>,
+    F: Fn(&[usize], &[isize]) + Sync,
+{
+    let blocks = scheduler_blocks(dims, blocks);
+    let refs: SVec<&[isize]> = strided_slices(strides_list);
+    let costs = write_split_costs(&refs, costs);
+    let Some(first) = split_axis(dims, &blocks, &costs) else {
+        f(dims, offsets);
+        return;
+    };
+    let width = exec.budget().get();
+    if width <= 1 {
+        f(dims, offsets);
+        return;
+    }
+    let mut axes: SVec<usize> = SVec::new();
+    axes.push(first);
+    let mut leaves = width;
+    if dims[first] < width {
+        let mut scored: SVec<(u128, usize)> = dims
+            .iter()
+            .enumerate()
+            .filter(|&(axis, &dim)| axis != first && dim > 1)
+            .map(|(axis, &dim)| ((dim - 1) as u128 * costs[axis] as u128, axis))
+            .collect();
+        scored.sort_unstable_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+        axes.extend(scored.iter().map(|&(_, axis)| axis));
+        let capacity = axes
+            .iter()
+            .fold(1u128, |acc, &axis| acc.saturating_mul(dims[axis] as u128));
+        leaves = usize::try_from((width as u128).min(capacity)).unwrap_or(width);
+    }
+    if leaves <= 1 {
+        f(dims, offsets);
+        return;
+    }
+    // One flat section at the chosen width: each leaf index names one box.
+    exec.for_ranges(leaves, ONE, |range| {
+        for leaf in range {
+            let mut box_dims: SVec<usize> = dims.iter().copied().collect();
+            let mut box_offsets: SVec<isize> = offsets.iter().copied().collect();
+            let mut remaining = leaves;
+            let mut sub_index = leaf;
+            for &axis in axes.iter() {
+                if remaining <= 1 {
+                    break;
+                }
+                let extent = dims[axis];
+                let chunks = extent.min(remaining);
+                if chunks <= 1 {
+                    continue;
+                }
+                // Split the leaves over the chunks, the first `extra` chunks
+                // taking one more; each chunk is a balanced range of the axis.
+                let per = remaining / chunks;
+                let extra = remaining % chunks;
+                let first_part = extra * (per + 1);
+                let (chunk, next_index) = if sub_index < first_part {
+                    (sub_index / (per + 1), sub_index % (per + 1))
+                } else {
+                    let rest = sub_index - first_part;
+                    (extra + rest / per, rest % per)
+                };
+                let start = (chunk as u128 * extent as u128 / chunks as u128) as usize;
+                let end = ((chunk + 1) as u128 * extent as u128 / chunks as u128) as usize;
+                box_dims[axis] = end - start;
+                for (offset, strides) in box_offsets.iter_mut().zip(&refs) {
+                    *offset += start as isize * strides[axis];
+                }
+                remaining = per + usize::from(chunk < extra);
+                sub_index = next_index;
+            }
+            debug_assert_eq!(remaining, 1, "a leaf must name one box");
+            f(&box_dims, &box_offsets);
+        }
+    });
 }
 
 fn strided_slices<S: AsRef<[isize]>>(strides_list: &[S]) -> SVec<&[isize]> {
