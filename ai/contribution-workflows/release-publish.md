@@ -19,14 +19,14 @@ cargo fmt --all -- --check
 cargo test --workspace
 ```
 
-Confirm all six package file lists contain their license and provenance files:
+Confirm all seven package file lists contain their license and provenance files:
 
 ```bash
 set -euo pipefail
 
 for crate in \
   strided-traits strided-view strided-perm strided-basic \
-  strided-fused strided-kernel
+  strided-fused strided-nn strided-kernel
 do
   package_files=$(cargo package -p "$crate" --list)
   printf '%s\n' "$package_files"
@@ -84,7 +84,7 @@ git switch --detach v0.4.0
 test -z "$(git status --porcelain)"
 ```
 
-The detached tag checkout is the publication source. Do not create all six
+The detached tag checkout is the publication source. Do not create all seven
 archives at once: Cargo cannot package a crate whose v0.4 workspace
 prerequisites are not yet available from crates.io.
 
@@ -97,7 +97,8 @@ Process one crate completely before starting the next, in this exact order:
 3. `strided-perm`
 4. `strided-basic`
 5. `strided-fused`
-6. `strided-kernel`
+6. `strided-nn`
+7. `strided-kernel`
 
 For every crate, first query crates.io for the exact version. An absent
 version is packaged, inspected, dry-run, published, and awaited. An existing
@@ -146,7 +147,7 @@ verify_archive() {
 
 for crate in \
   strided-traits strided-view strided-perm strided-basic \
-  strided-fused strided-kernel
+  strided-fused strided-nn strided-kernel
 do
   test -z "$(git status --porcelain)"
 

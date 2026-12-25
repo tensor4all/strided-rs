@@ -1,0 +1,10 @@
+strided-nn
+
+This crate contains fused neural-network kernels (softmax, norm, activation).
+The softmax kernel was moved from tenferro-rs (first-party):
+https://github.com/tensor4all/tenferro-rs
+Its pipeline shape follows PyTorch's `_vec_softmax_lastdim`; the
+implementation is independent. The norm and activation kernels are independent
+implementations of published mathematical definitions.
+
+This crate is licensed under the terms in `LICENSE-APACHE` and `LICENSE-MIT`.
