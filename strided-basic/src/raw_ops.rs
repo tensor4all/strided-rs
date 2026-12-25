@@ -1614,8 +1614,8 @@ where
         src.strides(),
         |route, total, proven| {
             let exec = if route.is_tiled() {
-                // The tiled tree gates every node on the caller's token itself; the
-                // flat width rule would cap it at the width of one flat dispatch.
+                // The tiled replay makes its own single width decision at the
+                // plan's rate (`for_len_at_rate`), so hand it the caller's token.
                 exec
             } else {
                 let exec = crate::cost::for_len(exec, KernelClass::Copy, total);

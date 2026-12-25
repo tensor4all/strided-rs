@@ -956,8 +956,9 @@ impl UpdatePlan {
 /// Replay `route` over a pair of raw views, splitting it across the budget
 /// of `exec` when the repository threshold allows it.
 ///
-/// A tiled route walks its cache tiles and splits the box with the dimension
-/// splitter (see [`replay_fused_raw`] and [`replay_spilled_tiled`]). An
+/// A tiled route walks its cache tiles and opens one flat section at the
+/// width its rate rule chooses (see [`replay_fused_raw`] and
+/// [`replay_spilled_tiled`]). An
 /// untiled one splits the logical index space `0..total`
 /// (column-major over the traversal axes) is split into contiguous worker
 /// ranges, which divides the outer axes and, when there are fewer outer
@@ -1060,9 +1061,11 @@ pub(crate) unsafe fn replay_fused<D, S, Apply>(
 ///
 /// Without `tiles`, splits `0..total` across the budget of `exec` when the
 /// repository threshold allows more than one slot, otherwise runs the serial
-/// kernel directly. With `tiles`, the box is walked tile by tile; a token on
-/// which one fork pays splits it with the dimension splitter, and every leaf
-/// walks its sub-box with the same tiles anchored at its origin.
+/// kernel directly. With `tiles`, the box is walked tile by tile; the width
+/// rule makes one decision, and a non-serial token partitions the box into
+/// one range per slot (across the split axis and, when it is too short, further
+/// axes), every leaf walking its sub-box with the same tiles anchored at its
+/// origin (strided-rs#617).
 ///
 /// # Safety
 ///
@@ -1146,9 +1149,10 @@ pub(crate) unsafe fn replay_fused_raw<D, S, Apply>(
 }
 
 /// Tiled replay of [`replay_fused_raw`]: serially one [`apply_tiled_box`] over
-/// the whole box, or, when the width rule [`crate::cost::for_len_at_rate`] and
-/// root fork gate open, the dimension splitter of the view path narrowed to
-/// that width with one [`apply_tiled_box`] per leaf box.
+/// the whole box, or, when the width rule [`crate::cost::for_len_at_rate`]
+/// asks for more than one slot, one flat section that partitions the box into
+/// that many ranges (across the split axis and further axes when needed) with
+/// one [`apply_tiled_box`] per leaf box (strided-rs#617).
 ///
 /// The leaves walk the model's own blocks clipped to the leaf, as Strided.jl's
 /// leaves rerun `_mapreduce_kernel!` with the same `blocks`; the halved blocks
@@ -1177,11 +1181,12 @@ unsafe fn replay_tiled<D, S, Apply>(
     let layout = &tiles.layout;
     let rank = layout.rank;
     let total = fused_total(layout);
-    // Narrow the token to the width the plan's rate asks for (matching the
-    // untiled replay) so the recursive splitter does not fork down to the
-    // caller's full budget (strided-rs#364, strided-rs#430).
+    // One width decision for the whole replay (strided-rs#617): the token is
+    // narrowed to the width the plan's rate asks for (matching the untiled
+    // replay), and a non-serial token then runs one flat section at that
+    // width instead of re-asking a fork gate at every split node.
     let exec = crate::cost::for_len_at_rate(exec, total, ns_per_element);
-    if !crate::cost::is_parallel_at_rate(total, ns_per_element, &exec) {
+    if exec.is_serial() {
         // SAFETY: forwarded caller contract over the whole box.
         unsafe {
             apply_tiled_box(
@@ -1202,22 +1207,21 @@ unsafe fn replay_tiled<D, S, Apply>(
     let src_ptr = crate::threading::SendPtr(src_ptr as *mut S);
     #[cfg(test)]
     let leaves = std::sync::Mutex::new(Vec::new());
-    let result = crate::threading::mapreduce_threaded_at_rate(
+    crate::threading::mapreduce_threaded_flat(
         &layout.dims[..rank],
         &tiles.blocks[..rank],
         &strides,
         &[dst_base, src_base],
         &costs,
-        ns_per_element,
         exec,
-        &|box_dims, _, _, offsets| {
+        &|box_dims, offsets| {
             #[cfg(test)]
             if let Ok(mut leaves) = leaves.lock() {
                 leaves.push((offsets[0], offsets[1], box_dims.to_vec()));
             }
             let mut leaf = *layout;
             leaf.dims[..rank].copy_from_slice(box_dims);
-            // SAFETY: the splitter hands disjoint sub-boxes of `layout` with
+            // SAFETY: the flat split hands disjoint sub-boxes of `layout` with
             // the offsets of their origins, so every logical index of a leaf
             // is one of `layout`; the injective destination makes the leaves
             // write disjoint slots, and the source is only read.
@@ -1232,25 +1236,22 @@ unsafe fn replay_tiled<D, S, Apply>(
                     &mut &*apply,
                 )
             };
-            Ok(())
         },
     );
-    // INVARIANT: the splitter fails only on an extent product beyond `usize`,
-    // which the caller contract excludes, and the leaves never fail.
-    debug_assert!(result.is_ok());
     #[cfg(test)]
     crate::threading::record_tiled_leaves(leaves.into_inner().unwrap_or_default());
 }
 
 /// Tiled replay of a spilled axis list: serially one
 /// [`apply_spilled_tiled_box`] over the whole box, or, when the width rule
-/// [`crate::cost::for_len_at_rate`] and root fork gate open, the dimension
-/// splitter of the view path narrowed to that width with one box walk per leaf
-/// box.
+/// [`crate::cost::for_len_at_rate`] asks for more than one slot, one flat
+/// section that partitions the box into that many ranges (across the split
+/// axis and further axes when needed) with one box walk per leaf box
+/// (strided-rs#617).
 ///
 /// The spilled counterpart of [`replay_tiled`], on the slice-backed
-/// [`SpilledTiles`]: same splitter, same per-leaf clipping of the model's own
-/// blocks.
+/// [`SpilledTiles`]: same flat split, same per-leaf clipping of the model's
+/// own blocks.
 ///
 /// # Safety
 ///
@@ -1273,10 +1274,10 @@ unsafe fn replay_spilled_tiled<D, S, Apply>(
     Apply: Fn(&mut D, S) + Sync,
 {
     let total = tiles.dims().iter().product::<usize>();
-    // Narrow the token to the width the plan's rate asks for, matching
-    // `replay_tiled` and the untiled replay (strided-rs#430).
+    // One width decision for the whole replay, matching `replay_tiled` and
+    // the untiled replay (strided-rs#617).
     let exec = crate::cost::for_len_at_rate(exec, total, ns_per_element);
-    if !crate::cost::is_parallel_at_rate(total, ns_per_element, &exec) {
+    if exec.is_serial() {
         // SAFETY: forwarded caller contract over the whole box.
         unsafe {
             apply_spilled_tiled_box(
@@ -1297,20 +1298,19 @@ unsafe fn replay_spilled_tiled<D, S, Apply>(
     let src_ptr = crate::threading::SendPtr(src_ptr as *mut S);
     #[cfg(test)]
     let leaves = std::sync::Mutex::new(Vec::new());
-    let result = crate::threading::mapreduce_threaded_at_rate(
+    crate::threading::mapreduce_threaded_flat(
         tiles.dims(),
         tiles.blocks(),
         &strides,
         &[dst_base, src_base],
         &costs,
-        ns_per_element,
         exec,
-        &|box_dims, _, _, offsets| {
+        &|box_dims, offsets| {
             #[cfg(test)]
             if let Ok(mut leaves) = leaves.lock() {
                 leaves.push((offsets[0], offsets[1], box_dims.to_vec()));
             }
-            // SAFETY: the splitter hands disjoint sub-boxes of `tiles.dims`
+            // SAFETY: the flat split hands disjoint sub-boxes of `tiles.dims`
             // with the offsets of their origins, so every logical index of a
             // leaf is one of the tiles' slots; the injective destination makes
             // the leaves write disjoint slots, and the source is only read.
@@ -1325,12 +1325,8 @@ unsafe fn replay_spilled_tiled<D, S, Apply>(
                     &mut &apply,
                 )
             };
-            Ok(())
         },
     );
-    // INVARIANT: the splitter fails only on an extent product beyond `usize`,
-    // which the caller contract excludes, and the leaves never fail.
-    debug_assert!(result.is_ok());
     #[cfg(test)]
     crate::threading::record_tiled_leaves(leaves.into_inner().unwrap_or_default());
 }
