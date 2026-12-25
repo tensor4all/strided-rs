@@ -496,6 +496,38 @@ fn compute_block_sizes_equals_the_exact_model_on_the_sweep() {
     );
 }
 
+/// The tiled plan's model on the strided-rs#617 reproduction layout: an
+/// `m x 2` column-major block copied from its transpose, whose one-element
+/// runs make the model reduce the block extent.
+#[test]
+fn the_tile_search_matches_the_model_on_the_issue_layout() {
+    for m in [3899usize, 16_384, 23_392, 93_568] {
+        let dims = [m, 2];
+        let strides: [&[isize]; 2] = [&[1, m as isize], &[2, 1]];
+        let elem_sizes = [8usize, 8];
+        let model = model_blocks_sized(&dims, &strides, &elem_sizes);
+        assert_eq!(
+            compute_block_sizes(&dims, &strides, &elem_sizes).as_slice(),
+            model,
+            "m = {m}"
+        );
+    }
+}
+
+/// The decrement phase of `_computeblocks` is decided in bulk: a huge
+/// zero-stride axis (here 2^40 elements) whose steps do not move the region
+/// would otherwise be walked one element per step. The expected blocks are
+/// the exact model answer: the crossing score is 3076 (the axis-0 step of
+/// 769 * 4), the last-axis tie takes axis 2 down to 3076, and the axis-0 step
+/// brings the region to 32768.
+#[test]
+fn the_decrement_phase_does_not_walk_a_huge_zero_stride_extent() {
+    let dims = [1024usize, 512, 1usize << 40];
+    let strides: [&[isize]; 2] = [&[2, 1, 0], &[2, 1, 0]];
+    let blocks = compute_block_sizes(&dims, &strides, &[8, 8]);
+    assert_eq!(blocks.as_slice(), [769, 512, 3076]);
+}
+
 /// Per-operand element sizes for the sweep: a deterministic spread over real
 /// and degenerate sizes, so most cases mix sizes and some put a zero on one
 /// operand.

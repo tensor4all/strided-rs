@@ -959,6 +959,163 @@ fn a_transposing_plan_rate_past_l2_gives_the_width_of_its_measured_time() {
     }
 }
 
+/// Regression test for strided-rs#617: the tiled replay must make one width
+/// decision and run at that width. The dispatch row here is cheaper at width 4
+/// than at 2, so `for_len_at_rate` chooses 4 while a fork gate priced at width
+/// 2 (`is_parallel_at_rate`) would reject the work and run the whole copy
+/// serially. The issue's own layout is an m x 2 column-major block copied from
+/// its transpose.
+#[cfg(feature = "parallel")]
+#[test]
+fn tiled_update_replay_runs_at_the_width_the_rate_chooses() {
+    use core::time::Duration;
+    use threadteam::{DispatchCosts, DispatchKind, HostClass, Pool, WidthCosts};
+
+    let class = HostClass::detect();
+    let m = 23_392usize;
+    let dims = [m, 2];
+    let dst_strides = [1isize, m as isize];
+    let src_strides = [2isize, 1];
+    let total = 2 * m;
+    let plan = UpdatePlan::compile(&dims, &dst_strides, &src_strides).unwrap();
+    assert!(
+        plan.fused.tiles::<f64, f64>().is_some(),
+        "the layout must have tiles for the tiled replay to see the rate"
+    );
+    let estimate = plan.serial_cost_on::<f64, f64>(class);
+    let costs = WidthCosts::from_anchors(&[
+        (2, estimate / 2),
+        (4, estimate / 10),
+        (6, estimate * 10),
+        (8, estimate * 10),
+    ])
+    .unwrap();
+    let dispatch = DispatchCosts::for_class(HostClass::Generic)
+        .with(DispatchKind::Team, costs)
+        .with(DispatchKind::InPool, costs)
+        .with(DispatchKind::Outside, costs);
+    let pool = Pool::builder()
+        .threads(8)
+        .dispatch_costs(dispatch)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let team = pool.into_team(8).expect("an idle unit-test pool");
+    let planned = crate::cost::for_len_at_rate(
+        team.exec(8),
+        total,
+        plan.ns_per_element_on::<f64, f64>(class),
+    )
+    .budget()
+    .get();
+    assert_eq!(planned, 4);
+    assert!(
+        !crate::cost::is_parallel_at_rate(
+            total,
+            plan.ns_per_element_on::<f64, f64>(class),
+            &team
+                .exec(8)
+                .limit(core::num::NonZeroUsize::new(planned).unwrap())
+        ),
+        "the width-2 gate must disagree with the width rule for this test to bite"
+    );
+
+    let src: Vec<f64> = (0..total).map(|k| k as f64).collect();
+    let mut dst = vec![0.0f64; total];
+    let src_ref = RawStridedRef::new(&src, &dims, &src_strides, 0).unwrap();
+    let mut dst_mut = RawStridedMut::new(&mut dst, &dims, &dst_strides, 0).unwrap();
+    let seen = std::sync::Mutex::new(std::collections::HashSet::new());
+    crate::threading::take_tiled_leaves();
+    plan.execute(
+        &mut dst_mut,
+        &src_ref,
+        1.0,
+        0.0,
+        |x| {
+            seen.lock().unwrap().insert(std::thread::current().id());
+            x
+        },
+        team.exec(8),
+    )
+    .unwrap();
+    let leaves = crate::threading::take_tiled_leaves();
+    assert_eq!(
+        leaves.len(),
+        planned,
+        "tiled UpdatePlan replay ran {} leaves instead of width {planned}",
+        leaves.len()
+    );
+    assert!(
+        seen.into_inner().unwrap().len() > 1,
+        "tiled UpdatePlan replay ran on one thread despite width {planned}"
+    );
+    for i in 0..m {
+        assert_eq!(dst[i], src[2 * i]);
+        assert_eq!(dst[m + i], src[2 * i + 1]);
+    }
+}
+
+/// Regression test for strided-rs#617 on a layout whose split axis is shorter
+/// than the chosen width: the rank-9 `[4; 9]` transpose on an 8-slot token
+/// with cheap flat dispatch costs chooses width 8, so the flat split must cut
+/// further axes rather than silently capping the run at 4 leaves.
+#[cfg(feature = "parallel")]
+#[test]
+fn tiled_update_replay_reaches_its_width_across_axes() {
+    use core::time::Duration;
+    use threadteam::{DispatchCosts, DispatchKind, HostClass, Pool, WidthCosts};
+
+    let class = HostClass::detect();
+    let dims = [4usize; 9];
+    let dst: Vec<isize> = (0..9).map(|axis| 4isize.pow(axis as u32)).collect();
+    let src: Vec<isize> = (0..9).rev().map(|axis| 4isize.pow(axis as u32)).collect();
+    let total = 4usize.pow(9);
+    let plan = UpdatePlan::compile(&dims, &dst, &src).unwrap();
+    assert!(matches!(
+        plan.fused.tiles::<f64, f64>(),
+        Some(crate::raw_ops::Tiles::Spilled(_))
+    ));
+    let cheap = WidthCosts::flat(Duration::from_nanos(100));
+    let dispatch = DispatchCosts::for_class(HostClass::Generic)
+        .with(DispatchKind::Team, cheap)
+        .with(DispatchKind::InPool, cheap)
+        .with(DispatchKind::Outside, cheap);
+    let pool = Pool::builder()
+        .threads(8)
+        .dispatch_costs(dispatch)
+        .acquire_timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let team = pool.into_team(8).expect("an idle unit-test pool");
+    let planned = crate::cost::for_len_at_rate(
+        team.exec(8),
+        total,
+        plan.ns_per_element_on::<f64, f64>(class),
+    )
+    .budget()
+    .get();
+    assert_eq!(planned, 8);
+
+    let src_data: Vec<f64> = (0..total).map(|k| k as f64).collect();
+    let src_ref = RawStridedRef::new(&src_data, &dims, &src, 0).unwrap();
+    let mut expected = vec![0.0f64; total];
+    let mut expected_mut = RawStridedMut::new(&mut expected, &dims, &dst, 0).unwrap();
+    plan.execute(&mut expected_mut, &src_ref, 1.0, 0.0, |x| x, Exec::serial())
+        .unwrap();
+    let mut actual = vec![0.0f64; total];
+    let mut actual_mut = RawStridedMut::new(&mut actual, &dims, &dst, 0).unwrap();
+    crate::threading::take_tiled_leaves();
+    plan.execute(&mut actual_mut, &src_ref, 1.0, 0.0, |x| x, team.exec(8))
+        .unwrap();
+    let leaves = crate::threading::take_tiled_leaves();
+    assert_eq!(
+        leaves.len(),
+        planned,
+        "flat split did not reach width {planned}"
+    );
+    assert_eq!(actual, expected);
+}
+
 /// A reversed unit-stride run streams like a forward one, so it keeps the `Copy`
 /// row even when its working set is past the class's L2: 131072 `f64` at stride
 /// -1 on both sides is 2 MiB together. Treating it as strided would price it at
@@ -979,12 +1136,11 @@ fn a_reversed_run_past_l2_keeps_the_copy_row() {
     );
 }
 
-/// The splitter asks its forks at the rate it is given, not at a class's: 1024
-/// elements are 92-175 ns at any class's row (below the 300 ns this test pool asks
-/// for a fork) and 3.1 us at 3.0 ns per element (above it), on every host. This is
-/// the seam the tiled replay of strided-rs#422 uses, so it is pinned where
-/// the plans themselves cannot be (a class without a beyond-L2 rate prices every
-/// plan at the row).
+/// The recursive splitter asks its forks at the rate it is given, not at a
+/// class's: 1024 elements are 92-175 ns at any class's row (below the 300 ns
+/// this test pool asks for a fork) and 3.1 us at 3.0 ns per element (above
+/// it), on every host. The tiled plan replay makes its own single width
+/// decision and opens one flat section instead (strided-rs#617).
 #[cfg(feature = "parallel")]
 #[test]
 fn the_splitter_asks_its_gate_at_the_rate_it_is_given() {
