@@ -9,9 +9,9 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 ## 0.19.3
 
 Bump all seven published crates together and pin their internal dependencies to
-`=0.19.3`. The `strided-basic` and `strided-perm` 0.19.2 archives on crates.io
-contain different shipped files than the checkout, so the published-content
-identity gate rejects reusing 0.19.2.
+`=0.19.3`. The `strided-basic`, `strided-perm`, and `strided-nn` 0.19.2
+archives on crates.io contain different shipped files than the checkout, so the
+published-content identity gate rejects reusing 0.19.2.
 
 Also ships the post-0.19.2 changes landed on `main`:
 
@@ -27,6 +27,10 @@ Also ships the post-0.19.2 changes landed on `main`:
 - `strided-basic` (#611): dense rank-3 `[n, n, batch]` (`n` in `{2, 3, 4, 8}`,
   `batch >= 16`) transposed `zip_map2_into`, `copy_into`, `copy_into_uninit`
   and `map_into` use compile-time block-extent kernels (bitwise unchanged).
+- `strided-basic` (#618): parallel tiled replay makes one width decision and
+  runs one flat section.
+- `strided-perm` (#606): AVX-512 copy-cost constants recalibrated; can change
+  the thread count chosen for a copy.
 
 ## 0.19.2
 
