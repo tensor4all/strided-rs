@@ -6,23 +6,27 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
-### `strided-nn`: row-family speed (`SoftmaxRow`, `NormRow`)
-
-- `SoftmaxRow` forward scales by the reciprocal of the row sum instead of dividing each element (within one extra
-  rounding of the true quotient; PyTorch's CPU softmax does the same). Contiguous rows take their max over eight lanes
-  instead of one loop-carried chain. Results stay bitwise identical at every thread count.
-- Masked `SoftmaxRow` decides the mask layout (contiguous bytes, broadcast, strided, table) once per run instead of
-  per element, and the tiled log-softmax finishes in place, reading the mask in two passes instead of three.
-- `NormRow` VJPs: the contiguous parameter VJP accumulates along the axis (one slab is one row), and the tiled input
-  VJP carries no per-element branch on the weight or the mean. Same values as before.
-- New bench `strided-nn/benches/row_families.rs`.
-
 ## 0.19.3
 
 Bump all seven published crates together and pin their internal dependencies to
 `=0.19.3`. The `strided-basic` and `strided-perm` 0.19.2 archives on crates.io
 contain different shipped files than the checkout, so the published-content
 identity gate rejects reusing 0.19.2.
+
+Also ships the post-0.19.2 changes landed on `main`:
+
+- `strided-nn` (#614, #615): `softmax_row_vjp` accumulates `sum(y * dy)` /
+  `sum(dy)` in `f64` for `f32` (log-softmax keeps the sum, multiplication, and
+  subtraction in `f64` through the final narrow) and pins negative-infinity
+  behavior; **`f32` softmax VJP values change** (`f64` values do not). The
+  tiled (`inner > 1`) `f32` VJP and wider (>= 8 KiB) serial tiled row column
+  blocks require a **larger caller scratch buffer**, as reported by
+  `softmax_row_scratch_len` / `norm_row_scratch_len` (hand-sized buffers get
+  `ScratchTooSmall`). `f32` `SoftmaxRow` loops now dispatch at run time via
+  `pulp` over fixed-size chunks.
+- `strided-basic` (#611): dense rank-3 `[n, n, batch]` (`n` in `{2, 3, 4, 8}`,
+  `batch >= 16`) transposed `zip_map2_into`, `copy_into`, `copy_into_uninit`
+  and `map_into` use compile-time block-extent kernels (bitwise unchanged).
 
 ## 0.19.2
 

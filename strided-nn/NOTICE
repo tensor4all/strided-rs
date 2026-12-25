@@ -1,0 +1,6 @@
+strided-nn
+
+This crate contains fused neural-network kernels (softmax, norm, activation)
+original to strided-rs.
+
+This crate is licensed under the terms in `LICENSE-APACHE` and `LICENSE-MIT`.
