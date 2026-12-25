@@ -53,7 +53,7 @@
 //! (`copy_ns_per_element_for_plan`, which carries the measurement of both
 //! regimes; strided-rs#364). A run is a contiguous stretch of the walk on both
 //! sides, so a transposing plan walks one element per run and pays a line per
-//! element: a hit inside the class's L2, one DRAM line past it. The footprint and
+//! element: a hit inside the class's L2, one beyond-L2 line past it. The footprint and
 //! the run structure are both known in `CopyPlan::compile`, so the plan carries
 //! them and nothing is probed at run time, and the rate reaches every scheduling
 //! decision the replay makes: the width of both the untiled and tiled replays
@@ -101,7 +101,7 @@ pub enum KernelClass {
     /// Copies, fills, permutations and index gathers.
     ///
     /// A `CopyPlan` prices itself above this row by one cache line per run of its
-    /// walk, and past the class's L2 cache by one DRAM line per run
+    /// walk, and past the class's L2 cache by one beyond-L2 line per run
     /// (`strided_perm::copy_ns_per_element_for_plan`,
     /// strided-rs#364).
     Copy,
