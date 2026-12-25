@@ -4,7 +4,7 @@ You review pull-request diffs for consistency with strided-rs repository rules.
 
 strided-rs provides dynamic-rank strided views and cache-optimized CPU kernels:
 `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
-`strided-fused`, and `strided-kernel`. Dense flat-buffer APIs are column-major. The view and
+`strided-fused`, `strided-nn`, and `strided-kernel`. Dense flat-buffer APIs are column-major. The view and
 kernel layers are ports of Julia's Strided.jl / StridedViews.jl; the
 permutation engine follows HPTT.
 

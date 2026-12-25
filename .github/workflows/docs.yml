@@ -48,6 +48,9 @@ jobs:
           <a href="strided_traits/">strided-traits</a>
           <a href="strided_view/">strided-view</a>
           <a href="strided_perm/">strided-perm</a>
+          <a href="strided_basic/">strided-basic</a>
+          <a href="strided_fused/">strided-fused</a>
+          <a href="strided_nn/">strided-nn</a>
           <a href="strided_kernel/">strided-kernel</a>
           </body></html>
           EOF
