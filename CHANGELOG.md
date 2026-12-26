@@ -6,6 +6,15 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-basic`: keep wide transposed `[n, n, batch]` zip scalar (strided-rs#590)
+
+- The `[n, n, batch]` zip kernel keeps 16-byte elements (`Complex<f64>`) scalar
+  on AVX-512 builds, where rustc 1.100's SLP vectorizer otherwise regroups the
+  transposed loads into masked gathers and loses to the naive pointer loop.
+  Narrow elements keep the vectorized path. Evaluation order is unchanged, so
+  results match the existing map path (bitwise except for unspecified NaN
+  payload/sign bits).
+
 ## 0.19.3
 
 Bump all seven published crates together and pin their internal dependencies to

@@ -168,6 +168,13 @@ fn only_dense_batches_with_a_transposed_source_match() {
     assert!(!of(&[5, 5, 64], &[1, 5, 25], &[5, 1, 25]));
     assert!(!of(&[3, 2, 64], &[1, 3, 6], &[2, 1, 6]));
     assert!(!of(&[3, 3], &[1, 3], &[3, 1]));
+    // The #466 large-permutation shapes stay on the planned walk: rank 2
+    // (`[512, 512]`, `[32, 1024]`, `[64, 2048]` transposes) and rank 3 with an
+    // extent outside `{2, 3, 4, 8}`.
+    assert!(!of(&[512, 512], &[1, 512], &[512, 1]));
+    assert!(!of(&[32, 1024], &[1, 32], &[1024, 1]));
+    assert!(!of(&[64, 2048], &[1, 64], &[2048, 1]));
+    assert!(!of(&[64, 64, 64], &[1, 64, 4096], &[64, 1, 4096]));
     // A transposed destination, a gapped or reversed batch.
     assert!(!of(&[3, 3, 16], &swapped, &dst));
     assert!(!of(&[3, 3, 16], &[1, 3, 10], &swapped));

@@ -10,11 +10,15 @@
 //! own inputs and written once, so the traversal order does not change the
 //! result.
 //!
-//! The loops run without runtime SIMD dispatch, and each element ends with a
-//! compiler fence: when LLVM vectorized this source along the batch or across
-//! a block (under AVX2 dispatch, and under `-C target-cpu=native` on Zen 5),
-//! the transposed zip gathered its lanes from strided addresses and ran several
-//! times slower than the scalar code.
+//! The loops run without runtime SIMD dispatch. Narrow-element loops (at most
+//! 8 bytes) end each element with a compiler fence, which leaves LLVM's SLP
+//! vectorization in place where it helps (`f64`). Under rustc 1.100 with
+//! `-C target-cpu=znver5`, the SLP vectorizer also regroups the 16-byte
+//! (`Complex<f64>`) transposed zip into masked AVX-512 gathers, which runs
+//! several times slower than the scalar loop; the zip kernels pass each wide
+//! destination slot through an opaque borrow instead, which prevents that
+//! regrouping without adding an instruction. Map and copy blocks keep the
+//! compiler fence.
 
 use crate::threading::SendPtr;
 use crate::Exec;
@@ -215,20 +219,41 @@ impl BatchedTile<2> {
                 std::slice::from_raw_parts(b.cast::<[[B; N]; N]>(), self.batch),
             )
         };
+        let wide = core::mem::size_of::<D>() > 8
+            || core::mem::size_of::<A>() > 8
+            || core::mem::size_of::<B>() > 8;
         match self.transposed {
-            [false, true] => zip_blocks::<D, A, B, OpA, OpB, N, false, true>(dst, a, b, f),
-            [true, false] => zip_blocks::<D, A, B, OpA, OpB, N, true, false>(dst, a, b, f),
+            [false, true] => {
+                zip_blocks_by_width::<D, A, B, OpA, OpB, N, false, true>(dst, a, b, f, wide)
+            }
+            [true, false] => {
+                zip_blocks_by_width::<D, A, B, OpA, OpB, N, true, false>(dst, a, b, f, wide)
+            }
             // `of` never matches two straight sources.
-            _ => zip_blocks::<D, A, B, OpA, OpB, N, true, true>(dst, a, b, f),
+            _ => zip_blocks_by_width::<D, A, B, OpA, OpB, N, true, true>(dst, a, b, f, wide),
         }
     }
 }
 
-/// Stops LLVM from vectorizing the element loops (see the module docs). It
-/// emits no instruction.
+/// Inhibits LLVM's loop vectorization of the element loops (see the module
+/// docs; narrow-element SLP regrouping remains). It emits no instruction.
 #[inline(always)]
 fn end_of_element() {
     compiler_fence(Ordering::SeqCst);
+}
+
+/// Stops LLVM from SLP-vectorizing a wide element of the zip loops (see the
+/// module docs). It emits no instruction.
+///
+/// For narrow elements (at most 8 bytes) the compiler fence leaves the SLP
+/// vectorization in place, which is faster for `f64`. For wider elements
+/// (`Complex<f64>`, 16 bytes) rustc 1.100's SLP vectorizer under AVX-512
+/// regroups the transposed loads into masked gathers and loses to the scalar
+/// loop; the opaque borrow of the destination slot prevents that regrouping
+/// without adding an instruction.
+#[inline(always)]
+fn end_of_wide_element<T>(slot: &mut T) {
+    let _ = core::hint::black_box(slot);
 }
 
 // Out of line so that the slices keep their no-alias guarantee at a function
@@ -249,8 +274,8 @@ fn map_blocks<D: Copy, A: Copy, Op: ElementOp<A>, const N: usize>(
     }
 }
 
-#[inline(never)]
-fn zip_blocks<
+#[inline(always)]
+fn zip_blocks_by_width<
     D: Copy,
     A: Copy,
     B: Copy,
@@ -264,6 +289,31 @@ fn zip_blocks<
     a: &[[[A; N]; N]],
     b: &[[[B; N]; N]],
     f: &impl Fn(A, B) -> D,
+    wide: bool,
+) {
+    if wide {
+        zip_blocks::<D, A, B, OpA, OpB, N, TA, TB, true>(dst, a, b, f);
+    } else {
+        zip_blocks::<D, A, B, OpA, OpB, N, TA, TB, false>(dst, a, b, f);
+    }
+}
+
+#[inline(never)]
+fn zip_blocks<
+    D: Copy,
+    A: Copy,
+    B: Copy,
+    OpA: ElementOp<A>,
+    OpB: ElementOp<B>,
+    const N: usize,
+    const TA: bool,
+    const TB: bool,
+    const WIDE: bool,
+>(
+    dst: &mut [[[D; N]; N]],
+    a: &[[[A; N]; N]],
+    b: &[[[B; N]; N]],
+    f: &impl Fn(A, B) -> D,
 ) {
     for ((d, a), b) in dst.iter_mut().zip(a).zip(b) {
         for j in 0..N {
@@ -271,7 +321,11 @@ fn zip_blocks<
                 let x = if TA { a[i][j] } else { a[j][i] };
                 let y = if TB { b[i][j] } else { b[j][i] };
                 d[j][i] = f(OpA::apply(x), OpB::apply(y));
-                end_of_element();
+                if WIDE {
+                    end_of_wide_element(&mut d[j][i]);
+                } else {
+                    end_of_element();
+                }
             }
         }
     }
