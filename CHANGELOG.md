@@ -4,17 +4,6 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-kernel`, `strided-fused`, `strided-nn`. Per-release worklogs live in
 `docs/worklogs/`.
 
-## Unreleased
-
-### `strided-basic`: keep wide transposed `[n, n, batch]` zip scalar (strided-rs#590)
-
-- The `[n, n, batch]` zip kernel keeps 16-byte elements (`Complex<f64>`) scalar
-  on AVX-512 builds, where rustc 1.100's SLP vectorizer otherwise regroups the
-  transposed loads into masked gathers and loses to the naive pointer loop.
-  Narrow elements keep the vectorized path. Evaluation order is unchanged, so
-  results match the existing map path (bitwise except for unspecified NaN
-  payload/sign bits).
-
 ## 0.19.3
 
 Bump all seven published crates together and pin their internal dependencies to
@@ -33,9 +22,16 @@ Also ships the post-0.19.2 changes landed on `main`:
   `softmax_row_scratch_len` / `norm_row_scratch_len` (hand-sized buffers get
   `ScratchTooSmall`). `f32` `SoftmaxRow` loops now dispatch at run time via
   `pulp` over fixed-size chunks.
-- `strided-basic` (#611): dense rank-3 `[n, n, batch]` (`n` in `{2, 3, 4, 8}`,
-  `batch >= 16`) transposed `zip_map2_into`, `copy_into`, `copy_into_uninit`
-  and `map_into` use compile-time block-extent kernels (bitwise unchanged).
+- `strided-basic` (#611, #620): dense rank-3 `[n, n, batch]` (`n` in
+  `{2, 3, 4, 8}`, `batch >= 16`) transposed `zip_map2_into`, `copy_into`,
+  `copy_into_uninit` and `map_into` use compile-time block-extent kernels
+  (bitwise unchanged). Measured on a quiet host at ec043fe6, `Complex<f64>`
+  `[8, 8, 4096]` transposed zip went from 1.548 to 0.647 ns/element. The zip
+  kernel keeps 16-byte elements (`Complex<f64>`) scalar on AVX-512 builds,
+  where rustc 1.100's SLP vectorizer otherwise regroups the transposed loads
+  into masked gathers and loses to the naive pointer loop; narrow elements keep
+  the vectorized path (evaluation order unchanged, bitwise except for
+  unspecified NaN payload/sign bits).
 - `strided-basic` (#618): parallel tiled replay makes one width decision and
   runs one flat section.
 - `strided-perm` (#606): AVX-512 copy-cost constants recalibrated; can change
