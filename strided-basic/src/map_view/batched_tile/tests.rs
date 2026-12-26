@@ -564,6 +564,102 @@ fn fallback_and_empty_layouts_preserve_guards_and_match_reference() {
     );
 }
 
+trait BitPattern: Copy + Send + Sync + 'static + std::ops::Sub<Output = Self> {
+    type Pattern: PartialEq + core::fmt::Debug;
+    fn pattern(self) -> Self::Pattern;
+}
+
+impl BitPattern for f64 {
+    type Pattern = u64;
+    fn pattern(self) -> u64 {
+        self.to_bits()
+    }
+}
+
+impl BitPattern for Complex64 {
+    type Pattern = (u64, u64);
+    fn pattern(self) -> (u64, u64) {
+        bits(self)
+    }
+}
+
+/// Transposed zip/copy over `[n, n, batch]` must produce exactly the bits of
+/// the same operation on contiguous operands with the same logical values.
+fn assert_transposed_matches_contiguous<T: BitPattern>(
+    n: usize,
+    batch: usize,
+    a: &[T],
+    b_logical: &[T],
+) {
+    let s = Shape::new(n, batch);
+    let len = s.len();
+    let mut b_transposed = vec![b_logical[0]; len];
+    for p in 0..len {
+        b_transposed[s.swap(p)] = b_logical[p];
+    }
+    let av = StridedView::<T>::new(a, &s.dims, &s.straight, 0).unwrap();
+    let run = |b_buf: &[T], b_strides: &[isize; 3]| {
+        let bv = StridedView::<T>::new(b_buf, &s.dims, b_strides, 0).unwrap();
+
+        let mut zipped = vec![a[0]; len];
+        let mut dv = StridedViewMut::new(&mut zipped, &s.dims, &s.straight, 0).unwrap();
+        zip_map2_into(&mut dv, &av, &bv, |x, y| x - y, Exec::serial()).unwrap();
+        let zipped: Vec<T::Pattern> = zipped.into_iter().map(BitPattern::pattern).collect();
+
+        let mut copied = vec![a[0]; len];
+        let mut dv = StridedViewMut::new(&mut copied, &s.dims, &s.straight, 0).unwrap();
+        copy_into(&mut dv, &bv, Exec::serial()).unwrap();
+        let copied: Vec<T::Pattern> = copied.into_iter().map(BitPattern::pattern).collect();
+
+        let mut scratch = vec![MaybeUninit::<T>::uninit(); len];
+        let mut dv = StridedViewMut::new(&mut scratch, &s.dims, &s.straight, 0).unwrap();
+        copy_into_uninit(&mut dv, &bv, Exec::serial()).unwrap();
+        // SAFETY: the successful copy initialized every element of `scratch`.
+        let uninit: Vec<T::Pattern> = scratch
+            .into_iter()
+            .map(|x| unsafe { x.assume_init() }.pattern())
+            .collect();
+
+        (zipped, copied, uninit)
+    };
+
+    let transposed = run(&b_transposed, &s.swapped);
+    let contiguous = run(b_logical, &s.straight);
+    assert_eq!(transposed.0, contiguous.0, "zip n={n} batch={batch}");
+    assert_eq!(transposed.1, contiguous.1, "copy n={n} batch={batch}");
+    assert_eq!(transposed.2, contiguous.2, "uninit n={n} batch={batch}");
+}
+
+#[test]
+fn transposed_results_match_contiguous_bitwise_for_f64_and_c64() {
+    for n in [3usize, 4] {
+        for batch in [MIN_BATCH, 37] {
+            let len = n * n * batch;
+            let a: Vec<f64> = (0..len).map(|i| (i % 29) as f64 - 14.25).collect();
+            let b: Vec<f64> = (0..len).map(|i| ((i * 7 + 3) % 31) as f64 - 15.5).collect();
+            assert_transposed_matches_contiguous(n, batch, &a, &b);
+
+            let ac: Vec<Complex64> = (0..len)
+                .map(|i| {
+                    Complex64::new(
+                        ((i * 13 + 1) % 31) as f64 - 15.25,
+                        ((i * 5 + 7) % 17) as f64 - 8.5,
+                    )
+                })
+                .collect();
+            let bc: Vec<Complex64> = (0..len)
+                .map(|i| {
+                    Complex64::new(
+                        ((i * 11 + 3) % 23) as f64 - 11.0,
+                        ((i * 7 + 5) % 19) as f64 - 9.25,
+                    )
+                })
+                .collect();
+            assert_transposed_matches_contiguous(n, batch, &ac, &bc);
+        }
+    }
+}
+
 #[test]
 fn a_split_batch_matches_the_serial_result() {
     let team = threadteam::Pool::builder()
