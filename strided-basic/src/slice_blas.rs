@@ -481,12 +481,123 @@ fn squared_norm_impl<T: ComplexFloat, const K: usize>(x: &[T], complex: bool) ->
     sum
 }
 
-fn dispatch_squared_norm<T: ComplexFloat, const K: usize>(x: &[T], complex: bool) -> T::Real {
+fn dispatch_squared_norm<T: ComplexFloat + 'static, const K: usize>(
+    x: &[T],
+    complex: bool,
+) -> T::Real {
     #[cfg(feature = "simd")]
     if x.len() >= DISPATCH_MIN_LEN {
         return pulp::Arch::new().dispatch(SquaredNormBody::<T, K> { x, complex });
     }
     squared_norm_impl::<T, K>(x, complex)
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn squared_norm_simd_f64<S: pulp::Simd, const K: usize>(simd: S, x: &[f64]) -> f64 {
+    let mut acc = [0.0f64; K];
+    let (chunks, remainder) = x.as_chunks::<K>();
+    {
+        let (ah, at) = S::as_mut_simd_f64s(&mut acc);
+        for chunk in chunks {
+            let (vh, vt) = S::as_simd_f64s(chunk);
+            for (a, &v) in ah.iter_mut().zip(vh) {
+                *a = simd.add_f64s(*a, simd.mul_f64s(v, v));
+            }
+            for (a, &v) in at.iter_mut().zip(vt) {
+                *a += v * v;
+            }
+        }
+    }
+    for (j, &value) in remainder.iter().enumerate() {
+        acc[j] += value * value;
+    }
+    let mut sum = acc[0];
+    for &value in &acc[1..] {
+        sum += value;
+    }
+    sum
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn squared_norm_simd_f32<S: pulp::Simd, const K: usize>(simd: S, x: &[f32]) -> f32 {
+    let mut acc = [0.0f32; K];
+    let (chunks, remainder) = x.as_chunks::<K>();
+    {
+        let (ah, at) = S::as_mut_simd_f32s(&mut acc);
+        for chunk in chunks {
+            let (vh, vt) = S::as_simd_f32s(chunk);
+            for (a, &v) in ah.iter_mut().zip(vh) {
+                *a = simd.add_f32s(*a, simd.mul_f32s(v, v));
+            }
+            for (a, &v) in at.iter_mut().zip(vt) {
+                *a += v * v;
+            }
+        }
+    }
+    for (j, &value) in remainder.iter().enumerate() {
+        acc[j] += value * value;
+    }
+    let mut sum = acc[0];
+    for &value in &acc[1..] {
+        sum += value;
+    }
+    sum
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn squared_norm_simd_c64<S: pulp::Simd, const K: usize>(simd: S, x: &[Complex64]) -> f64 {
+    let mut acc = [Complex64::new(0.0, 0.0); K];
+    let (chunks, remainder) = x.as_chunks::<K>();
+    {
+        let (ah, at) = S::as_mut_simd_c64s(&mut acc);
+        for chunk in chunks {
+            let (vh, vt) = S::as_simd_c64s(chunk);
+            for (a, &v) in ah.iter_mut().zip(vh) {
+                *a = simd.add_c64s(*a, simd.abs2_c64s(v));
+            }
+            for (a, &v) in at.iter_mut().zip(vt) {
+                a.re += v.re * v.re + v.im * v.im;
+            }
+        }
+    }
+    for (j, &value) in remainder.iter().enumerate() {
+        acc[j].re += value.re * value.re + value.im * value.im;
+    }
+    let mut sum = acc[0].re;
+    for &value in &acc[1..] {
+        sum += value.re;
+    }
+    sum
+}
+
+#[cfg(feature = "simd")]
+#[inline(always)]
+fn squared_norm_simd_c32<S: pulp::Simd, const K: usize>(simd: S, x: &[Complex32]) -> f32 {
+    let mut acc = [Complex32::new(0.0, 0.0); K];
+    let (chunks, remainder) = x.as_chunks::<K>();
+    {
+        let (ah, at) = S::as_mut_simd_c32s(&mut acc);
+        for chunk in chunks {
+            let (vh, vt) = S::as_simd_c32s(chunk);
+            for (a, &v) in ah.iter_mut().zip(vh) {
+                *a = simd.add_c32s(*a, simd.abs2_c32s(v));
+            }
+            for (a, &v) in at.iter_mut().zip(vt) {
+                a.re += v.re * v.re + v.im * v.im;
+            }
+        }
+    }
+    for (j, &value) in remainder.iter().enumerate() {
+        acc[j].re += value.re * value.re + value.im * value.im;
+    }
+    let mut sum = acc[0].re;
+    for &value in &acc[1..] {
+        sum += value.re;
+    }
+    sum
 }
 
 #[cfg(feature = "simd")]
@@ -496,11 +607,40 @@ struct SquaredNormBody<'a, T, const K: usize> {
 }
 
 #[cfg(feature = "simd")]
-impl<T: ComplexFloat, const K: usize> pulp::WithSimd for SquaredNormBody<'_, T, K> {
+impl<T: ComplexFloat + 'static, const K: usize> pulp::WithSimd for SquaredNormBody<'_, T, K> {
     type Output = T::Real;
 
     #[inline(always)]
-    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+    fn with_simd<S: pulp::Simd>(self, simd: S) -> Self::Output {
+        let type_t = TypeId::of::<T>();
+        if type_t == TypeId::of::<f64>() {
+            // SAFETY: the `TypeId` guard proves `T` is `f64`.
+            let x = unsafe { &*(self.x as *const [T] as *const [f64]) };
+            let value = squared_norm_simd_f64::<S, K>(simd, x);
+            // SAFETY: the same guard proves `T::Real` is `f64`.
+            return unsafe { core::mem::transmute_copy(&value) };
+        }
+        if type_t == TypeId::of::<f32>() {
+            // SAFETY: the `TypeId` guard proves `T` is `f32`.
+            let x = unsafe { &*(self.x as *const [T] as *const [f32]) };
+            let value = squared_norm_simd_f32::<S, K>(simd, x);
+            // SAFETY: the same guard proves `T::Real` is `f32`.
+            return unsafe { core::mem::transmute_copy(&value) };
+        }
+        if type_t == TypeId::of::<Complex64>() {
+            // SAFETY: the `TypeId` guard proves `T` is `Complex64`.
+            let x = unsafe { &*(self.x as *const [T] as *const [Complex64]) };
+            let value = squared_norm_simd_c64::<S, K>(simd, x);
+            // SAFETY: the same guard proves `T::Real` is `f64`.
+            return unsafe { core::mem::transmute_copy(&value) };
+        }
+        if type_t == TypeId::of::<Complex32>() {
+            // SAFETY: the `TypeId` guard proves `T` is `Complex32`.
+            let x = unsafe { &*(self.x as *const [T] as *const [Complex32]) };
+            let value = squared_norm_simd_c32::<S, K>(simd, x);
+            // SAFETY: the same guard proves `T::Real` is `f32`.
+            return unsafe { core::mem::transmute_copy(&value) };
+        }
         squared_norm_impl::<T, K>(self.x, self.complex)
     }
 }
