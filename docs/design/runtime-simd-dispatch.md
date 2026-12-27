@@ -4,8 +4,9 @@ tensor4all/strided-rs#340. tenferro ships prebuilt binaries for Julia and Python
 x86-64 baseline. Auto-vectorization only uses the target features enabled at compile time, so a
 leaf loop that relies on it alone runs with SSE2 on every user's machine: 2 `f64` lanes, where
 AVX2 gives 4 and AVX-512 gives 8. The elementwise leaf loops in this workspace therefore pick
-their level at run time: strided-basic's map/zip/mul, ops, update and reduce leaves and its line
-kernels (norm, scan), the strided-fused chunk replay and static specializations, strided-multilinear's
+their level at run time: strided-basic's map/zip/mul, ops, update and reduce leaves, its line
+kernels (norm, scan), and the contiguous-slice BLAS-1 kernels (`axpby`, `conj_dot`,
+`squared_norm`), the strided-fused chunk replay and static specializations, strided-multilinear's
 contracted-product kernel, and strided-nn's softmax. Not yet covered: the `raw_ops` copy-scale
 loops, `outer_product`, `arg_reduce`, and the gather/indexing plans (which are index-bound).
 
@@ -25,9 +26,10 @@ The workspace enables pulp's `x86-v4` feature. AVX-512 target features are stabl
 The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the dispatched level.
 
 - Dispatch once per leaf call, outside the element loop: `strided_basic::simd::dispatch_if_large`
-  per contiguous run in `map_view`, `ops_view`, `update_view` and the reduce kernels, one dispatch
-  per worker range in `erased/line.rs`, one per block in the fused chunk replay, one per
-  group in `strided-nn`, and one per **operation row** in `strided-multilinear` -- a row runs every
+  per contiguous run in `map_view`, `ops_view`, `update_view` and the reduce kernels, one per
+  slice call in `slice_blas`, one dispatch per worker range in `erased/line.rs`, one per block in
+  the fused chunk replay, one per group in `strided-nn`, and one per **operation row** in
+  `strided-multilinear` -- a row runs every
   path of its operation, so the layer-1 VJP's 86 paths × 3 gradients are 6 dispatches, not 258
   (tensor4all/strided-rs#498; per-path dispatch was 1.5-1.7x on that cell).
 - A body may keep more than one vector of an accumulator in registers while an inner loop runs;
@@ -42,7 +44,16 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
   `with_simd`, and every helper with an element loop that it calls is `#[inline(always)]` (plain
   copies can stay `memcpy`). A loop written with zipped iterators instead of indexed slices also
   keeps a closure small enough to inline, because there are no bounds checks. The fused chunk replay
-  (`ReplayBlock`) and the `strided-nn` group kernels do this.
+  (`ReplayBlock`) and the `strided-nn` group kernels do this. `slice_blas` uses
+  `WithSimd` bodies for the same reason, with `beta == 0`, `beta == 1` and the
+  general case selected once per call via a const generic mode.
+- The slice BLAS-1 reductions keep a fixed number of logical accumulators per
+  dtype (`16` for `f32`/`Complex32`, `8` for `f64`/`Complex64`) independent of
+  the SIMD width, and combine them left to right, so the scalar and dispatched
+  paths are bit-identical. Complex products use the same fused-multiply-add
+  association in the scalar path (`mul_add`) as pulp's complex SIMD intrinsics;
+  pulp's wasm SIMD has no fused multiply-add, so complex dot stays on the scalar
+  path there.
 - `strided_nn::row`'s `SoftmaxRow` dispatches once per task for `f32`, in the fan-out helper
   (tensor4all/strided-rs#607). The task closures and their element-loop helpers are
   `#[inline(always)]`. The reductions walk fixed-size slice chunks (`as_chunks`), not an indexing
@@ -59,7 +70,8 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
 `python3 scripts/check-runtime-simd-dispatch.py` builds `strided-kernel/examples/runtime_simd_probe.rs`
 in release mode with `RUSTFLAGS` cleared, runs it, and disassembles it. For each dispatched body
 (map `sqrt`, zip `add`, fused chunk `sqrt`, the four-input fused `sqrt`/`rsqrt` specialization,
-softmax `f32` max and divide, softmax `f64` divide, and multilinear's `f64` and `f32` operation row),
+softmax `f32` max and divide, softmax `f64` divide, multilinear's `f64` and `f32` operation row,
+and the slice BLAS-1 `axpby`, conjugate dot and squared norm bodies for `f32`/`f64`/`Complex32`/`Complex64`),
 the `V4` version must use the named instruction on `zmm` registers and the `V3` version on `ymm`. CI
 runs it on the ubuntu test job. A body that pulp does not inline fails it. A new dispatched path
 should get a probe call and a `CHECKS` entry (`strided-multilinear`'s `simd_probe` example exists for

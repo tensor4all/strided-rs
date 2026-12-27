@@ -39,6 +39,50 @@ PROBES = [
 CHECKS = [
     ("strided_basic::map_view::map_contiguous", "vsqrtpd"),
     ("strided_basic::map_view::inner_loop_map2", "vaddpd"),
+    ("strided_basic::slice_blas::AxpbyBody<f64, 0>", "vmulpd"),
+    ("strided_basic::slice_blas::AxpbyBody<f64, 1>", "vmulpd"),
+    ("strided_basic::slice_blas::AxpbyBody<f64, 2>", "vmulpd"),
+    ("strided_basic::slice_blas::AxpbyBody<f32, 0>", "vmulps"),
+    ("strided_basic::slice_blas::AxpbyBody<f32, 1>", "vmulps"),
+    ("strided_basic::slice_blas::AxpbyBody<f32, 2>", "vmulps"),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f64>, 0>",
+        "vmulpd",
+    ),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f64>, 1>",
+        "vmulpd",
+    ),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f64>, 2>",
+        "vmulpd",
+    ),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f32>, 0>",
+        "vmulps",
+    ),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f32>, 1>",
+        "vmulps",
+    ),
+    (
+        "strided_basic::slice_blas::AxpbyBody<num_complex::Complex<f32>, 2>",
+        "vmulps",
+    ),
+    ("strided_basic::slice_blas::DotBody<f64", "vmulpd"),
+    ("strided_basic::slice_blas::DotBody<f32", "vmulps"),
+    ("strided_basic::slice_blas::ComplexDotBody64", "vmulpd"),
+    ("strided_basic::slice_blas::ComplexDotBody32", "vmulps"),
+    ("strided_basic::slice_blas::SquaredNormBody<f64", "vmulpd"),
+    ("strided_basic::slice_blas::SquaredNormBody<f32", "vmulps"),
+    (
+        "strided_basic::slice_blas::SquaredNormBody<num_complex::Complex<f64>",
+        "vmulpd",
+    ),
+    (
+        "strided_basic::slice_blas::SquaredNormBody<num_complex::Complex<f32>",
+        "vmulps",
+    ),
     ("strided_fused::fused::chunk::ReplayBlock<f64>", "vsqrtpd"),
     ("strided_fused::fused::chunk::complex::ReplayComplexBlock<f64>", "vmulpd"),
     ("strided_fused::fused::chunk::complex::ReplayComplexBlock<f32>", "vmulps"),

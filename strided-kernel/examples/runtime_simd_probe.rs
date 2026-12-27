@@ -2,9 +2,10 @@
 //!
 //! It runs one representative arithmetic body of each runtime-dispatched SIMD
 //! path: a `map_into` square root (the path tenferro's `sqrt` takes), a
-//! `zip_map2_into` sum, a chunk-replayed fused chain, the four-input fused
-//! `sqrt`/`rsqrt` specialization, both softmax dtypes and the `f32` softmax
-//! row entries. A
+//! `zip_map2_into` sum, the contiguous-slice BLAS-1 kernels (`axpby`,
+//! `conj_dot`, `squared_norm` for all four dtypes), a chunk-replayed fused
+//! chain, the four-input fused `sqrt`/`rsqrt` specialization, both softmax
+//! dtypes and the `f32` softmax row entries. A
 //! baseline release build (no `-C target-cpu`) must hold AVX2 and AVX-512
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
@@ -12,8 +13,9 @@
 use num_complex::{Complex32, Complex64};
 use strided_fused::{fused_elementwise_into, FusedInst, FusedOp, FusedPlan};
 use strided_kernel::{
-    map_into, reduce, reduce_axis_into, zip_map2_into, ErasedRawStridedMut, ErasedRawStridedRef,
-    ErasedReducePlan, Exec, KernelDType, ReduceOp, StridedView, StridedViewMut,
+    axpby, conj_dot, map_into, reduce, reduce_axis_into, squared_norm, zip_map2_into,
+    ErasedRawStridedMut, ErasedRawStridedRef, ErasedReducePlan, Exec, KernelDType, ReduceOp,
+    StridedView, StridedViewMut,
 };
 
 #[inline(always)]
@@ -51,6 +53,91 @@ fn main() {
     )
     .unwrap();
     assert_eq!(roots[67], 3.0);
+
+    // Contiguous-slice BLAS-1 kernels (issue #514): runtime-dispatched axpby,
+    // conjugate dot and squared norm for f32/f64/c32/c64.
+    let mut axpby_y = vec![1.0f64; n];
+    axpby(2.0f64, &x, 0.5f64, &mut axpby_y).unwrap();
+    assert_eq!(axpby_y[3], 2.0 * x[3] + 0.5);
+    let mut axpby_y_zero = vec![f64::NAN; n];
+    axpby(2.0f64, &x, 0.0f64, &mut axpby_y_zero).unwrap();
+    assert_eq!(axpby_y_zero[3], 2.0 * x[3]);
+    let mut axpby_y_one = vec![1.0f64; n];
+    axpby(2.0f64, &x, 1.0f64, &mut axpby_y_one).unwrap();
+    assert_eq!(axpby_y_one[3], 2.0 * x[3] + 1.0);
+    assert_eq!(
+        conj_dot(&x, &x).unwrap(),
+        x.iter().map(|v| v * v).sum::<f64>()
+    );
+    assert_eq!(squared_norm(&x), x.iter().map(|v| v * v).sum::<f64>());
+    let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+    let mut axpby_y32 = vec![1.0f32; n];
+    axpby(2.0f32, &x32, 0.5f32, &mut axpby_y32).unwrap();
+    assert_eq!(axpby_y32[3], 2.0 * x32[3] + 0.5);
+    let mut axpby_y32_zero = vec![f32::NAN; n];
+    axpby(2.0f32, &x32, 0.0f32, &mut axpby_y32_zero).unwrap();
+    assert_eq!(axpby_y32_zero[3], 2.0 * x32[3]);
+    let mut axpby_y32_one = vec![1.0f32; n];
+    axpby(2.0f32, &x32, 1.0f32, &mut axpby_y32_one).unwrap();
+    assert_eq!(axpby_y32_one[3], 2.0 * x32[3] + 1.0);
+    assert!(conj_dot(&x32, &x32).unwrap() > 0.0);
+    assert!(squared_norm(&x32) > 0.0);
+    let xc: Vec<Complex64> = (0..n)
+        .map(|i| Complex64::new((i % 13) as f64 * 0.25, (i % 7) as f64 * 0.5))
+        .collect();
+    let mut axpby_yc = vec![Complex64::new(1.0, -0.5); n];
+    let alpha_c = Complex64::new(0.5, -0.25);
+    let beta_c = Complex64::new(-1.0, 0.75);
+    axpby(alpha_c, &xc, beta_c, &mut axpby_yc).unwrap();
+    assert_eq!(
+        axpby_yc[3],
+        alpha_c * xc[3] + beta_c * Complex64::new(1.0, -0.5)
+    );
+    let mut axpby_yc_zero = vec![Complex64::new(f64::NAN, f64::INFINITY); n];
+    axpby(alpha_c, &xc, Complex64::new(0.0, 0.0), &mut axpby_yc_zero).unwrap();
+    assert_eq!(axpby_yc_zero[3], alpha_c * xc[3]);
+    let mut axpby_yc_one = vec![Complex64::new(1.0, -0.5); n];
+    axpby(alpha_c, &xc, Complex64::new(1.0, 0.0), &mut axpby_yc_one).unwrap();
+    assert_eq!(axpby_yc_one[3], alpha_c * xc[3] + Complex64::new(1.0, -0.5));
+    let dot_c = conj_dot(&xc, &xc).unwrap();
+    assert!(dot_c.re > 0.0 && dot_c.im == 0.0);
+    assert!(squared_norm(&xc) > 0.0);
+    let xc32: Vec<Complex32> = xc
+        .iter()
+        .map(|c| Complex32::new(c.re as f32, c.im as f32))
+        .collect();
+    let mut axpby_yc32 = vec![Complex32::new(1.0, -0.5); n];
+    let alpha_c32 = Complex32::new(0.5, -0.25);
+    let beta_c32 = Complex32::new(-1.0, 0.75);
+    axpby(alpha_c32, &xc32, beta_c32, &mut axpby_yc32).unwrap();
+    assert_eq!(
+        axpby_yc32[3],
+        alpha_c32 * xc32[3] + beta_c32 * Complex32::new(1.0, -0.5)
+    );
+    let mut axpby_yc32_zero = vec![Complex32::new(f32::NAN, f32::INFINITY); n];
+    axpby(
+        alpha_c32,
+        &xc32,
+        Complex32::new(0.0, 0.0),
+        &mut axpby_yc32_zero,
+    )
+    .unwrap();
+    assert_eq!(axpby_yc32_zero[3], alpha_c32 * xc32[3]);
+    let mut axpby_yc32_one = vec![Complex32::new(1.0, -0.5); n];
+    axpby(
+        alpha_c32,
+        &xc32,
+        Complex32::new(1.0, 0.0),
+        &mut axpby_yc32_one,
+    )
+    .unwrap();
+    assert_eq!(
+        axpby_yc32_one[3],
+        alpha_c32 * xc32[3] + Complex32::new(1.0, -0.5)
+    );
+    let dot_c32 = conj_dot(&xc32, &xc32).unwrap();
+    assert!(dot_c32.re > 0.0 && dot_c32.im == 0.0);
+    assert!(squared_norm(&xc32) > 0.0);
 
     let mut sums = vec![0.0f64; n];
     let mut dest = StridedViewMut::new(&mut sums, &[n], &[1], 0).unwrap();
