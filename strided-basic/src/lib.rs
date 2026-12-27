@@ -78,8 +78,12 @@
 //! - [`add_acc`], [`mul_acc`]: Accumulating element-wise arithmetic (`dest[i] += src[i]`,
 //!   `dest[i] *= src[i]`)
 //! - [`axpy_acc`]: y = alpha*x + y (array version)
+//! - [`axpby`]: contiguous-slice `y = alpha*x + beta*y` with strong-zero
+//!   `beta == 0`, `beta == 1`, and general cases selected once per call
 //! - [`fma_acc`]: `dest[i] += a[i] * b[i]`
 //! - [`sum`], [`dot`]: Reductions
+//! - [`conj_dot`], [`squared_norm`]: runtime-dispatched contiguous-slice
+//!   conjugate dot and squared norm with a fixed reduction order
 //! - [`symmetrize_into`], [`symmetrize_conj_into`]: Matrix symmetrization
 //!
 //! ## Raw Strided Copies
@@ -141,6 +145,7 @@ mod order;
 mod raw_ops;
 mod reduce_view;
 mod simd;
+mod slice_blas;
 mod threading;
 mod update_view;
 pub use complex_div::{robust_complex_divide_f32, robust_complex_divide_f64};
@@ -173,6 +178,7 @@ pub use raw_ops::{
 };
 pub use reduce_view::{reduce, reduce_axis, reduce_axis_into, zip_reduce};
 pub use simd::MaybeSimdOps;
+pub use slice_blas::{axpby, conj_dot, squared_norm};
 pub use strided_view::view;
 pub use strided_view::*;
 pub use threadteam::{Exec, Pool, PoolBuilder};

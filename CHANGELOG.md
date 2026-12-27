@@ -6,6 +6,15 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 
 ## Unreleased
 
+### `strided-basic`: contiguous-slice SIMD `axpby`, conjugate dot and squared norm (strided-rs#514)
+
+- Adds `axpby`, `conj_dot` and `squared_norm` over contiguous slices for
+  `f32`, `f64`, `Complex32` and `Complex64`. `axpby` selects the `beta == 0`
+  overwrite (strong zero: old `y` is not read) and `beta == 1` update cases once
+  per call. Reductions use a fixed, target-independent accumulation order
+  documented in the module, so the scalar and runtime-dispatched paths are
+  bit-identical.
+
 ### `strided-basic`: keep wide transposed `[n, n, batch]` zip scalar (strided-rs#590)
 
 - The `[n, n, batch]` zip kernel keeps 16-byte elements (`Complex<f64>`) scalar
