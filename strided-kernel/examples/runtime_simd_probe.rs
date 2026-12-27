@@ -59,6 +59,12 @@ fn main() {
     let mut axpby_y = vec![1.0f64; n];
     axpby(2.0f64, &x, 0.5f64, &mut axpby_y).unwrap();
     assert_eq!(axpby_y[3], 2.0 * x[3] + 0.5);
+    let mut axpby_y_zero = vec![f64::NAN; n];
+    axpby(2.0f64, &x, 0.0f64, &mut axpby_y_zero).unwrap();
+    assert_eq!(axpby_y_zero[3], 2.0 * x[3]);
+    let mut axpby_y_one = vec![1.0f64; n];
+    axpby(2.0f64, &x, 1.0f64, &mut axpby_y_one).unwrap();
+    assert_eq!(axpby_y_one[3], 2.0 * x[3] + 1.0);
     assert_eq!(
         conj_dot(&x, &x).unwrap(),
         x.iter().map(|v| v * v).sum::<f64>()
@@ -68,6 +74,12 @@ fn main() {
     let mut axpby_y32 = vec![1.0f32; n];
     axpby(2.0f32, &x32, 0.5f32, &mut axpby_y32).unwrap();
     assert_eq!(axpby_y32[3], 2.0 * x32[3] + 0.5);
+    let mut axpby_y32_zero = vec![f32::NAN; n];
+    axpby(2.0f32, &x32, 0.0f32, &mut axpby_y32_zero).unwrap();
+    assert_eq!(axpby_y32_zero[3], 2.0 * x32[3]);
+    let mut axpby_y32_one = vec![1.0f32; n];
+    axpby(2.0f32, &x32, 1.0f32, &mut axpby_y32_one).unwrap();
+    assert_eq!(axpby_y32_one[3], 2.0 * x32[3] + 1.0);
     assert!(conj_dot(&x32, &x32).unwrap() > 0.0);
     assert!(squared_norm(&x32) > 0.0);
     let xc: Vec<Complex64> = (0..n)
@@ -81,6 +93,12 @@ fn main() {
         axpby_yc[3],
         alpha_c * xc[3] + beta_c * Complex64::new(1.0, -0.5)
     );
+    let mut axpby_yc_zero = vec![Complex64::new(f64::NAN, f64::INFINITY); n];
+    axpby(alpha_c, &xc, Complex64::new(0.0, 0.0), &mut axpby_yc_zero).unwrap();
+    assert_eq!(axpby_yc_zero[3], alpha_c * xc[3]);
+    let mut axpby_yc_one = vec![Complex64::new(1.0, -0.5); n];
+    axpby(alpha_c, &xc, Complex64::new(1.0, 0.0), &mut axpby_yc_one).unwrap();
+    assert_eq!(axpby_yc_one[3], alpha_c * xc[3] + Complex64::new(1.0, -0.5));
     let dot_c = conj_dot(&xc, &xc).unwrap();
     assert!(dot_c.re > 0.0 && dot_c.im == 0.0);
     assert!(squared_norm(&xc) > 0.0);
@@ -95,6 +113,27 @@ fn main() {
     assert_eq!(
         axpby_yc32[3],
         alpha_c32 * xc32[3] + beta_c32 * Complex32::new(1.0, -0.5)
+    );
+    let mut axpby_yc32_zero = vec![Complex32::new(f32::NAN, f32::INFINITY); n];
+    axpby(
+        alpha_c32,
+        &xc32,
+        Complex32::new(0.0, 0.0),
+        &mut axpby_yc32_zero,
+    )
+    .unwrap();
+    assert_eq!(axpby_yc32_zero[3], alpha_c32 * xc32[3]);
+    let mut axpby_yc32_one = vec![Complex32::new(1.0, -0.5); n];
+    axpby(
+        alpha_c32,
+        &xc32,
+        Complex32::new(1.0, 0.0),
+        &mut axpby_yc32_one,
+    )
+    .unwrap();
+    assert_eq!(
+        axpby_yc32_one[3],
+        alpha_c32 * xc32[3] + Complex32::new(1.0, -0.5)
     );
     let dot_c32 = conj_dot(&xc32, &xc32).unwrap();
     assert!(dot_c32.re > 0.0 && dot_c32.im == 0.0);

@@ -51,7 +51,9 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
   dtype (`16` for `f32`/`Complex32`, `8` for `f64`/`Complex64`) independent of
   the SIMD width, and combine them left to right, so the scalar and dispatched
   paths are bit-identical. Complex products use the same fused-multiply-add
-  association in the scalar path (`mul_add`) as pulp's complex SIMD intrinsics.
+  association in the scalar path (`mul_add`) as pulp's complex SIMD intrinsics;
+  pulp's wasm SIMD has no fused multiply-add, so complex dot stays on the scalar
+  path there.
 - `strided_nn::row`'s `SoftmaxRow` dispatches once per task for `f32`, in the fan-out helper
   (tensor4all/strided-rs#607). The task closures and their element-loop helpers are
   `#[inline(always)]`. The reductions walk fixed-size slice chunks (`as_chunks`), not an indexing

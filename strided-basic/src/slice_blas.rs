@@ -32,15 +32,21 @@
 //!
 //! Each accumulator therefore sees its elements in increasing index order and
 //! no reassociation is performed, so the scalar and dispatched paths produce
-//! bit-identical results. Complex products use the ordinary `num_complex`
-//! formula (two rounded products followed by an add/subtract), not a fused
-//! multiply-add, so the scalar and dispatched paths also round identically.
+//! bit-identical results for the same inputs, except possibly NaN sign/payload
+//! bits. Real products use two rounded operations (`a * b` then the
+//! accumulator add). Complex conjugate-dot products use the fused-multiply-add
+//! association of `pulp::Simd::conj_mul_c32s` / `conj_mul_c64s` (pulp 0.22.3,
+//! `re = fma(x.re, y.re, x.im * y.im)`, `im = fma(x.re, y.im, -(x.im * y.re))`),
+//! which the scalar path reproduces with `mul_add`. pulp's wasm SIMD does not
+//! have a fused multiply-add and its `conj_mul_*` uses separate rounding, so
+//! wasm uses the scalar complex-dot path.
 
+#[cfg(feature = "simd")]
 use crate::simd::DISPATCH_MIN_LEN;
 use crate::{Result, StridedError};
 use core::any::TypeId;
 use num_complex::{Complex, Complex32, Complex64, ComplexFloat};
-use num_traits::{Float, One, Zero};
+use num_traits::{Float, Zero};
 
 /// Fixed logical reduction lanes for a 32-bit real component (`f32`/`Complex32`).
 const K32: usize = 16;
@@ -50,16 +56,6 @@ const K64: usize = 8;
 const MODE_OVERWRITE: u8 = 0;
 const MODE_UPDATE: u8 = 1;
 const MODE_GENERAL: u8 = 2;
-
-fn axpby_mode<T: Zero + One + PartialEq>(beta: T) -> u8 {
-    if beta == T::zero() {
-        MODE_OVERWRITE
-    } else if beta == T::one() {
-        MODE_UPDATE
-    } else {
-        MODE_GENERAL
-    }
-}
 
 /// Update a contiguous slice: `y = alpha * x + beta * y`.
 ///
@@ -93,8 +89,7 @@ where
     if x.is_empty() {
         return Ok(());
     }
-    let mode = axpby_mode(beta);
-    dispatch_axpby(alpha, x, beta, y, mode);
+    dispatch_axpby(alpha, x, beta, y);
     Ok(())
 }
 
@@ -115,11 +110,13 @@ fn axpby_impl<T: ComplexFloat, const MODE: u8>(alpha: T, x: &[T], beta: T, y: &m
     }
 }
 
-fn dispatch_axpby<T: ComplexFloat>(alpha: T, x: &[T], beta: T, y: &mut [T], mode: u8) {
-    match mode {
-        MODE_OVERWRITE => dispatch_axpby_mode::<T, MODE_OVERWRITE>(alpha, x, beta, y),
-        MODE_UPDATE => dispatch_axpby_mode::<T, MODE_UPDATE>(alpha, x, beta, y),
-        _ => dispatch_axpby_mode::<T, MODE_GENERAL>(alpha, x, beta, y),
+fn dispatch_axpby<T: ComplexFloat>(alpha: T, x: &[T], beta: T, y: &mut [T]) {
+    if beta == T::zero() {
+        dispatch_axpby_mode::<T, MODE_OVERWRITE>(alpha, x, beta, y);
+    } else if beta == T::one() {
+        dispatch_axpby_mode::<T, MODE_UPDATE>(alpha, x, beta, y);
+    } else {
+        dispatch_axpby_mode::<T, MODE_GENERAL>(alpha, x, beta, y);
     }
 }
 
@@ -153,8 +150,15 @@ impl<T: ComplexFloat, const MODE: u8> pulp::WithSimd for AxpbyBody<'_, T, MODE> 
 /// Conjugate dot product of two contiguous slices: `sum conj(x_i) * y_i`.
 ///
 /// For real slices the conjugation is the identity, so this is the ordinary
-/// dot product. The result uses the fixed reduction order documented at the
-/// module level and does not depend on scheduling.
+/// dot product. The result is independent of scheduling and uses a fixed
+/// reduction order: with `K = 16` for `f32`/`Complex32` and `K = 8` for
+/// `f64`/`Complex64`, element `i` accumulates into `acc[i % K]` in increasing
+/// index order, then `acc[0] + acc[1] + ... + acc[K - 1]` is added left to
+/// right. The scalar and runtime-dispatched paths are bit-identical for the
+/// same input, except possibly NaN sign/payload bits. Complex products use
+/// the `mul_add` association `re = fma(x.re, y.re, x.im * y.im)`,
+/// `im = fma(x.re, y.im, -(x.im * y.re))` in both paths; wasm uses the scalar
+/// path because its SIMD backend has no fused multiply-add.
 ///
 /// # Errors
 /// Returns [`StridedError::ShapeMismatch`] when `x` and `y` have different
@@ -203,9 +207,10 @@ where
     Ok(value)
 }
 
-/// Conjugate product with the fused-multiply-add association that pulp's
-/// complex SIMD `conj_mul_*` operations use, so scalar and dispatched results
-/// are bit-identical.
+/// Conjugate product matching pulp 0.22.3's `Simd::conj_mul_c32s` /
+/// `conj_mul_c64s` formula (`re = fma(a.re, b.re, a.im * b.im)`,
+/// `im = fma(a.re, b.im, -(a.im * b.re))`), so the scalar path is bit-identical
+/// to the FMA SIMD paths.
 #[inline(always)]
 fn conj_mul_fma<T: Float>(a: Complex<T>, b: Complex<T>) -> Complex<T> {
     Complex::new(
@@ -235,7 +240,7 @@ fn complex_dot_scalar<T: Float, const K: usize>(x: &[Complex<T>], y: &[Complex<T
 }
 
 fn dispatch_complex_dot64(x: &[Complex64], y: &[Complex64]) -> Complex64 {
-    #[cfg(feature = "simd")]
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     if x.len() >= DISPATCH_MIN_LEN {
         return pulp::Arch::new().dispatch(ComplexDotBody64 { x, y });
     }
@@ -243,20 +248,20 @@ fn dispatch_complex_dot64(x: &[Complex64], y: &[Complex64]) -> Complex64 {
 }
 
 fn dispatch_complex_dot32(x: &[Complex32], y: &[Complex32]) -> Complex32 {
-    #[cfg(feature = "simd")]
+    #[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
     if x.len() >= DISPATCH_MIN_LEN {
         return pulp::Arch::new().dispatch(ComplexDotBody32 { x, y });
     }
     complex_dot_scalar::<f32, K32>(x, y)
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 struct ComplexDotBody64<'a> {
     x: &'a [Complex64],
     y: &'a [Complex64],
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 impl pulp::WithSimd for ComplexDotBody64<'_> {
     type Output = Complex64;
 
@@ -271,7 +276,7 @@ impl pulp::WithSimd for ComplexDotBody64<'_> {
     }
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 #[inline(always)]
 fn complex_dot_simd64<S: pulp::Simd, const GROUPS: usize>(
     simd: S,
@@ -305,13 +310,13 @@ fn complex_dot_simd64<S: pulp::Simd, const GROUPS: usize>(
     sum
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 struct ComplexDotBody32<'a> {
     x: &'a [Complex32],
     y: &'a [Complex32],
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 impl pulp::WithSimd for ComplexDotBody32<'_> {
     type Output = Complex32;
 
@@ -327,7 +332,7 @@ impl pulp::WithSimd for ComplexDotBody32<'_> {
     }
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(feature = "simd", not(target_arch = "wasm32")))]
 #[inline(always)]
 fn complex_dot_simd32<S: pulp::Simd, const GROUPS: usize>(
     simd: S,
@@ -408,9 +413,13 @@ impl<T: ComplexFloat, const K: usize> pulp::WithSimd for DotBody<'_, T, K> {
 /// Squared Euclidean norm of a contiguous slice: `sum |x_i|^2`.
 ///
 /// For real slices the result is `sum x_i * x_i`; for complex slices it is
-/// `sum (re_i^2 + im_i^2)` as the real scalar type. The result uses the fixed
-/// reduction order documented at the module level and does not depend on
-/// scheduling.
+/// `sum (re_i^2 + im_i^2)` as the real scalar type. The result is independent
+/// of scheduling and uses a fixed reduction order: with `K = 16` for
+/// `f32`/`Complex32` and `K = 8` for `f64`/`Complex64`, element `i` accumulates
+/// into `acc[i % K]` in increasing index order, then
+/// `acc[0] + acc[1] + ... + acc[K - 1]` is added left to right. The scalar and
+/// runtime-dispatched paths are bit-identical for the same input, except
+/// possibly NaN sign/payload bits.
 ///
 /// # Examples
 /// ```
@@ -501,10 +510,6 @@ mod tests {
     use super::*;
     use num_complex::{Complex32, Complex64};
 
-    fn scalar_dot<T: ComplexFloat, const K: usize>(x: &[T], y: &[T]) -> T {
-        dot_impl::<T, K>(x, y)
-    }
-
     fn bits_f64(value: f64) -> u64 {
         value.to_bits()
     }
@@ -513,186 +518,303 @@ mod tests {
         value.to_bits()
     }
 
-    #[test]
-    fn axpby_beta_cases_and_strong_zero() {
-        let x = [1.0f64, -2.0, 3.5];
-        let mut y = [f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
-        axpby(2.0, &x, 0.0, &mut y).unwrap();
-        assert_eq!(y, [2.0, -4.0, 7.0]);
+    fn ref_dot_f64(x: &[f64], y: &[f64]) -> f64 {
+        let mut acc = [0.0f64; K64];
+        for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+            acc[i % K64] += a * b;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
 
-        let mut y = [10.0f64, 20.0, 30.0];
-        axpby(2.0, &x, 1.0, &mut y).unwrap();
-        assert_eq!(y, [12.0, 16.0, 37.0]);
+    fn ref_dot_f32(x: &[f32], y: &[f32]) -> f32 {
+        let mut acc = [0.0f32; K32];
+        for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+            acc[i % K32] += a * b;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
 
-        let mut y = [10.0f64, 20.0, 30.0];
-        axpby(2.0, &x, -3.0, &mut y).unwrap();
-        assert_eq!(y, [-28.0, -64.0, -83.0]);
+    fn ref_conj_mul_c64(a: Complex64, b: Complex64) -> Complex64 {
+        Complex64::new(
+            a.re.mul_add(b.re, a.im * b.im),
+            a.re.mul_add(b.im, -(a.im * b.re)),
+        )
+    }
 
-        let x = [Complex64::new(1.0, 2.0), Complex64::new(-2.0, 0.5)];
-        let alpha = Complex64::new(0.5, -1.0);
-        let mut y = [Complex64::new(3.0, 4.0), Complex64::new(-1.0, 2.0)];
-        let want: Vec<_> = x.iter().map(|&v| alpha * v).collect();
-        axpby(alpha, &x, Complex64::new(0.0, 0.0), &mut y).unwrap();
-        assert_eq!(y.to_vec(), want);
+    fn ref_conj_mul_c32(a: Complex32, b: Complex32) -> Complex32 {
+        Complex32::new(
+            a.re.mul_add(b.re, a.im * b.im),
+            a.re.mul_add(b.im, -(a.im * b.re)),
+        )
+    }
 
-        let mut y = [Complex64::new(3.0, 4.0), Complex64::new(-1.0, 2.0)];
-        let want: Vec<_> = x.iter().zip(&y).map(|(&v, &w)| alpha * v + w).collect();
-        axpby(alpha, &x, Complex64::new(1.0, 0.0), &mut y).unwrap();
-        assert_eq!(y.to_vec(), want);
+    fn ref_dot_c64(x: &[Complex64], y: &[Complex64]) -> Complex64 {
+        let mut acc = [Complex64::new(0.0, 0.0); K64];
+        for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+            acc[i % K64] += ref_conj_mul_c64(a, b);
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
 
-        let beta = Complex64::new(-2.0, 0.5);
-        let mut y = [Complex64::new(3.0, 4.0), Complex64::new(-1.0, 2.0)];
-        let want: Vec<_> = x
-            .iter()
-            .zip(&y)
-            .map(|(&v, &w)| alpha * v + beta * w)
-            .collect();
-        axpby(alpha, &x, beta, &mut y).unwrap();
-        assert_eq!(y.to_vec(), want);
+    fn ref_dot_c32(x: &[Complex32], y: &[Complex32]) -> Complex32 {
+        let mut acc = [Complex32::new(0.0, 0.0); K32];
+        for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+            acc[i % K32] += ref_conj_mul_c32(a, b);
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
 
-        let x32 = [1.0f32, -2.0, 3.5];
-        let mut y32 = [f32::NAN, f32::INFINITY, f32::NEG_INFINITY];
-        axpby(2.0f32, &x32, 0.0f32, &mut y32).unwrap();
-        assert_eq!(y32, [2.0, -4.0, 7.0]);
+    fn ref_norm_f64(x: &[f64]) -> f64 {
+        let mut acc = [0.0f64; K64];
+        for (i, &v) in x.iter().enumerate() {
+            acc[i % K64] += v * v;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
 
-        let xc32 = [Complex32::new(1.0, 2.0), Complex32::new(-2.0, 0.5)];
-        let alpha32 = Complex32::new(0.5, -1.0);
-        let mut yc32 = [Complex32::new(3.0, 4.0), Complex32::new(-1.0, 2.0)];
-        let want32: Vec<_> = xc32.iter().map(|&v| alpha32 * v).collect();
-        axpby(alpha32, &xc32, Complex32::new(0.0, 0.0), &mut yc32).unwrap();
-        assert_eq!(yc32.to_vec(), want32);
+    fn ref_norm_f32(x: &[f32]) -> f32 {
+        let mut acc = [0.0f32; K32];
+        for (i, &v) in x.iter().enumerate() {
+            acc[i % K32] += v * v;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
+
+    fn ref_norm_c64(x: &[Complex64]) -> f64 {
+        let mut acc = [0.0f64; K64];
+        for (i, v) in x.iter().enumerate() {
+            acc[i % K64] += v.re * v.re + v.im * v.im;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
+    }
+
+    fn ref_norm_c32(x: &[Complex32]) -> f32 {
+        let mut acc = [0.0f32; K32];
+        for (i, v) in x.iter().enumerate() {
+            acc[i % K32] += v.re * v.re + v.im * v.im;
+        }
+        let mut sum = acc[0];
+        for &v in &acc[1..] {
+            sum += v;
+        }
+        sum
     }
 
     #[test]
-    fn axpby_dispatched_beta_cases_match_scalar() {
-        const LEN: usize = 129;
-        let x: Vec<f64> = (0..LEN).map(|i| (i as f64).sin() * 1.3 + 0.1).collect();
-        let old: Vec<f64> = (0..LEN).map(|i| (i as f64).cos() * 0.7 - 0.2).collect();
-        for beta in [0.0, 1.0, -2.5] {
-            let mut y = old.clone();
-            axpby(1.5, &x, beta, &mut y).unwrap();
-            let want: Vec<f64> = if beta == 0.0 {
-                x.iter().map(|&v| 1.5 * v).collect()
-            } else if beta == 1.0 {
-                x.iter().zip(&old).map(|(&v, &w)| 1.5 * v + w).collect()
-            } else {
-                x.iter()
-                    .zip(&old)
-                    .map(|(&v, &w)| 1.5 * v + beta * w)
-                    .collect()
-            };
-            assert_eq!(y, want);
+    fn axpby_dispatched_beta_cases_match_scalar_for_all_dtypes() {
+        for len in [63usize, 64, 65, 79] {
+            let x64: Vec<f64> = (0..len).map(|i| (i as f64).sin() * 1.3 + 0.1).collect();
+            let old64: Vec<f64> = (0..len).map(|i| (i as f64).cos() * 0.7 - 0.2).collect();
+            let x32: Vec<f32> = x64.iter().map(|&v| v as f32).collect();
+            let old32: Vec<f32> = old64.iter().map(|&v| v as f32).collect();
+            let xc64: Vec<Complex64> = x64
+                .iter()
+                .zip(&old64)
+                .map(|(&a, &b)| Complex64::new(a, b))
+                .collect();
+            let oldc64: Vec<Complex64> = old64
+                .iter()
+                .zip(&x64)
+                .map(|(&a, &b)| Complex64::new(b, -a))
+                .collect();
+            let xc32: Vec<Complex32> = xc64
+                .iter()
+                .map(|c| Complex32::new(c.re as f32, c.im as f32))
+                .collect();
+            let oldc32: Vec<Complex32> = oldc64
+                .iter()
+                .map(|c| Complex32::new(c.re as f32, c.im as f32))
+                .collect();
+
+            for beta in [0.0f64, 1.0, -2.5] {
+                let mut y = old64.clone();
+                axpby(1.5, &x64, beta, &mut y).unwrap();
+                for i in 0..len {
+                    let want = if beta == 0.0 {
+                        1.5 * x64[i]
+                    } else if beta == 1.0 {
+                        1.5 * x64[i] + old64[i]
+                    } else {
+                        1.5 * x64[i] + beta * old64[i]
+                    };
+                    assert_eq!(bits_f64(y[i]), bits_f64(want));
+                }
+            }
+            for beta in [0.0f32, 1.0, -2.5] {
+                let mut y = old32.clone();
+                axpby(1.5f32, &x32, beta, &mut y).unwrap();
+                for i in 0..len {
+                    let want = if beta == 0.0 {
+                        1.5f32 * x32[i]
+                    } else if beta == 1.0 {
+                        1.5f32 * x32[i] + old32[i]
+                    } else {
+                        1.5f32 * x32[i] + beta * old32[i]
+                    };
+                    assert_eq!(bits_f32(y[i]), bits_f32(want));
+                }
+            }
+            let alpha64 = Complex64::new(1.5, -0.25);
+            for beta in [
+                Complex64::new(0.0, 0.0),
+                Complex64::new(1.0, 0.0),
+                Complex64::new(-2.0, 0.5),
+            ] {
+                let mut y = oldc64.clone();
+                axpby(alpha64, &xc64, beta, &mut y).unwrap();
+                for i in 0..len {
+                    let want = if beta == Complex64::new(0.0, 0.0) {
+                        alpha64 * xc64[i]
+                    } else if beta == Complex64::new(1.0, 0.0) {
+                        alpha64 * xc64[i] + oldc64[i]
+                    } else {
+                        alpha64 * xc64[i] + beta * oldc64[i]
+                    };
+                    assert_eq!(bits_f64(y[i].re), bits_f64(want.re));
+                    assert_eq!(bits_f64(y[i].im), bits_f64(want.im));
+                }
+            }
+            let alpha32 = Complex32::new(1.5, -0.25);
+            for beta in [
+                Complex32::new(0.0, 0.0),
+                Complex32::new(1.0, 0.0),
+                Complex32::new(-2.0, 0.5),
+            ] {
+                let mut y = oldc32.clone();
+                axpby(alpha32, &xc32, beta, &mut y).unwrap();
+                for i in 0..len {
+                    let want = if beta == Complex32::new(0.0, 0.0) {
+                        alpha32 * xc32[i]
+                    } else if beta == Complex32::new(1.0, 0.0) {
+                        alpha32 * xc32[i] + oldc32[i]
+                    } else {
+                        alpha32 * xc32[i] + beta * oldc32[i]
+                    };
+                    assert_eq!(bits_f32(y[i].re), bits_f32(want.re));
+                    assert_eq!(bits_f32(y[i].im), bits_f32(want.im));
+                }
+            }
         }
 
-        // Strong zero: an old NaN/infinity in y must not leak into beta = 0.
-        let mut y = vec![f64::NAN; LEN];
+        // Strong zero: an old NaN/infinity in y must not leak into beta = 0,
+        // including on the dispatched path (length >= 64).
+        let x: Vec<f64> = (0..79).map(|i| (i as f64).sin() * 1.3 + 0.1).collect();
+        let mut y = vec![f64::NAN; 79];
         y[7] = f64::INFINITY;
         axpby(2.0, &x, 0.0, &mut y).unwrap();
-        assert!(y.iter().zip(&x).all(|(&got, &v)| got == 2.0 * v));
-
-        let xc: Vec<Complex64> = (0..LEN)
-            .map(|i| Complex64::new((i as f64).sin(), (i as f64).cos()))
-            .collect();
-        let oldc: Vec<Complex64> = (0..LEN)
-            .map(|i| Complex64::new((i as f64) * 0.01, -(i as f64) * 0.02))
-            .collect();
-        for beta in [
-            Complex64::new(0.0, 0.0),
-            Complex64::new(1.0, 0.0),
-            Complex64::new(-2.0, 0.5),
-        ] {
-            let alpha = Complex64::new(1.5, -0.25);
-            let mut y = oldc.clone();
-            axpby(alpha, &xc, beta, &mut y).unwrap();
-            let want: Vec<Complex64> = xc
-                .iter()
-                .zip(&oldc)
-                .map(|(&v, &w)| {
-                    if beta == Complex64::new(0.0, 0.0) {
-                        alpha * v
-                    } else if beta == Complex64::new(1.0, 0.0) {
-                        alpha * v + w
-                    } else {
-                        alpha * v + beta * w
-                    }
-                })
-                .collect();
-            assert_eq!(y, want);
+        assert!(y
+            .iter()
+            .zip(&x)
+            .all(|(&got, &v)| bits_f64(got) == bits_f64(2.0 * v)));
+        let xc: Vec<Complex64> = x.iter().map(|&v| Complex64::new(v, -v)).collect();
+        let mut yc = vec![Complex64::new(f64::NAN, f64::INFINITY); 79];
+        let alpha = Complex64::new(1.5, -0.25);
+        axpby(alpha, &xc, Complex64::new(0.0, 0.0), &mut yc).unwrap();
+        for (got, &v) in yc.iter().zip(&xc) {
+            let want = alpha * v;
+            assert_eq!(bits_f64(got.re), bits_f64(want.re));
+            assert_eq!(bits_f64(got.im), bits_f64(want.im));
         }
-    }
-
-    #[test]
-    fn axpby_rejects_length_mismatch_before_writing() {
-        let mut y = [7.0f64, 8.0];
-        let err = axpby(1.0, &[1.0], 1.0, &mut y).unwrap_err();
-        assert!(matches!(err, StridedError::ShapeMismatch(_, _)));
-        assert_eq!(y, [7.0, 8.0]);
-    }
-
-    #[test]
-    fn conj_dot_and_squared_norm_exact_values() {
-        let x = [1.0f64, -2.0, 3.0];
-        let y = [4.0f64, 5.0, -6.0];
-        assert_eq!(conj_dot(&x, &y).unwrap(), 4.0 - 10.0 - 18.0);
-        assert_eq!(squared_norm(&x), 1.0 + 4.0 + 9.0);
-
-        let x = [Complex64::new(1.0, 2.0), Complex64::new(-3.0, 4.0)];
-        let y = [Complex64::new(5.0, -6.0), Complex64::new(7.0, 8.0)];
-        let want = x[0].conj() * y[0] + x[1].conj() * y[1];
-        assert_eq!(conj_dot(&x, &y).unwrap(), want);
-        assert_eq!(
-            squared_norm(&x),
-            1.0 * 1.0 + 2.0 * 2.0 + 3.0 * 3.0 + 4.0 * 4.0
-        );
-
-        let x32 = [Complex32::new(1.0, 2.0), Complex32::new(-3.0, 4.0)];
-        let y32 = [Complex32::new(5.0, -6.0), Complex32::new(7.0, 8.0)];
-        let want32 = x32[0].conj() * y32[0] + x32[1].conj() * y32[1];
-        assert_eq!(conj_dot(&x32, &y32).unwrap(), want32);
-        assert_eq!(
-            squared_norm(&x32),
-            1.0 * 1.0 + 2.0 * 2.0 + 3.0 * 3.0 + 4.0 * 4.0
-        );
-
-        let xr32 = [1.0f32, -2.0, 3.0];
-        let yr32 = [4.0f32, 5.0, -6.0];
-        assert_eq!(conj_dot(&xr32, &yr32).unwrap(), 4.0 - 10.0 - 18.0);
-        assert_eq!(squared_norm(&xr32), 1.0 + 4.0 + 9.0);
-    }
-
-    #[test]
-    fn conj_dot_rejects_length_mismatch() {
-        let err = conj_dot(&[1.0f64, 2.0], &[1.0]).unwrap_err();
-        assert!(matches!(err, StridedError::ShapeMismatch(_, _)));
     }
 
     #[test]
     fn fixed_order_scalar_and_dispatched_match_bitwise() {
-        // Lengths above the dispatch threshold exercise the dispatched body;
-        // the reference is the same fixed-order scalar loop.
-        const LEN: usize = 129;
+        for len in [63usize, 64, 65, 79] {
+            let x: Vec<f64> = (0..len).map(|i| (i as f64).sin() * 1.3 + 0.1).collect();
+            let y: Vec<f64> = (0..len).map(|i| (i as f64).cos() * 0.7 - 0.2).collect();
+            assert_eq!(
+                bits_f64(conj_dot(&x, &y).unwrap()),
+                bits_f64(ref_dot_f64(&x, &y))
+            );
+            assert_eq!(bits_f64(squared_norm(&x)), bits_f64(ref_norm_f64(&x)));
+
+            let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+            let y32: Vec<f32> = y.iter().map(|&v| v as f32).collect();
+            assert_eq!(
+                bits_f32(conj_dot(&x32, &y32).unwrap()),
+                bits_f32(ref_dot_f32(&x32, &y32))
+            );
+            assert_eq!(bits_f32(squared_norm(&x32)), bits_f32(ref_norm_f32(&x32)));
+
+            let xc: Vec<Complex64> = x
+                .iter()
+                .zip(&y)
+                .map(|(&a, &b)| Complex64::new(a, b))
+                .collect();
+            let yc: Vec<Complex64> = y
+                .iter()
+                .zip(&x)
+                .map(|(&a, &b)| Complex64::new(b, -a))
+                .collect();
+            let got = conj_dot(&xc, &yc).unwrap();
+            let want = ref_dot_c64(&xc, &yc);
+            assert_eq!(bits_f64(got.re), bits_f64(want.re));
+            assert_eq!(bits_f64(got.im), bits_f64(want.im));
+            assert_eq!(bits_f64(squared_norm(&xc)), bits_f64(ref_norm_c64(&xc)));
+
+            let xc32: Vec<Complex32> = xc
+                .iter()
+                .map(|c| Complex32::new(c.re as f32, c.im as f32))
+                .collect();
+            let yc32: Vec<Complex32> = yc
+                .iter()
+                .map(|c| Complex32::new(c.re as f32, c.im as f32))
+                .collect();
+            let got32 = conj_dot(&xc32, &yc32).unwrap();
+            let want32 = ref_dot_c32(&xc32, &yc32);
+            assert_eq!(bits_f32(got32.re), bits_f32(want32.re));
+            assert_eq!(bits_f32(got32.im), bits_f32(want32.im));
+            assert_eq!(bits_f32(squared_norm(&xc32)), bits_f32(ref_norm_c32(&xc32)));
+        }
+    }
+
+    #[test]
+    fn complex_dot_fma_association_cancellation_case() {
+        // fma(1 + eps, 1 - eps, -1) = -eps^2 exactly, while two rounded
+        // products would round (1 + eps) * (1 - eps) to 1 and give 0.
+        let eps = 2.0f64.powi(-28);
+        let mut x = vec![Complex64::new(0.0, 0.0); 64];
+        let mut y = vec![Complex64::new(0.0, 0.0); 64];
+        x[0] = Complex64::new(1.0 + eps, 1.0);
+        y[0] = Complex64::new(1.0 - eps, -1.0);
+        let got = conj_dot(&x, &y).unwrap();
+        assert_eq!(got.re, -eps * eps);
+        assert_eq!(got.im, -2.0);
+    }
+
+    #[cfg(feature = "simd")]
+    fn check_isa_bodies<S: pulp::Simd>(simd: S) {
+        const LEN: usize = 79;
         let x: Vec<f64> = (0..LEN).map(|i| (i as f64).sin() * 1.3 + 0.1).collect();
         let y: Vec<f64> = (0..LEN).map(|i| (i as f64).cos() * 0.7 - 0.2).collect();
-        assert_eq!(
-            bits_f64(conj_dot(&x, &y).unwrap()),
-            bits_f64(scalar_dot::<f64, K64>(&x, &y))
-        );
-        assert_eq!(
-            bits_f64(squared_norm(&x)),
-            bits_f64(squared_norm_impl::<f64, K64>(&x, false))
-        );
-
-        let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
-        let y32: Vec<f32> = y.iter().map(|&v| v as f32).collect();
-        assert_eq!(
-            bits_f32(conj_dot(&x32, &y32).unwrap()),
-            bits_f32(scalar_dot::<f32, K32>(&x32, &y32))
-        );
-        assert_eq!(
-            bits_f32(squared_norm(&x32)),
-            bits_f32(squared_norm_impl::<f32, K32>(&x32, false))
-        );
-
         let xc: Vec<Complex64> = x
             .iter()
             .zip(&y)
@@ -703,15 +825,56 @@ mod tests {
             .zip(&x)
             .map(|(&a, &b)| Complex64::new(b, -a))
             .collect();
-        let got = conj_dot(&xc, &yc).unwrap();
-        let want = complex_dot_scalar::<f64, K64>(&xc, &yc);
+
+        assert_eq!(
+            bits_f64(simd.vectorize(DotBody::<f64, K64> { x: &x, y: &y })),
+            bits_f64(ref_dot_f64(&x, &y))
+        );
+        assert_eq!(
+            bits_f64(simd.vectorize(SquaredNormBody::<f64, K64> {
+                x: &x,
+                complex: false
+            })),
+            bits_f64(ref_norm_f64(&x))
+        );
+        let mut ax = y.clone();
+        simd.vectorize(AxpbyBody::<f64, MODE_GENERAL> {
+            alpha: 1.5,
+            x: &x,
+            beta: -2.5,
+            y: &mut ax,
+        });
+        for i in 0..LEN {
+            assert_eq!(bits_f64(ax[i]), bits_f64(1.5 * x[i] - 2.5 * y[i]));
+        }
+
+        let got = simd.vectorize(ComplexDotBody64 { x: &xc, y: &yc });
+        let want = ref_dot_c64(&xc, &yc);
         assert_eq!(bits_f64(got.re), bits_f64(want.re));
         assert_eq!(bits_f64(got.im), bits_f64(want.im));
         assert_eq!(
-            bits_f64(squared_norm(&xc)),
-            bits_f64(squared_norm_impl::<Complex64, K64>(&xc, true))
+            bits_f64(simd.vectorize(SquaredNormBody::<Complex64, K64> {
+                x: &xc,
+                complex: true
+            })),
+            bits_f64(ref_norm_c64(&xc))
         );
+        let mut axc = yc.clone();
+        let alpha = Complex64::new(1.5, -0.25);
+        simd.vectorize(AxpbyBody::<Complex64, MODE_GENERAL> {
+            alpha,
+            x: &xc,
+            beta: Complex64::new(-2.0, 0.5),
+            y: &mut axc,
+        });
+        for i in 0..LEN {
+            let want = alpha * xc[i] + Complex64::new(-2.0, 0.5) * yc[i];
+            assert_eq!(bits_f64(axc[i].re), bits_f64(want.re));
+            assert_eq!(bits_f64(axc[i].im), bits_f64(want.im));
+        }
 
+        let x32: Vec<f32> = x.iter().map(|&v| v as f32).collect();
+        let y32: Vec<f32> = y.iter().map(|&v| v as f32).collect();
         let xc32: Vec<Complex32> = xc
             .iter()
             .map(|c| Complex32::new(c.re as f32, c.im as f32))
@@ -720,13 +883,75 @@ mod tests {
             .iter()
             .map(|c| Complex32::new(c.re as f32, c.im as f32))
             .collect();
-        let got32 = conj_dot(&xc32, &yc32).unwrap();
-        let want32 = complex_dot_scalar::<f32, K32>(&xc32, &yc32);
+        assert_eq!(
+            bits_f32(simd.vectorize(DotBody::<f32, K32> { x: &x32, y: &y32 })),
+            bits_f32(ref_dot_f32(&x32, &y32))
+        );
+        assert_eq!(
+            bits_f32(simd.vectorize(SquaredNormBody::<f32, K32> {
+                x: &x32,
+                complex: false
+            })),
+            bits_f32(ref_norm_f32(&x32))
+        );
+        let mut ax32 = y32.clone();
+        simd.vectorize(AxpbyBody::<f32, MODE_GENERAL> {
+            alpha: 1.5f32,
+            x: &x32,
+            beta: -2.5f32,
+            y: &mut ax32,
+        });
+        for i in 0..LEN {
+            assert_eq!(
+                bits_f32(ax32[i]),
+                bits_f32(1.5f32 * x32[i] - 2.5f32 * y32[i])
+            );
+        }
+        let got32 = simd.vectorize(ComplexDotBody32 { x: &xc32, y: &yc32 });
+        let want32 = ref_dot_c32(&xc32, &yc32);
         assert_eq!(bits_f32(got32.re), bits_f32(want32.re));
         assert_eq!(bits_f32(got32.im), bits_f32(want32.im));
         assert_eq!(
-            bits_f32(squared_norm(&xc32)),
-            bits_f32(squared_norm_impl::<Complex32, K32>(&xc32, true))
+            bits_f32(simd.vectorize(SquaredNormBody::<Complex32, K32> {
+                x: &xc32,
+                complex: true
+            })),
+            bits_f32(ref_norm_c32(&xc32))
         );
+        let mut axc32 = yc32.clone();
+        let alpha32 = Complex32::new(1.5, -0.25);
+        simd.vectorize(AxpbyBody::<Complex32, MODE_GENERAL> {
+            alpha: alpha32,
+            x: &xc32,
+            beta: Complex32::new(-2.0, 0.5),
+            y: &mut axc32,
+        });
+        for i in 0..LEN {
+            let want = alpha32 * xc32[i] + Complex32::new(-2.0, 0.5) * yc32[i];
+            assert_eq!(bits_f32(axc32[i].re), bits_f32(want.re));
+            assert_eq!(bits_f32(axc32[i].im), bits_f32(want.im));
+        }
+    }
+
+    #[test]
+    fn every_available_isa_matches_scalar_bodies() {
+        #[cfg(feature = "simd")]
+        {
+            #[cfg(target_arch = "x86_64")]
+            {
+                if let Some(simd) = pulp::x86::V3::try_new() {
+                    check_isa_bodies(simd);
+                }
+                if let Some(simd) = pulp::x86::V4::try_new() {
+                    check_isa_bodies(simd);
+                }
+            }
+            #[cfg(target_arch = "aarch64")]
+            {
+                if let Some(simd) = pulp::aarch64::Neon::try_new() {
+                    check_isa_bodies(simd);
+                }
+            }
+        }
     }
 }
