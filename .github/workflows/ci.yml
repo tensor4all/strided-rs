@@ -322,7 +322,6 @@ jobs:
       CONSUMER_REPO: ${{ github.repository }}
       CONSUMER_SHA: ${{ github.sha }}
       CHECKER_SHA: 3058450480866f47f21574bb9eb06527a482f2eb
-      REPORT_DIR: ${{ runner.temp }}/single-version-report
     steps:
       - uses: actions/checkout@v4
         id: consumer_checkout
@@ -340,7 +339,10 @@ jobs:
 
       - name: Install Rust toolchain
         id: rust
-        if: ${{ !cancelled() && steps.consumer_checkout.outcome == 'success' }}
+        if: >-
+          !cancelled() &&
+          steps.consumer_checkout.outcome == 'success' &&
+          steps.meta_checkout.outcome == 'success'
         uses: dtolnay/rust-toolchain@stable
 
       - name: Run offline single-version check (reporting)
@@ -350,6 +352,8 @@ jobs:
           steps.consumer_checkout.outcome == 'success' &&
           steps.meta_checkout.outcome == 'success' &&
           steps.rust.outcome == 'success'
+        env:
+          REPORT_DIR: ${{ runner.temp }}/single-version-report
         run: |
           set -u
           mkdir -p "${REPORT_DIR}"
