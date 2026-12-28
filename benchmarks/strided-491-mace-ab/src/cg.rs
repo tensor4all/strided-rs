@@ -894,10 +894,8 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         let narrow_len = u32::try_from(narrow_width).map_err(|error| format!("{error}"))?;
         let wide_len = u32::try_from(segments.len() - narrow_width)
             .map_err(|error| format!("{error}"))?;
-        fused_segments.extend_from_slice(&segments[..narrow_width]);
-        fused_coeffs.extend_from_slice(&coeffs[..narrow_width]);
-        fused_segments.extend_from_slice(&segments[narrow_width..]);
-        fused_coeffs.extend_from_slice(&coeffs[narrow_width..]);
+        fused_segments.extend(segments);
+        fused_coeffs.extend(coeffs);
         fused_ops.push(Operation {
             buffers: narrow_buffers,
             path_start: start,

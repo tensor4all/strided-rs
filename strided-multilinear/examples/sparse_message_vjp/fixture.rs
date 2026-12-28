@@ -502,10 +502,10 @@ fn check_vector(name: &str, actual: &[f64], expected: &[f64]) -> Result<f64, Str
     for (index, (actual, expected)) in actual.iter().zip(expected).enumerate() {
         let absolute = (actual - expected).abs();
         max_abs = max_abs.max(absolute);
-        if absolute / expected.abs().max(1.0) > TOLERANCE {
+        if !absolute.is_finite() || absolute / expected.abs().max(1.0) > TOLERANCE {
             return Err(format!(
                 "{name}[{index}]: executor {actual:e}, reference {expected:e}, \
-                 error {absolute:e} exceeds tolerance {TOLERANCE:e}"
+                 error {absolute:e} exceeds tolerance {TOLERANCE:e} or is not finite"
             ));
         }
     }
@@ -558,7 +558,10 @@ fn check_directional_finite_difference(
     let value_minus = dot(&h_minus, &inputs.cotangent);
     let finite_difference = (value_plus - value_minus) / (2.0 * epsilon);
     let error = (finite_difference - analytic).abs();
-    if error > FINITE_DIFFERENCE_TOLERANCE * analytic.abs().max(1.0) {
+    if !error.is_finite()
+        || !finite_difference.is_finite()
+        || error > FINITE_DIFFERENCE_TOLERANCE * analytic.abs().max(1.0)
+    {
         return Err(format!(
             "directional finite difference {finite_difference:e} does not match \
              VJP directional derivative {analytic:e} (error {error:e})"
@@ -735,4 +738,17 @@ pub fn verify() -> Result<Report, String> {
         finite_difference_b,
         sender_edges,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_vector_rejects_non_finite_residuals() {
+        assert!(check_vector("nan actual", &[f64::NAN], &[0.0]).is_err());
+        assert!(check_vector("inf actual", &[f64::INFINITY], &[0.0]).is_err());
+        assert!(check_vector("nan expected", &[0.0], &[f64::NAN]).is_err());
+        assert!(check_vector("finite", &[1.0], &[1.0]).is_ok());
+    }
 }
