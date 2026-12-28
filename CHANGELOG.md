@@ -4,7 +4,16 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
-## Unreleased
+## 0.19.4
+
+Bump all published crates together: the seven `0.19.x` crates move to 0.19.4
+and `strided-multilinear` to 0.1.1, with every internal dependency pinned to
+`=0.19.4` (including `strided-multilinear`'s exact `strided-basic` pin). This
+resolves the published-content identity mismatch of tensor4all/strided-rs#630:
+`strided-basic` and `strided-kernel` 0.19.3 on crates.io contain different
+shipped files than `main`, so the identity gate rejects reusing 0.19.3.
+
+Also ships the changes landed on `main` since 0.19.3:
 
 ### `strided-multilinear`: first publication (0.1.0)
 
