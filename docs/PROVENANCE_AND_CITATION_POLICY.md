@@ -75,7 +75,10 @@ list is best-effort; corrections and additions are welcome.
 | Segmented polynomials for equivariant message passing (per-edge path products, uniform lane axis, segment contraction via run/index modes) | `strided-multilinear` | The [cuEquivariance](https://github.com/NVIDIA/cuEquivariance) descriptor and its `segmented_polynomial` lowering; cite the pinned repository, no accompanying paper is claimed here |
 
 Every published crate declares its component-specific lineage in its packaged
-`NOTICE`. Crates containing ported or license-derived code also package the
+`NOTICE`. `strided-multilinear`'s NOTICE records NVIDIA cuEquivariance
+(Apache-2.0, commit `9ed8c761`) as the origin of the execution contract and the
+generated fixtures; no source code is ported, so it ships no
+`THIRD-PARTY-LICENSES`. Crates containing ported or license-derived code also package the
 applicable complete upstream license text in `THIRD-PARTY-LICENSES`:
 `strided-traits`, `strided-basic`, `strided-kernel`, and `strided-fused` carry Strided.jl's MIT notice,
 `strided-view` carries StridedViews.jl's MIT notice, and `strided-perm` carries

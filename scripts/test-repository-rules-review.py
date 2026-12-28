@@ -59,6 +59,7 @@ MAINTAINED_CRATES = (
     "strided-view",
     "strided-perm",
     "strided-basic",
+    "strided-multilinear",
     "strided-fused",
     "strided-nn",
     "strided-kernel",

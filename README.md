@@ -16,6 +16,7 @@ crates.io.
 - [`strided-view`](strided-view/README.md): core dynamic-rank strided view/array types and metadata ops
 - [`strided-perm`](strided-perm/README.md): cache-efficient tensor permutation / transpose
 - [`strided-basic`](strided-basic/README.md): shared typed primitives and copy/concatenation/reduction execution
+- [`strided-multilinear`](strided-multilinear/README.md): sparse-multilinear-form executor (cuEquivariance-style segmented polynomials)
 - [`strided-kernel`](strided-kernel/README.md): concrete ordinary arithmetic/indexing dispatch and typed APIs
 - [`strided-fused`](strided-fused/README.md): runtime-DAG fused execution
 - [`strided-nn`](strided-nn/README.md): fused neural-network kernels (axis-0 softmax)
@@ -69,6 +70,7 @@ See each sub-crate README for usage examples:
 - [`strided-view`](strided-view/README.md) — types, view operations
 - [`strided-perm`](strided-perm/README.md) — permutation and transpose kernels
 - [`strided-basic`](strided-basic/README.md) — shared primitives and lightweight execution
+- [`strided-multilinear`](strided-multilinear/README.md) — sparse multilinear forms (cuEquivariance-style segmented polynomials)
 - [`strided-kernel`](strided-kernel/README.md) — ordinary erased dispatch and typed APIs
 - [`strided-fused`](strided-fused/README.md) — runtime-DAG fusion
 - [`strided-nn`](strided-nn/README.md) — fused softmax over contiguous axis-0 slices

@@ -76,5 +76,5 @@ that a layout marker cannot make an unchecked call safe.
 
 New packages require explicit maintainer release handling. No package is
 published by this change. Normal dependency order is traits, view, permutation,
-basic, then ordinary/fused, followed by their frontend dependents; the full
-publication graph must be checked at release time.
+basic, then strided-multilinear and ordinary/fused, followed by their frontend
+dependents; the full publication graph must be checked at release time.
