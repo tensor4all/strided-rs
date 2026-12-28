@@ -10,10 +10,6 @@ documentation = "https://docs.rs/strided-multilinear"
 description = "Executor for cuEquivariance-style segmented polynomials (sparse multilinear forms): fused sparse gather/segment/accumulate over strided CPU buffers."
 keywords = ["tensor", "strided", "kernels", "sparse"]
 categories = ["science", "mathematics", "algorithms"]
-# The first increment of tensor4all/strided-rs#479. Publication is a maintainer
-# release decision (`docs/design/cpu-kernel-boundaries.md`, "Verification and
-# publication"); `cargo package` is still checked by hand.
-publish = false
 
 [dependencies]
 # The executor fans out through strided-basic's budgeted primitive and reuses

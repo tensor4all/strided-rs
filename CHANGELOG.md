@@ -1,10 +1,23 @@
 # Changelog
 
 Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
-`strided-kernel`, `strided-fused`, `strided-nn`. Per-release worklogs live in
-`docs/worklogs/`.
+`strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
+Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
+
+### `strided-multilinear`: first publication (0.1.0)
+
+`strided-multilinear` is now publishable: the `publish = false` gate and its
+comment are removed and the version stays 0.1.0. The package carries
+`LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE`; the notice names NVIDIA
+cuEquivariance (Apache-2.0, commit `9ed8c761`) as the origin of the `uniform_1d`
+execution contract and the generated test fixtures. No cuEquivariance source
+code, including its Python frontend, is ported. The crate keeps the exact
+`strided-basic = "=0.19.3"` pin because it uses the
+`strided_basic::execution` kernel-extension interface. Every strided release
+that raises `strided-basic` also releases `strided-multilinear` with the new
+pin.
 
 ### `strided-basic`: contiguous-slice SIMD `axpby`, conjugate dot and squared norm (strided-rs#514)
 

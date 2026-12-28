@@ -1,0 +1,12 @@
+strided-multilinear
+
+This crate implements the execution contract of NVIDIA cuEquivariance
+(Apache-2.0, commit 9ed8c7613a79861415071027249cc458e423be30):
+https://github.com/NVIDIA/cuEquivariance
+The lowered descriptor shape and the reference semantics follow
+cuEquivariance's `uniform_1d` lowering and `naive` method. The generated test
+fixtures under `tests/fixtures/` were produced by running the pinned upstream;
+no source code from cuEquivariance, including its Python frontend, is copied
+into this crate.
+
+This crate is licensed under the terms in `LICENSE-APACHE` and `LICENSE-MIT`.
