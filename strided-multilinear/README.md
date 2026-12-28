@@ -25,6 +25,16 @@ That is the message-passing inner loop of an equivariant GNN,
 materialising the per-edge products (an edge × segments × u buffer would be
 hundreds of MiB at production sizes).
 
+## Installation
+
+```toml
+[dependencies]
+strided-multilinear = "0.1"
+```
+
+The API reference is at <https://docs.rs/strided-multilinear> and the package
+page at <https://crates.io/crates/strided-multilinear>.
+
 ## What the plan guarantees
 
 - **Deterministic.** An output element is a sum whose association is fixed by the
