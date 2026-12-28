@@ -558,15 +558,6 @@ pub fn permute_to_major<T: Scalar>(
     out
 }
 
-fn leak_segments(paths: &[[u32; 4]]) -> Vec<&'static [u32]> {
-    // `compile` copies what it needs; these leak only for the process lifetime
-    // of a benchmark binary with a handful of plans.
-    paths
-        .iter()
-        .map(|segments| &*Box::leak(segments.to_vec().into_boxed_slice()))
-        .collect()
-}
-
 /// Build the five plans for one topology.
 /// The descriptor alone, for tests that pin the published counters.
 pub fn layer1_descriptor_for_test() -> Layer1Descriptor {
@@ -615,8 +606,7 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
     // ---- forward -----------------------------------------------------------
     let (fwd_segments, fwd_coeffs) = build_paths(&desc, Kind::Forward);
     let fwd_split = count_width_one(&desc);
-    let fwd_segs = leak_segments(&fwd_segments);
-    let fwd_paths = mk_paths(&fwd_segs, &fwd_coeffs);
+    let fwd_paths = mk_paths(&fwd_segments, &fwd_coeffs);
     let fwd_ops = [
         Operation {
             buffers: &[0, 2, 3, 4],
@@ -674,11 +664,13 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         }],
     ))
     .map_err(|error| format!("fwd compile: {error}"))?;
+    drop(fwd_paths);
+    drop(fwd_segments);
+    drop(fwd_coeffs);
 
     // ---- VJP wrt in1 -------------------------------------------------------
     let (vx_segments, vx_coeffs) = build_paths(&desc, Kind::VjpX);
-    let vx_segs = leak_segments(&vx_segments);
-    let vx_paths = mk_paths(&vx_segs, &vx_coeffs);
+    let vx_paths = mk_paths(&vx_segments, &vx_coeffs);
     let vx_split = count_width_one(&desc);
     let vx_ops = [
         Operation {
@@ -739,11 +731,13 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         ],
     ))
     .map_err(|error| format!("vjp-x compile: {error}"))?;
+    drop(vx_paths);
+    drop(vx_segments);
+    drop(vx_coeffs);
 
     // ---- VJP wrt the per-edge CG weights -----------------------------------
     let (vw_segments, vw_coeffs) = build_paths(&desc, Kind::VjpW);
-    let vw_segs = leak_segments(&vw_segments);
-    let vw_paths = mk_paths(&vw_segs, &vw_coeffs);
+    let vw_paths = mk_paths(&vw_segments, &vw_coeffs);
     let vw_split = count_width_one(&desc);
     let vw_ops = [
         Operation {
@@ -802,6 +796,9 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         }],
     ))
     .map_err(|error| format!("vjp-w compile: {error}"))?;
+    drop(vw_paths);
+    drop(vw_segments);
+    drop(vw_coeffs);
 
     // ---- VJP wrt the spherical harmonics (a lane reduction, u = 128) -------
     // Same reduction as the `u = 1` form -- 86 CG paths times 128 features, summed
@@ -812,10 +809,8 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
     // by the executor and `x0e`, `tp_weights`, `bar_scatter_major` are contiguous.
     let (vy_narrow, vy_narrow_coeffs) = build_paths(&desc, Kind::VjpY);
     let vy_split = count_width_one(&desc);
-    let vy_narrow_segs = leak_segments(&vy_narrow[..vy_split]);
-    let vy_wide_segs = leak_segments(&vy_narrow[vy_split..]);
-    let vy_paths = mk_paths(&vy_narrow_segs, &vy_narrow_coeffs[..vy_split]);
-    let vy_wide_paths = mk_paths(&vy_wide_segs, &vy_narrow_coeffs[vy_split..]);
+    let vy_paths = mk_paths(&vy_narrow[..vy_split], &vy_narrow_coeffs[..vy_split]);
+    let vy_wide_paths = mk_paths(&vy_narrow[vy_split..], &vy_narrow_coeffs[vy_split..]);
     let narrow_len = vy_paths.len() as u32;
     let vy_ops = [
         Operation {
@@ -876,6 +871,9 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         }],
     ))
     .map_err(|error| format!("vjp-y compile: {error}"))?;
+    drop(vy_path_list);
+    drop(vy_narrow);
+    drop(vy_narrow_coeffs);
 
     // ---- the fused VJP: the same six operations in one plan -----------------
     // `bar_x`'s two outputs scatter into the same source runs, so they share one
@@ -883,7 +881,8 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
     // gradient order and every output's summation order are the split plans'
     // (the fidelity test compares the two bit for bit).
     let narrow_width = count_width_one(&desc);
-    let mut fused_path_list: Vec<Path<'static>> = Vec::new();
+    let mut fused_segments: Vec<[u32; 4]> = Vec::new();
+    let mut fused_coeffs: Vec<f64> = Vec::new();
     let mut fused_ops: Vec<Operation<'_>> = Vec::new();
     for (kind, narrow_buffers, wide_buffers) in [
         (Kind::VjpX, &[2u32, 3, 4, 5][..], &[2u32, 3, 4, 6][..]),
@@ -891,14 +890,14 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         (Kind::VjpY, &[0, 3, 4, 8][..], &[1, 3, 4, 8][..]),
     ] {
         let (segments, coeffs) = build_paths(&desc, kind);
-        let narrow = mk_paths(&leak_segments(&segments[..narrow_width]), &coeffs[..narrow_width]);
-        let wide = mk_paths(&leak_segments(&segments[narrow_width..]), &coeffs[narrow_width..]);
-        let start = u32::try_from(fused_path_list.len()).map_err(|error| format!("{error}"))?;
-        let narrow_len = u32::try_from(narrow.len()).map_err(|error| format!("{error}"))?;
-        fused_path_list.extend(narrow);
-        fused_path_list.extend(wide);
-        let wide_len = u32::try_from(fused_path_list.len()).map_err(|error| format!("{error}"))?
-            - (start + narrow_len);
+        let start = u32::try_from(fused_segments.len()).map_err(|error| format!("{error}"))?;
+        let narrow_len = u32::try_from(narrow_width).map_err(|error| format!("{error}"))?;
+        let wide_len = u32::try_from(segments.len() - narrow_width)
+            .map_err(|error| format!("{error}"))?;
+        fused_segments.extend_from_slice(&segments[..narrow_width]);
+        fused_coeffs.extend_from_slice(&coeffs[..narrow_width]);
+        fused_segments.extend_from_slice(&segments[narrow_width..]);
+        fused_coeffs.extend_from_slice(&coeffs[narrow_width..]);
         fused_ops.push(Operation {
             buffers: narrow_buffers,
             path_start: start,
@@ -910,6 +909,7 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
             num_paths: wide_len,
         });
     }
+    let fused_path_list = mk_paths(&fused_segments, &fused_coeffs);
     let fused_indexes = [
         &[IndexMode::Gather(&senders)][..],
         &[IndexMode::Gather(&senders)][..],
@@ -971,6 +971,9 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
         ],
     ))
     .map_err(|error| format!("vjp fused compile: {error}"))?;
+    drop(fused_path_list);
+    drop(fused_segments);
+    drop(fused_coeffs);
 
     let features = 8usize;
     Ok(Cg {
@@ -997,12 +1000,12 @@ pub fn build_with_capacity<T: Scalar>(topo: &Topology, max_edges: usize) -> Resu
     })
 }
 
-fn mk_paths(segments: &[&'static [u32]], coeffs: &[f64]) -> Vec<Path<'static>> {
+fn mk_paths<'a>(segments: &'a [[u32; 4]], coeffs: &[f64]) -> Vec<Path<'a>> {
     segments
         .iter()
         .zip(coeffs)
-        .map(|(&segments, &coefficient)| Path {
-            segments,
+        .map(|(segments, &coefficient)| Path {
+            segments: segments.as_slice(),
             coefficient,
         })
         .collect()

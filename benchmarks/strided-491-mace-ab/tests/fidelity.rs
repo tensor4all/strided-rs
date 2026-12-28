@@ -457,6 +457,89 @@ fn the_fused_vjp_matches_the_split_plans_f32() {
     check_fused_vjp::<f32>();
 }
 
+/// strided-rs#625: every plan is compiled from segment path storage owned by
+/// `build_with_capacity`, which drops before the call returns. Build and destroy
+/// the plans repeatedly with different graphs and scratch capacities, and execute
+/// each set afterwards against llmlip's forward and all three split gradients.
+fn check_plan_lifetimes<T: Scalar>() {
+    let tolerance = tolerance::<T>();
+    for (index, repeats) in [[2, 1, 1], [1, 2, 2], [2, 2, 1]].iter().enumerate() {
+        let topology = mace_ab::topo::diamond_si(*repeats, 6.0).expect("topology");
+        let edges = topology.num_edges();
+        for capacity in [edges, edges + 32] {
+            let cg: Cg<T> = cg::build_with_capacity(&topology, capacity).expect("plans");
+            let buffers = mace_ab::buffers(&cg, 41 + index as u64);
+
+            let mut strided =
+                vec![T::from_f64(0.0); cg.num_nodes * cg.out_m_total() * cg.feature_dim()];
+            let exec = mace_ab::exec_for(1, None);
+            cg.strided_forward(&buffers, &mut strided, exec)
+                .expect("fwd");
+            let (path, llmlip) = cg.llmlip_forward(&buffers).expect("llmlip fwd");
+            assert_eq!(path, "layer1-fast");
+            let (max_abs, _) = mace_ab::compare_forward(&cg, &llmlip, &strided);
+            assert!(
+                max_abs / scale(&llmlip) < tolerance,
+                "{} topology {index} capacity {capacity} fwd max_abs {max_abs:e} on scale {:e}",
+                identity::<T>(),
+                scale(&llmlip)
+            );
+
+            let (path, (bar_x, bar_y, bar_w)) = cg.llmlip_vjp(&buffers).expect("llmlip vjp");
+            assert_eq!(path, "layer1-fast");
+
+            let mut grad_x = vec![T::from_f64(0.0); cg.num_nodes * (128 + 3 * cg.feature_dim())];
+            let exec = mace_ab::exec_for(1, None);
+            cg.strided_vjp_x(&buffers, &mut grad_x, exec)
+                .expect("vjp-x");
+            let (narrow, wide) = grad_x.split_at(cg.num_nodes * cg.feature_dim());
+            let (abs_x, _) = mace_ab::compare_grad_x(&cg, &bar_x, narrow, wide);
+            assert!(
+                abs_x / scale(&bar_x) < tolerance,
+                "{} topology {index} capacity {capacity} bar_x max_abs {abs_x:e} on scale {:e}",
+                identity::<T>(),
+                scale(&bar_x)
+            );
+
+            let mut grad_w = vec![T::from_f64(0.0); cg.num_edges * 10 * cg.feature_dim()];
+            let exec = mace_ab::exec_for(1, None);
+            cg.strided_vjp_w(&buffers, &mut grad_w, exec)
+                .expect("vjp-w");
+            let (abs_w, _) = mace_ab::compare_same_order(&bar_w, &grad_w);
+            assert!(
+                abs_w / scale(&bar_w) < tolerance,
+                "{} topology {index} capacity {capacity} bar_w max_abs {abs_w:e} on scale {:e}",
+                identity::<T>(),
+                scale(&bar_w)
+            );
+
+            let mut grad_y = vec![T::from_f64(0.0); cg.num_edges * 16];
+            let exec = mace_ab::exec_for(1, None);
+            cg.strided_vjp_y(&buffers, &mut grad_y, exec)
+                .expect("vjp-y");
+            let (abs_y, _) = mace_ab::compare_same_order(&bar_y, &grad_y);
+            assert!(
+                abs_y / scale(&bar_y) < tolerance,
+                "{} topology {index} capacity {capacity} bar_y max_abs {abs_y:e} on scale {:e}",
+                identity::<T>(),
+                scale(&bar_y)
+            );
+
+            drop(cg);
+        }
+    }
+}
+
+#[test]
+fn plans_outlive_repeated_construction_and_destruction_f64() {
+    check_plan_lifetimes::<f64>();
+}
+
+#[test]
+fn plans_outlive_repeated_construction_and_destruction_f32() {
+    check_plan_lifetimes::<f32>();
+}
+
 /// strided-rs#544 on the layer-1 plans: swap the graph under the five compiled
 /// plans with `retopologize`, and every output (forward and the one-pass VJP, 1T
 /// and 4T) is bit-identical to the same call on a `Cg` built fresh for that graph.
