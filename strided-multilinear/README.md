@@ -124,6 +124,28 @@ assert_eq!(outputs[0].data()[1 * segments * u + 2], 24.0);
 `execute_into` zeroes each destination block and accumulates ([`D2`]); every
 output can also be seeded by the caller and updated with `execute_acc`.
 
+## Sparse message and explicit fused VJP example
+
+A runnable, standalone example over public APIs is in
+`examples/sparse_message_vjp/`:
+
+```sh
+cargo run -p strided-multilinear --example sparse_message_vjp
+```
+
+It computes `h[recv] += c · x[src] · Y[edge] · W[edge]` over four segment paths
+with a graph that has repeated senders and receivers, then builds one explicit
+fused VJP plan for `x`, `Y` and `W` from a fixed output cotangent. `grad_x`
+scatters into source runs (so the contributions of edges sharing a sender sum at
+that sender), while `grad_Y` and `grad_W` stay batched per edge. Every output and
+gradient is checked against an independent scalar reference, a directional
+finite difference checks the scalar product with the cotangent, and a second
+edge ordering runs through the same plans and scratch buffers with the topology
+refreshed in place. The deterministic inputs, reference, expected results and
+tolerances live in `examples/sparse_message_vjp/fixture.rs` for reuse by another
+implementation; `tests/sparse_message_vjp.rs` runs the same checks under
+`cargo test`.
+
 ## Topologies
 
 A scattered output names a `TopologySlot` in the descriptor
