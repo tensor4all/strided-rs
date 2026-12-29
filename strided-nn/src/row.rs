@@ -59,10 +59,10 @@
 //!   one thread. The budget changes how many units run at once, never what a unit sums, so
 //!   results are bitwise identical at every thread count, and the reductions do not depend
 //!   on the SIMD level either.
-//! - **SIMD level.** The `f32` `SoftmaxRow` loops of a task run inside one `pulp` dispatch, so
-//!   a baseline build uses AVX2 or AVX-512 where the host has them. The level changes the speed
-//!   only: the loops are auto-vectorized, which keeps the order of every floating-point
-//!   operation.
+//! - **SIMD level.** The `SoftmaxRow` loops of a task (`f32` and `f64`) run inside one `pulp`
+//!   dispatch, so a baseline build uses AVX2 or AVX-512 where the host has them. The level
+//!   changes the speed only: the loops are auto-vectorized, which keeps the order of every
+//!   floating-point operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
 //!   reduction over `inner`) into caller scratch, combined in ascending chunk order.
 //!
@@ -439,10 +439,106 @@ pub(crate) fn fill<T: Copy>(slots: &mut [MaybeUninit<T>], value: T) -> &mut [T] 
 /// NaN-propagating maximum: `NaN` if either argument is `NaN`.
 #[inline(always)]
 pub(crate) fn nan_max<T: crate::real::Real>(a: T, b: T) -> T {
-    if a > b || a.is_nan() {
+    if (a > b) | a.is_nan() {
         a
     } else {
         b
+    }
+}
+
+/// Concrete mask run bound by [`with_keep`] so inner loops see one layout without per-element
+/// enum dispatch, and `Bytes` can zip directly without per-element bounds checks.
+pub(crate) trait MaskRun<'a>: Copy {
+    fn keep(self, k: usize) -> bool;
+    fn sub(self, lo: usize, len: usize) -> Self;
+    #[inline(always)]
+    fn bytes(self) -> Option<&'a [u8]> {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeepAll;
+impl<'a> MaskRun<'a> for KeepAll {
+    #[inline(always)]
+    fn keep(self, _: usize) -> bool {
+        true
+    }
+    #[inline(always)]
+    fn sub(self, _: usize, _: usize) -> Self {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeepBytes<'a>(pub(crate) &'a [u8]);
+impl<'a> MaskRun<'a> for KeepBytes<'a> {
+    #[inline(always)]
+    fn keep(self, k: usize) -> bool {
+        self.0[k] != 0
+    }
+    #[inline(always)]
+    fn sub(self, lo: usize, len: usize) -> Self {
+        Self(&self.0[lo..lo + len])
+    }
+    #[inline(always)]
+    fn bytes(self) -> Option<&'a [u8]> {
+        Some(self.0)
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeepSplat(pub(crate) bool);
+impl<'a> MaskRun<'a> for KeepSplat {
+    #[inline(always)]
+    fn keep(self, _: usize) -> bool {
+        self.0
+    }
+    #[inline(always)]
+    fn sub(self, _: usize, _: usize) -> Self {
+        self
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeepStrided<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) base: usize,
+    pub(crate) stride: usize,
+}
+impl<'a> MaskRun<'a> for KeepStrided<'a> {
+    #[inline(always)]
+    fn keep(self, k: usize) -> bool {
+        self.data[self.base + k * self.stride] != 0
+    }
+    #[inline(always)]
+    fn sub(self, lo: usize, _: usize) -> Self {
+        Self {
+            data: self.data,
+            base: self.base + lo * self.stride,
+            stride: self.stride,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct KeepTable<'a> {
+    pub(crate) data: &'a [u8],
+    pub(crate) table: &'a [usize],
+    pub(crate) add: usize,
+}
+impl<'a> MaskRun<'a> for KeepTable<'a> {
+    #[inline(always)]
+    fn keep(self, k: usize) -> bool {
+        self.data[self.table[k] + self.add] != 0
+    }
+    #[inline(always)]
+    fn sub(self, lo: usize, len: usize) -> Self {
+        Self {
+            data: self.data,
+            table: &self.table[lo..lo + len],
+            add: self.add,
+        }
     }
 }
 
@@ -470,29 +566,29 @@ pub(crate) enum Seg<'a> {
     },
 }
 
-/// Bind `$keep` to the `keep(k)` closure of `$seg` and evaluate `$body` with it; the body is
-/// instantiated once per layout case so each inner loop sees a concrete closure.
+/// Bind `$keep` to the [`MaskRun`] of `$seg` and evaluate `$body` with it; the body is
+/// instantiated once per layout case so each inner loop sees a concrete mask type.
 macro_rules! with_keep {
     ($seg:expr, |$keep:ident| $body:expr) => {
         match $seg {
             $crate::row::Seg::All => {
-                let $keep = |_: usize| true;
+                let $keep = $crate::row::KeepAll;
                 $body
             }
             $crate::row::Seg::Bytes(bytes) => {
-                let $keep = |k: usize| bytes[k] != 0;
+                let $keep = $crate::row::KeepBytes(bytes);
                 $body
             }
             $crate::row::Seg::Splat(v) => {
-                let $keep = |_: usize| v;
+                let $keep = $crate::row::KeepSplat(v);
                 $body
             }
             $crate::row::Seg::Strided { data, base, stride } => {
-                let $keep = |k: usize| data[base + k * stride] != 0;
+                let $keep = $crate::row::KeepStrided { data, base, stride };
                 $body
             }
             $crate::row::Seg::Table { data, table, add } => {
-                let $keep = |k: usize| data[table[k] + add] != 0;
+                let $keep = $crate::row::KeepTable { data, table, add };
                 $body
             }
         }

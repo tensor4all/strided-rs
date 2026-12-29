@@ -4,6 +4,17 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-nn`: run-time SIMD dispatch for `f64` `SoftmaxRow` loops (strided-rs#632)
+
+- Extends per-task `pulp` runtime SIMD dispatch in `strided_nn::row` (`softmax_row_forward` and
+  `softmax_row_vjp`, plain/log and unmasked/masked, contiguous and tiled) from `f32` to `f64`, so
+  baseline builds reach AVX2 and AVX-512 on `f64` rows as well.
+- Contiguous byte masks (`Seg::Bytes`) now zip directly with chunked/element loops without
+  per-element bounds checks, and `nan_max` uses a branchless bitwise OR; all reduction orders and
+  numerical results remain identical. `NormRow` stays undispatched.
+
 ## 0.19.4
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.4

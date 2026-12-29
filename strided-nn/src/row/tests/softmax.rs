@@ -435,6 +435,39 @@ fn exact_wide_row_maximum() {
     assert!(fwd1(PLAIN, s, &x, None).iter().all(|v| v.is_nan()));
 }
 
+/// Dense byte-masked `row_max` across full 32-element chunks and the tail: masked-out `NaN`s
+/// are ignored, kept maxima give exact `1 / 2`, and a kept `NaN` in either a full chunk or the
+/// tail propagates `NaN`.
+#[test]
+fn exact_wide_row_maximum_masked_bytes() {
+    let s = shape(1, 70, 1);
+    let mut x = vec![f64::NEG_INFINITY; 70];
+    (x[17], x[40], x[65], x[69]) = (f64::NAN, 5.0, f64::NAN, 5.0);
+    let mut mask_data = vec![1u8; 70];
+    (mask_data[17], mask_data[65]) = (0, 0);
+    let m = MaskRef {
+        data: &mask_data,
+        inner: Map::Linear(0),
+        axis_stride: 1,
+        outer: Map::Linear(70),
+    };
+    let mut want = vec![0.0; 70];
+    (want[40], want[69]) = (0.5, 0.5);
+    assert_eq!(fwd1(PLAIN, s, &x, Some(m)), want);
+
+    let mut x_chunk_nan = x.clone();
+    x_chunk_nan[33] = f64::NAN;
+    assert!(fwd1(PLAIN, s, &x_chunk_nan, Some(m))
+        .iter()
+        .all(|v| v.is_nan()));
+
+    let mut x_tail_nan = x;
+    x_tail_nan[67] = f64::NAN;
+    assert!(fwd1(PLAIN, s, &x_tail_nan, Some(m))
+        .iter()
+        .all(|v| v.is_nan()));
+}
+
 // ----------------------------------------------------------- general values (tolerance)
 
 /// Random rows against the `f64` reference: contiguous short rows, long rows (above
