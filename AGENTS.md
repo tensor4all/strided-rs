@@ -2,16 +2,16 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-Before acting, read the latest shared tensor4all agent rules from the
-[`tensor4all-agent-rules`](https://github.com/tensor4all/tensor4all-agent-rules)
-repository. Start from:
+Before acting, read the latest shared tensor4all agent rules from
+`tensor4all/tensor4all-agent-rules` using:
 
-- `https://github.com/tensor4all/tensor4all-agent-rules/blob/main/rules/index.md`
+```bash
+gh api repos/tensor4all/tensor4all-agent-rules/contents/rules/index.md -H 'Accept: application/vnd.github.raw'
+```
 
-If internet access is unavailable or the remote cannot be resolved, use the
-sibling checkout:
-
-- `../tensor4all-agent-rules/rules/index.md`
+If the command fails, stop and say so. Use the sibling checkout
+`../tensor4all-agent-rules/rules/index.md` only for work without network
+access.
 
 Load only the common, Rust, performance, numerical, docs, or benchmark rule
 files relevant to the task. In particular, `rules/common/provenance.md`
