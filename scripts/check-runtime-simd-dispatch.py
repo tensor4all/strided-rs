@@ -114,6 +114,14 @@ CHECKS = [
         "strided_nn::row::RowTask<strided_nn::row::softmax::softmax_row_vjp<f32>::",
         "vaddpd",
     ),
+    (
+        "strided_nn::row::RowTask<strided_nn::row::softmax::softmax_row_forward<f64>::",
+        "vsubpd",
+    ),
+    (
+        "strided_nn::row::RowTask<strided_nn::row::softmax::softmax_row_vjp<f64>::",
+        "vaddpd",
+    ),
     ("strided_multilinear::simd::RowF64<", "vmulpd"),
     ("strided_multilinear::simd::RowF32<", "vmulps"),
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),

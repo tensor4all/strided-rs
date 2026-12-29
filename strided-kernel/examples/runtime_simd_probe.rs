@@ -5,7 +5,7 @@
 //! `zip_map2_into` sum, the contiguous-slice BLAS-1 kernels (`axpby`,
 //! `conj_dot`, `squared_norm` for all four dtypes), a chunk-replayed fused
 //! chain, the four-input fused `sqrt`/`rsqrt` specialization, both softmax
-//! dtypes and the `f32` softmax row entries. A
+//! dtypes and the `f32`/`f64` softmax row entries. A
 //! baseline release build (no `-C target-cpu`) must hold AVX2 and AVX-512
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
@@ -484,6 +484,7 @@ fn main() {
     }
 
     probe_rows(&logits32);
+    probe_rows_f64(&logits64);
 
     println!("runtime SIMD probe: ok");
 }
@@ -534,5 +535,64 @@ fn probe_rows(like: &[f32]) {
         .unwrap();
         // SAFETY: the VJP wrote every element.
         assert_eq!(unsafe { dx[n - 1].assume_init() }, 0.0);
+    }
+}
+
+/// The `f64` softmax row family (`strided_nn::row`): exercises plain/log and unmasked/masked
+/// forward and VJP on both contiguous and tiled layouts.
+fn probe_rows_f64(like: &[f64]) {
+    use core::mem::MaybeUninit;
+    use strided_nn::row::*;
+
+    let n = like.len();
+    let zeros = vec![0.0f64; n];
+    let ones = vec![1.0f64; n];
+    let mask_bytes = vec![1u8; n];
+    // Contiguous rows, then tiled rows.
+    for (inner, outer) in [(1, 64), (64, 1)] {
+        let shape = AxisShape {
+            inner,
+            axis_len: 64,
+            outer,
+        };
+        let mask = MaskRef {
+            data: &mask_bytes,
+            inner: Map::Linear(1),
+            axis_stride: inner,
+            outer: Map::Linear(inner * shape.axis_len),
+        };
+        for log in [false, true] {
+            let spec = SoftmaxRow { log };
+            for m in [None, Some(mask)] {
+                let mut y = vec![MaybeUninit::<f64>::uninit(); n];
+                let mut scratch = vec![MaybeUninit::uninit(); 4 * n];
+                softmax_row_forward(spec, shape, &zeros, m, &mut y, &mut scratch, Exec::serial())
+                    .unwrap();
+                // SAFETY: the forward wrote every element.
+                let y: Vec<f64> = y.iter().map(|v| unsafe { v.assume_init() }).collect();
+                if !log {
+                    assert_eq!(y[n - 1], 1.0 / 64.0);
+                }
+                let mut dx = vec![MaybeUninit::<f64>::uninit(); n];
+                softmax_row_vjp(
+                    spec,
+                    shape,
+                    &y,
+                    m,
+                    &ones,
+                    &mut dx,
+                    &mut scratch,
+                    Exec::serial(),
+                )
+                .unwrap();
+                // SAFETY: the VJP wrote every element.
+                let last_dx = unsafe { dx[n - 1].assume_init() };
+                if log {
+                    assert!(last_dx.abs() < 1e-14);
+                } else {
+                    assert_eq!(last_dx, 0.0);
+                }
+            }
+        }
     }
 }

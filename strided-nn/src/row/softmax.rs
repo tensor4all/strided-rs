@@ -305,7 +305,7 @@ pub fn softmax_row_forward<T: RowFloat>(
         per,
         scratch.len(),
         exec,
-        T::ROW_DISPATCH,
+        true,
         #[inline(always)]
         |task, u0, u1| {
             // SAFETY: `run_units` hands out `task < scratch.len() / per` with disjoint regions,
@@ -611,7 +611,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
         per,
         scratch.len(),
         exec,
-        T::ROW_DISPATCH,
+        true,
         #[inline(always)]
         |task, u0, u1| {
             // SAFETY: as in the forward.
