@@ -54,13 +54,13 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
   association in the scalar path (`mul_add`) as pulp's complex SIMD intrinsics;
   pulp's wasm SIMD has no fused multiply-add, so complex dot stays on the scalar
   path there.
-- `strided_nn::row`'s `SoftmaxRow` dispatches once per task for `f32`, in the fan-out helper
-  (tensor4all/strided-rs#607). The task closures and their element-loop helpers are
-  `#[inline(always)]`. The reductions walk fixed-size slice chunks (`as_chunks`), not an indexing
-  closure, so LLVM vectorizes them without bounds checks; their sums keep a fixed eight-lane or
-  source order, so the level does not change a result. The `f64` loops and `NormRow` are not
-  dispatched: dispatch alone made several `NormRow` loops slower, so they need the same rewrite
-  and a measurement first.
+- `strided_nn::row`'s `SoftmaxRow` dispatches once per task for `f32` and `f64`, in the fan-out
+  helper (tensor4all/strided-rs#607, tensor4all/strided-rs#632). The task closures and their
+  element-loop helpers are `#[inline(always)]`. The reductions walk fixed-size slice chunks
+  (`as_chunks`) and zip dense byte masks directly, not an indexing closure, so LLVM vectorizes
+  them without per-element bounds checks; their sums keep a fixed eight-lane or source order, so
+  the level does not change a result. `NormRow` is not dispatched: dispatch alone made several
+  `NormRow` loops slower, so they need the same rewrite and a measurement first.
 - `strided-nn`'s `f32` max/sum reductions do not auto-vectorize without fast-math, so they are
   written over pulp's generic vectors (`splat`/`max`/`add`/`div`/`reduce_*`). One kernel serves
   every level. Its sum order depends on the lane count, as it did with the earlier AVX2 kernel.
