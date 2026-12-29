@@ -4,7 +4,11 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
-## Unreleased
+## 0.19.5
+
+Bump all published crates together: the seven `0.19.x` crates move to 0.19.5
+and `strided-multilinear` to 0.1.2, with every internal dependency pinned to
+`=0.19.5` (including `strided-multilinear`'s exact `strided-basic` pin).
 
 ### `strided-nn`: run-time SIMD dispatch for `f64` `SoftmaxRow` loops (strided-rs#632)
 
