@@ -59,10 +59,12 @@
 //!   one thread. The budget changes how many units run at once, never what a unit sums, so
 //!   results are bitwise identical at every thread count, and the reductions do not depend
 //!   on the SIMD level either.
-//! - **SIMD level.** The `SoftmaxRow` loops of a task (`f32` and `f64`) run inside one `pulp`
-//!   dispatch, so a baseline build uses AVX2 or AVX-512 where the host has them. The level
-//!   changes the speed only: the loops are auto-vectorized, which keeps the order of every
-//!   floating-point operation.
+//! - **SIMD level.** The `SoftmaxRow` loops of a task run inside one `pulp` dispatch, so a
+//!   baseline build uses AVX2 or AVX-512 where the host has them: always for `f32`, and for
+//!   `f64` on the tiled (strided-axis) and long-row paths. The `f64` contiguous short-row path
+//!   stays undispatched, since dispatch there regressed the axis-0 forward
+//!   (strided-rs#636). The level changes the speed only: the loops are auto-vectorized, which
+//!   keeps the order of every floating-point operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
 //!   reduction over `inner`) into caller scratch, combined in ascending chunk order.
 //!

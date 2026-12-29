@@ -300,6 +300,15 @@ fn shift_into<'m, T: Real>(x: &[T], out: &mut [MaybeUninit<T>], m: T, keep: impl
 
 // ------------------------------------------------------------------------ forward
 
+/// Whether a task of `shape` runs inside one runtime SIMD dispatch. `f32` always dispatches;
+/// `f64` dispatches the tiled (strided-axis) and long-row paths, whose loops gained from it,
+/// but not the contiguous short-row path: there the per-task dispatch and its codegen made
+/// the axis-0 `f64` forward slower than the undispatched baseline (strided-rs#636).
+#[inline(always)]
+fn dispatch_for<T: Real>(shape: AxisShape) -> bool {
+    T::ROW_DISPATCH || shape.inner > 1 || shape.axis_len > chunk_elems::<T>()
+}
+
 /// Softmax (or log-softmax, `spec.log`) along the middle axis of `[inner, axis_len, outer]`.
 ///
 /// `x` and `y` hold `inner * axis_len * outer` elements; `y` may be uninitialized and is fully
@@ -355,7 +364,7 @@ pub fn softmax_row_forward<T: RowFloat>(
         per,
         scratch.len(),
         exec,
-        true,
+        dispatch_for::<T>(shape),
         #[inline(always)]
         |task, u0, u1| {
             // SAFETY: `run_units` hands out `task < scratch.len() / per` with disjoint regions,
@@ -677,7 +686,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
         per,
         scratch.len(),
         exec,
-        true,
+        dispatch_for::<T>(shape),
         #[inline(always)]
         |task, u0, u1| {
             // SAFETY: as in the forward.

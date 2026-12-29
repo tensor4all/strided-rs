@@ -4,6 +4,16 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-nn`: keep the `f64` contiguous short-row `SoftmaxRow` path undispatched (strided-rs#636)
+
+- `softmax_row_forward` / `softmax_row_vjp` keep per-task runtime SIMD dispatch for `f64` on the
+  tiled (strided-axis) and long-row paths, but the contiguous short-row path runs undispatched
+  again: the per-task dispatch introduced in #634 regressed the axis-0 `f64` forward
+  (`log_softmax` / `masked_log_softmax`), while the tiled axis-1 path and the long-row control
+  keep their gains.
+
 ## 0.19.5
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.5
