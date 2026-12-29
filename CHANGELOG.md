@@ -4,17 +4,28 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
-## Unreleased
+## 0.19.4
 
-### `strided-multilinear`: first publication (0.1.0)
+Bump all published crates together: the seven `0.19.x` crates move to 0.19.4
+and `strided-multilinear` to 0.1.1, with every internal dependency pinned to
+`=0.19.4` (including `strided-multilinear`'s exact `strided-basic` pin). This
+resolves the published-content identity mismatch of tensor4all/strided-rs#630:
+`strided-basic` and `strided-kernel` 0.19.3 on crates.io contain different
+shipped files than `main`, so the identity gate rejects reusing 0.19.3.
+
+Also ships the changes landed on `main` since 0.19.3:
+
+### `strided-multilinear`: first publication (0.1.1)
 
 `strided-multilinear` is now publishable: the `publish = false` gate and its
-comment are removed and the version stays 0.1.0. The package carries
-`LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE`; the notice names NVIDIA
-cuEquivariance (Apache-2.0, commit `9ed8c761`) as the origin of the `uniform_1d`
-execution contract and the generated test fixtures. No cuEquivariance source
-code, including its Python frontend, is ported. The crate keeps the exact
-`strided-basic = "=0.19.3"` pin because it uses the
+comment are removed. Publication history: the crate was prepared for
+publication at version 0.1.0 with the exact `strided-basic = "=0.19.3"` pin;
+this release publishes it as 0.1.1 with the exact `strided-basic = "=0.19.4"`
+pin. The package carries `LICENSE-APACHE`, `LICENSE-MIT` and `NOTICE`; the
+notice names NVIDIA cuEquivariance (Apache-2.0, commit `9ed8c761`) as the
+origin of the `uniform_1d` execution contract and the generated test fixtures.
+No cuEquivariance source code, including its Python frontend, is ported. The
+crate keeps the exact `strided-basic` pin because it uses the
 `strided_basic::execution` kernel-extension interface. Every strided release
 that raises `strided-basic` also releases `strided-multilinear` with the new
 pin.
@@ -28,14 +39,11 @@ pin.
   documented in the module, so the scalar and runtime-dispatched paths are
   bit-identical.
 
-### `strided-basic`: keep wide transposed `[n, n, batch]` zip scalar (strided-rs#590)
+### `strided-basic`: transposed `[n, n, batch]` zip bitwise regression test (strided-rs#622)
 
-- The `[n, n, batch]` zip kernel keeps 16-byte elements (`Complex<f64>`) scalar
-  on AVX-512 builds, where rustc 1.100's SLP vectorizer otherwise regroups the
-  transposed loads into masked gathers and loses to the naive pointer loop.
-  Narrow elements keep the vectorized path. Evaluation order is unchanged, so
-  results match the existing map path (bitwise except for unspecified NaN
-  payload/sign bits).
+- Adds a bitwise regression test pinning transposed `[n, n, batch]` zip results
+  to the contiguous path. The wide-element scalar dispatch of strided-rs#590
+  was reverted by strided-rs#623 and does not ship in 0.19.4.
 
 ## 0.19.3
 
