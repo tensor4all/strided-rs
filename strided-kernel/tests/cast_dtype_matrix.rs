@@ -11,11 +11,12 @@
 
 use core::fmt::Debug;
 use core::mem::MaybeUninit;
+use core::ptr::NonNull;
 use num_complex::{Complex32, Complex64};
 use strided_kernel::{
     cast_into, cast_into_uninit, erased_cast_into, erased_cast_into_uninit,
     validate_real_cast_to_i32, validate_real_cast_to_i64, CastFrom, ErasedRawStridedMut,
-    ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec,
+    ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec, KernelDType,
     KernelStorageElement, StridedError, StridedView, StridedViewMut,
 };
 
@@ -390,6 +391,76 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
     for value in raw_uninit {
         assert_eq!(unsafe { value.assume_init() }, 9);
     }
+}
+
+#[test]
+fn erased_cast_pointer_checks_overlap_and_bool_bytes_before_reading() {
+    let dims = [3usize];
+    let strides = [1isize];
+    let mut data = [1_i32, 2, 3];
+    let src = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::I32,
+            NonNull::new(data.as_mut_ptr().cast::<u8>()).unwrap(),
+            data.len() * core::mem::size_of::<i32>(),
+            &dims,
+            &strides,
+            0,
+        )
+        .unwrap()
+    };
+    {
+        let mut dest = ErasedRawStridedMut::from_slice_mut(&mut data, &dims, &strides, 0).unwrap();
+        let err = erased_cast_into(&mut dest, &src, Exec::serial()).unwrap_err();
+        assert!(matches!(
+            err,
+            StridedError::OverlappingInputOutput { input: 0 }
+        ));
+    }
+    assert_eq!(data, [1, 2, 3]);
+
+    let mut uninit = [MaybeUninit::new(1_i32); 3];
+    let src = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::I32,
+            NonNull::new(uninit.as_mut_ptr().cast::<u8>()).unwrap(),
+            uninit.len() * core::mem::size_of::<i32>(),
+            &dims,
+            &strides,
+            0,
+        )
+        .unwrap()
+    };
+    {
+        let mut dest =
+            ErasedRawStridedUninitMut::from_uninit_slice(&mut uninit, &dims, &strides, 0).unwrap();
+        let err = erased_cast_into_uninit(&mut dest, &src, Exec::serial()).unwrap_err();
+        assert!(matches!(
+            err,
+            StridedError::OverlappingInputOutput { input: 0 }
+        ));
+    }
+    assert!(uninit
+        .iter()
+        .all(|value| unsafe { value.assume_init() } == 1));
+
+    let bytes = [2_u8];
+    let bad_bool = unsafe {
+        ErasedRawStridedPtr::from_raw_parts(
+            KernelDType::Bool,
+            NonNull::new(bytes.as_ptr().cast_mut()).unwrap(),
+            bytes.len(),
+            &[1],
+            &[1],
+            0,
+        )
+        .unwrap()
+    };
+    let mut out = [9_i32; 1];
+    let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[1], &[1], 0).unwrap();
+    let err = erased_cast_into(&mut dest, &bad_bool, Exec::serial()).unwrap_err();
+    assert!(matches!(err, StridedError::InvalidBoolByte { value: 2 }));
+    assert_eq!(out, [9]);
 }
 
 #[test]
