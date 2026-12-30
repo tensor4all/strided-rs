@@ -76,7 +76,7 @@ fn expm1_f64_matches_high_precision_references() {
         ),
     ];
     for (z, want, label) in cases {
-        assert_close_f64(complex_expm1_f64(z), want, 5.0e-15, 0.0, label);
+        assert_close_f64(complex_expm1_f64(z), want, 1.0e-15, 0.0, label);
     }
 }
 
@@ -136,9 +136,29 @@ fn log1p_f64_matches_high_precision_references() {
             Complex64::new(-0.5815754049028404, 2.677945044588987),
             "negative real past -1",
         ),
+        (
+            Complex64::new(-0.2, 0.6),
+            Complex64::new(-2.2204460492503132e-17, 0.6435011087932844),
+            "unit circle near 1",
+        ),
+        (
+            Complex64::new(-0.4, 0.8),
+            Complex64::new(2.2204460492503132e-17, 0.9272952180016123),
+            "unit circle near 1 positive re",
+        ),
+        (
+            Complex64::new(-0.1, 0.4358898943540674),
+            Complex64::new(8.629967468067369e-18, 0.4510268117962625),
+            "unit circle near 1 third",
+        ),
+        (
+            Complex64::new(-0.15520454166719758, -0.5350893697133862),
+            Complex64::new(-7.085091446087237e-16, -0.5646135321722237),
+            "unit circle near 1 negative im",
+        ),
     ];
     for (z, want, label) in cases {
-        assert_close_f64(complex_log1p_f64(z), want, 5.0e-15, 0.0, label);
+        assert_close_f64(complex_log1p_f64(z), want, 1.0e-15, 0.0, label);
     }
 
     let scale = 2.0_f64.powi(500);
@@ -147,7 +167,11 @@ fn log1p_f64_matches_high_precision_references() {
         500.5 * core::f64::consts::LN_2,
         core::f64::consts::FRAC_PI_4,
     );
-    assert_close_f64(huge, want, 5.0e-15, 0.0, "huge");
+    assert_close_f64(huge, want, 1.0e-15, 0.0, "huge");
+
+    let near_max = complex_log1p_f64(Complex64::new(1.7e308, 1.7e308));
+    let want = Complex64::new(710.0734104835083, core::f64::consts::FRAC_PI_4);
+    assert_close_f64(near_max, want, 1.0e-15, 0.0, "near max");
 }
 
 #[test]
@@ -175,7 +199,7 @@ fn expm1_f32_matches_references() {
         ),
     ];
     for (z, want, label) in cases {
-        assert_close_f32(complex_expm1_f32(z), want, 2.0e-6, 0.0, label);
+        assert_close_f32(complex_expm1_f32(z), want, 5.0e-7, 0.0, label);
     }
 }
 
@@ -208,14 +232,66 @@ fn log1p_f32_matches_references() {
             Complex32::new(-69.07755, core::f32::consts::FRAC_PI_2),
             "near -1 tiny imag",
         ),
+        (
+            Complex32::new(-0.2, 0.6),
+            Complex32::new(1.1920929132713809e-8, 0.6435011029243469),
+            "unit circle near 1",
+        ),
+        (
+            Complex32::new(-0.7358301, -0.9644762),
+            Complex32::new(5.754267107249689e-8, -1.3034532070159912),
+            "unit circle near 1 negative im",
+        ),
+        (
+            Complex32::new(3.0e38, 3.0e38),
+            Complex32::new(88.94342041015625, core::f32::consts::FRAC_PI_4),
+            "near max",
+        ),
     ];
     for (z, want, label) in cases {
-        assert_close_f32(complex_log1p_f32(z), want, 2.0e-6, 0.0, label);
+        assert_close_f32(complex_log1p_f32(z), want, 5.0e-7, 0.0, label);
     }
 }
 
 #[test]
+fn expm1_large_arguments_do_not_overflow_early() {
+    let got = complex_expm1_f64(Complex64::new(710.0, 1.0e-5));
+    assert_eq!(got.re, f64::INFINITY);
+    assert_close_f64(
+        Complex64::new(0.0, got.im),
+        Complex64::new(0.0, 2.233994766124478e303),
+        1.0e-15,
+        0.0,
+        "f64 expm1 (710, 1e-5) imag",
+    );
+
+    let got = complex_expm1_f64(Complex64::new(710.0, core::f64::consts::FRAC_PI_2));
+    assert_eq!(got.im, f64::INFINITY);
+    assert_close_f64(
+        Complex64::new(got.re, 0.0),
+        Complex64::new(1.3679272698459396e292, 0.0),
+        1.0e-15,
+        0.0,
+        "f64 expm1 (710, pi/2) real",
+    );
+
+    let got = complex_expm1_f32(Complex32::new(89.0, 1.0e-3));
+    assert_eq!(got.re, f32::INFINITY);
+    assert_close_f32(
+        Complex32::new(0.0, got.im),
+        Complex32::new(0.0, 4.489612381675503e35),
+        5.0e-7,
+        0.0,
+        "f32 expm1 (89, 1e-3) imag",
+    );
+}
+
+#[test]
 fn signed_zeros_are_preserved() {
+    // `log1p(-0 + 0i)` returns `+0` for the real part: `1 + (-0)` is `+1` and
+    // the `ln_1p` middle branch of a `+0` difference returns `+0`, while the
+    // imaginary part keeps the input sign of zero. `expm1(-0)` keeps `-0`
+    // through `exp_m1(-0)`.
     let pz = 0.0_f64;
     let nz = -0.0_f64;
     assert_signed_f64(
