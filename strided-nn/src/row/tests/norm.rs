@@ -614,7 +614,7 @@ fn long_row_bitwise_thread_invariance_f64() {
 /// threads in `norm_row_forward` and `norm_row_vjp_input`, with bit-identical results.
 #[test]
 fn single_long_row_fans_out_and_matches_serial_bits() {
-    let pool = threadteam::Pool::builder().threads(4).build().unwrap();
+    let pool = zero_cost_pool(4);
     for s in [shape(1, 262_144, 1), shape(4, 65_536, 1)] {
         let n = s.inner * s.axis_len * s.outer;
         let x = rand(n, 52, 2.0);

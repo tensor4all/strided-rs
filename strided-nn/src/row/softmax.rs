@@ -546,11 +546,11 @@ fn split_contiguous_forward<T: Real>(
     let total_chunks = outer * chunks;
     let (partials, rest) = scratch.split_at_mut(total_chunks);
     let (row_vals, staging) = rest.split_at_mut(outer);
-    let p_ptr = SendPtr(partials.as_mut_ptr());
     let y_ptr = SendPtr(y.as_mut_ptr());
     let st_ptr = SendPtr(staging.as_mut_ptr());
 
     // Pass 1: chunk maxima.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_chunks,
         width,
@@ -581,6 +581,7 @@ fn split_contiguous_forward<T: Real>(
     let row_maxes: &[T] = unsafe { init(row_vals) };
 
     // Pass 2: shift, `exp`, and chunk partial sums.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_chunks,
         width,
@@ -670,11 +671,11 @@ fn split_tiled_forward<T: Real>(
     let total_units = sched.units * chunks;
     let (partials, rest) = scratch.split_at_mut(chunks * rows);
     let (row_vals, staging) = rest.split_at_mut(rows);
-    let p_ptr = SendPtr(partials.as_mut_ptr());
     let y_ptr = SendPtr(y.as_mut_ptr());
     let st_ptr = SendPtr(staging.as_mut_ptr());
 
     // Pass 1: per-chunk per-column maxima.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_units,
         width,
@@ -715,6 +716,7 @@ fn split_tiled_forward<T: Real>(
     let row_maxes: &[T] = unsafe { init(row_vals) };
 
     // Pass 2: shift, `exp`, and per-chunk per-column sums.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_units,
         width,

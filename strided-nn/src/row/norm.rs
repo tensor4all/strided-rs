@@ -430,9 +430,9 @@ fn split_contiguous_norm_forward<T: Real>(
     let (partials, rest) = scratch.split_at_mut(total_chunks);
     let (means_raw, rest) = rest.split_at_mut(outer);
     let (invs_raw, _) = rest.split_at_mut(outer);
-    let p_ptr = SendPtr(partials.as_mut_ptr());
 
     let means: &[T] = if center {
+        let p_ptr = SendPtr(partials.as_mut_ptr());
         run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
             for u in u0..u1 {
                 let (o, ch) = (u / chunks, u % chunks);
@@ -471,6 +471,7 @@ fn split_contiguous_norm_forward<T: Real>(
         z
     };
 
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
         for u in u0..u1 {
             let (o, ch) = (u / chunks, u % chunks);
@@ -549,9 +550,9 @@ fn split_tiled_norm_forward<T: Real>(
     let (partials, rest) = scratch.split_at_mut(chunks * rows);
     let (means_raw, rest) = rest.split_at_mut(rows);
     let (invs_raw, _) = rest.split_at_mut(rows);
-    let p_ptr = SendPtr(partials.as_mut_ptr());
 
     let means: &[T] = if center {
+        let p_ptr = SendPtr(partials.as_mut_ptr());
         run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
             for idx in u0..u1 {
                 let (tu, ch) = (idx / chunks, idx % chunks);
@@ -598,6 +599,7 @@ fn split_tiled_norm_forward<T: Real>(
         fill(means_raw, T::ZERO)
     };
 
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
         for idx in u0..u1 {
             let (tu, ch) = (idx / chunks, idx % chunks);
@@ -963,9 +965,8 @@ fn split_contiguous_norm_vjp_input<T: Real>(
     } else {
         &mut [][..]
     };
-    let p_ptr = SendPtr(partials.as_mut_ptr());
-
     // Pass 1: chunk partials of `g * xhat`.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
         for u in u0..u1 {
             let (o, ch) = (u / chunks, u % chunks);
@@ -995,6 +996,7 @@ fn split_contiguous_norm_vjp_input<T: Real>(
 
     // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
     let mean_gc: &[T] = if center {
+        let p_ptr = SendPtr(partials.as_mut_ptr());
         run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
             for u in u0..u1 {
                 let (o, ch) = (u / chunks, u % chunks);
@@ -1079,10 +1081,10 @@ fn split_tiled_norm_vjp_input<T: Real>(
     } else {
         &mut [][..]
     };
-    let p_ptr = SendPtr(partials.as_mut_ptr());
     let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
 
     // Pass 1: chunk partials of `g * xhat`.
+    let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
         for idx in u0..u1 {
             let (tu, ch) = (idx / chunks, idx % chunks);
@@ -1141,6 +1143,7 @@ fn split_tiled_norm_vjp_input<T: Real>(
 
     // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
     let ag_all: &[T] = if let Some(mean_slice) = mean {
+        let p_ptr = SendPtr(partials.as_mut_ptr());
         run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
             for idx in u0..u1 {
                 let (tu, ch) = (idx / chunks, idx % chunks);
