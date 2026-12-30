@@ -284,6 +284,15 @@ fn expm1_large_arguments_do_not_overflow_early() {
         0.0,
         "f32 expm1 (89, 1e-3) imag",
     );
+
+    let got = complex_expm1_f32(Complex32::new(88.72284, 1.0e-3));
+    assert_close_f32(
+        got,
+        Complex32::new(3.402_822_9e38, 3.402_824_2e35),
+        5.0e-7,
+        0.0,
+        "f32 expm1 near overflow limit",
+    );
 }
 
 #[test]

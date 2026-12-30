@@ -20,7 +20,8 @@ trait AnalyticFloat: Float {
     const HALF: Self;
     const THREE_HALVES: Self;
     const LN_2: Self;
-    /// Largest `x` for which `exp(x)` stays finite.
+    /// Upper limit for the single-`exp` path: at or below this `exp(x)`
+    /// stays finite, above it the split `exp(x/2)` path handles overflow.
     const EXP_LIMIT: Self;
 
     /// Real part of `ln(1 + z)` in the middle branch `|1 + z|` near 1.
@@ -31,7 +32,7 @@ impl AnalyticFloat for f32 {
     const HALF: Self = 0.5;
     const THREE_HALVES: Self = 1.5;
     const LN_2: Self = core::f32::consts::LN_2;
-    const EXP_LIMIT: Self = 88.722_84;
+    const EXP_LIMIT: Self = 88.722_83;
 
     fn log1p_middle(x: Self, y: Self) -> Self {
         // The error-free sum needs more than f32 precision near cancellation.
