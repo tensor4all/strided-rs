@@ -7,11 +7,11 @@ use strided_basic::Exec;
 
 use super::{
     chunk_elems, elements, fill, init, nan_max, run_flat_units, run_units, slots, split_width,
-    wide_len, wide_slots, wide_zeros, with_keep, AxisShape, KeepAll, Map, MaskRef, MaskRun,
-    RowFloat, Schedule, Seg, SoftmaxEntry, SoftmaxRow,
+    wide_slots, wide_zeros, with_keep, AxisShape, KeepAll, Map, MaskRef, MaskRun, RowFloat,
+    Schedule, Seg, SoftmaxEntry, SoftmaxRow,
 };
 use crate::error::SoftmaxError;
-use crate::real::{lane_sum, Real};
+use crate::real::{lane_sum, wide_len, Real};
 
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
@@ -52,13 +52,13 @@ fn per_task<T: Real>(
         }
     } else if shape.axis_len <= c {
         match entry {
-            SoftmaxEntry::Forward => (3 + log) * s.block,
+            SoftmaxEntry::Forward => 2 * s.block + wide_len::<T>(s.block),
             SoftmaxEntry::Vjp => wide_len::<T>(s.block) + log * s.block,
         }
     } else {
         let stage = tiled_stage_len::<T>(shape, s);
         match entry {
-            SoftmaxEntry::Forward => 3 * s.block + stage,
+            SoftmaxEntry::Forward => s.block + 2 * wide_len::<T>(s.block) + stage,
             SoftmaxEntry::Vjp => 2 * wide_len::<T>(s.block) + log * stage,
         }
     }
@@ -82,7 +82,10 @@ fn split_scratch_parts<T: Real>(
         tiled_stage_len::<T>(shape, s)
     };
     match entry {
-        SoftmaxEntry::Forward => (partials.saturating_add(rows), stage),
+        SoftmaxEntry::Forward => (
+            wide_len::<T>(partials).saturating_add(wide_len::<T>(rows)),
+            stage,
+        ),
         SoftmaxEntry::Vjp => {
             if spec.log {
                 (
@@ -102,10 +105,10 @@ fn split_scratch_parts<T: Real>(
 /// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) stage one group of whole rows
 /// per task for the forward and `log` VJP, and need none for the plain VJP. Long rows
 /// (`axis_len > chunk_elems`, contiguous or tiled) need per-task staging plus, when `budget`
-/// exceeds the whole-unit count, the chunk partials and per-row scalars for cross-thread chunk
-/// splitting. Short tiled rows need `3` (`4` with `log`) block-width rows per task for the
-/// forward, and one `f64` sum per column (plus one row with `log`) for the VJP. A zero-element
-/// shape needs none.
+/// exceeds the whole-unit count, the widened chunk partials and per-row scalars for cross-thread
+/// chunk splitting. Short tiled rows need two block-width rows of `T` (the running max and the
+/// temporary row) plus one `f64` running-sum row per task for the forward, and one `f64` sum per
+/// column (plus one row with `log`) for the VJP. A zero-element shape needs none.
 ///
 /// # Examples
 ///
@@ -196,6 +199,12 @@ fn clamp_max<T: Real>(m: T) -> T {
 #[inline(always)]
 fn clamp_sum<T: Real>(s: T) -> T {
     nan_max(s, T::MIN_POSITIVE)
+}
+
+/// A forward row sum accumulated in `T::Wide`, narrowed once and clamped in `T`.
+#[inline(always)]
+fn clamp_wide_sum<T: Real>(s: T::Wide) -> T {
+    clamp_sum(T::narrow(s))
 }
 
 /// Sum of a row of `n` terms: eight lanes per chunk of `c`, chunks added in ascending order.
@@ -501,7 +510,7 @@ pub fn softmax_row_forward<T: RowFloat>(
     .map_err(|(need, got)| SoftmaxError::ScratchTooSmall { need, got })
 }
 
-/// One chunk of a long contiguous row: shift, `exp`, and eight-lane partial sum.
+/// One chunk of a long contiguous row: shift, `exp`, and eight-lane partial sum in `T::Wide`.
 #[inline(always)]
 fn long_chunk_exp_sum<'m, T: Real>(
     spec: SoftmaxRow,
@@ -510,24 +519,24 @@ fn long_chunk_exp_sum<'m, T: Real>(
     tmp: &mut [MaybeUninit<T>],
     m: T,
     keep: impl MaskRun<'m>,
-) -> T {
+) -> T::Wide {
     if spec.log {
         shift_into(xr, yr, m, keep);
         // SAFETY: every slot of `yr` was just written.
         let s = unsafe { init(yr) };
         let e = exp_slots(s, tmp);
-        zip_sum(e, e, KeepAll, |_, v, _| v)
+        zip_sum(e, e, KeepAll, |_, v, _| v.widen())
     } else {
         shift_into(xr, tmp, m, keep);
         // SAFETY: every slot of `tmp` was just written.
         let s = unsafe { init(tmp) };
         let e = exp_slots(s, yr);
-        zip_sum(e, e, KeepAll, |_, v, _| v)
+        zip_sum(e, e, KeepAll, |_, v, _| v.widen())
     }
 }
 
 /// Split-row contiguous long-row forward: fans out `(row, chunk)` across `width` tasks in three
-/// flat passes, merging chunk maxes and chunk sums in ascending chunk order.
+/// flat passes, merging chunk maxes and widened (`f64`) chunk sums in ascending chunk order.
 #[allow(clippy::too_many_arguments)]
 fn split_contiguous_forward<T: Real>(
     spec: SoftmaxRow,
@@ -544,13 +553,17 @@ fn split_contiguous_forward<T: Real>(
     let outer = shape.outer;
     let chunks = n.div_ceil(c);
     let total_chunks = outer * chunks;
-    let (partials, rest) = scratch.split_at_mut(total_chunks);
-    let (row_vals, staging) = rest.split_at_mut(outer);
+    let p_slots = wide_len::<T>(total_chunks);
+    let r_slots = wide_len::<T>(outer);
+    let (partials_raw, rest) = scratch.split_at_mut(p_slots);
+    let (row_vals_raw, staging) = rest.split_at_mut(r_slots);
+    let row_vals = &mut row_vals_raw[..outer];
     let y_ptr = SendPtr(y.as_mut_ptr());
     let st_ptr = SendPtr(staging.as_mut_ptr());
 
     // Pass 1: chunk maxima.
-    let p_ptr = SendPtr(partials.as_mut_ptr());
+    let p_max = &mut partials_raw[..total_chunks];
+    let p_ptr = SendPtr(p_max.as_mut_ptr());
     run_flat_units(
         total_chunks,
         width,
@@ -564,13 +577,13 @@ fn split_contiguous_forward<T: Real>(
                 let w = c.min(n - lo);
                 let xr = &x[o * n + lo..o * n + lo + w];
                 let m = with_keep!(row_seg(&mask, o, n), |keep| row_max(xr, keep.sub(lo, w)));
-                // SAFETY: `u < total_chunks == partials.len()`, distinct tasks own disjoint `u`.
+                // SAFETY: `u < total_chunks == p_max.len()`, distinct tasks own disjoint `u`.
                 unsafe { (*p_ptr.as_ptr().add(u)).write(m) };
             }
         },
     );
-    // SAFETY: Pass 1 wrote every slot of `partials`.
-    let p_init = unsafe { init(partials) };
+    // SAFETY: Pass 1 wrote every slot of `p_max`.
+    let p_init = unsafe { init(p_max) };
     for o in 0..outer {
         let m = p_init[o * chunks..(o + 1) * chunks]
             .iter()
@@ -580,7 +593,8 @@ fn split_contiguous_forward<T: Real>(
     // SAFETY: every row max was just written.
     let row_maxes: &[T] = unsafe { init(row_vals) };
 
-    // Pass 2: shift, `exp`, and chunk partial sums.
+    // Pass 2: shift, `exp`, and chunk partial sums in `T::Wide`.
+    let partials = wide_slots::<T>(partials_raw, total_chunks);
     let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_chunks,
@@ -610,11 +624,11 @@ fn split_contiguous_forward<T: Real>(
     // SAFETY: Pass 2 wrote every slot of `partials`.
     let p_init = unsafe { init(partials) };
     for o in 0..outer {
-        let mut total = T::ZERO;
+        let mut total = <T::Wide>::ZERO;
         for &partial in &p_init[o * chunks..(o + 1) * chunks] {
             total += partial;
         }
-        let sum = clamp_sum(total);
+        let sum = clamp_wide_sum::<T>(total);
         row_vals[o].write(if spec.log { log1(sum) } else { T::ONE / sum });
     }
     // SAFETY: every row scale/log was just written.
@@ -669,13 +683,16 @@ fn split_tiled_forward<T: Real>(
     let rows = outer * inner;
     let stage = tiled_stage_len::<T>(shape, sched);
     let total_units = sched.units * chunks;
-    let (partials, rest) = scratch.split_at_mut(chunks * rows);
-    let (row_vals, staging) = rest.split_at_mut(rows);
+    let p_slots = wide_len::<T>(chunks * rows);
+    let r_slots = wide_len::<T>(rows);
+    let (partials_raw, rest) = scratch.split_at_mut(p_slots);
+    let (row_vals_raw, staging) = rest.split_at_mut(r_slots);
     let y_ptr = SendPtr(y.as_mut_ptr());
     let st_ptr = SendPtr(staging.as_mut_ptr());
 
     // Pass 1: per-chunk per-column maxima.
-    let p_ptr = SendPtr(partials.as_mut_ptr());
+    let p_max = &mut partials_raw[..chunks * rows];
+    let p_ptr = SendPtr(p_max.as_mut_ptr());
     run_flat_units(
         total_units,
         width,
@@ -690,18 +707,19 @@ fn split_tiled_forward<T: Real>(
                 let j1 = (j0 + c).min(n);
                 let ob = mask.as_ref().map_or(0, |m| m.outer.at(u.slab));
                 let p_off = (u.slab * chunks + ch) * inner + u.col;
-                // SAFETY: `(slab, ch, col..col+width)` spans lie inside `partials` (`chunks *
+                // SAFETY: `(slab, ch, col..col+width)` spans lie inside `p_max` (`chunks *
                 // outer * inner`) and are disjoint across `(tu, ch)`.
                 let dst = unsafe { slots(p_ptr, p_off, u.width) };
                 tiled_chunk_max(&u, j0, j1, x, mask, ob, dst);
             }
         },
     );
-    // SAFETY: Pass 1 wrote every slot of `partials`.
-    let p_init = unsafe { init(partials) };
+    // SAFETY: Pass 1 wrote every slot of `p_max`.
+    let p_init = unsafe { init(p_max) };
+    let row_maxes_buf = &mut row_vals_raw[..rows];
     for slab in 0..outer {
         let base_r = slab * inner;
-        let mx = fill(&mut row_vals[base_r..base_r + inner], T::NEG_INFINITY);
+        let mx = fill(&mut row_maxes_buf[base_r..base_r + inner], T::NEG_INFINITY);
         for ch in 0..chunks {
             let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
             for (m, &v) in mx.iter_mut().zip(p) {
@@ -713,9 +731,10 @@ fn split_tiled_forward<T: Real>(
         }
     }
     // SAFETY: every row max was just written.
-    let row_maxes: &[T] = unsafe { init(row_vals) };
+    let row_maxes: &[T] = unsafe { init(row_maxes_buf) };
 
-    // Pass 2: shift, `exp`, and per-chunk per-column sums.
+    // Pass 2: shift, `exp`, and per-chunk per-column sums in `T::Wide`.
+    let partials = wide_slots::<T>(partials_raw, chunks * rows);
     let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(
         total_units,
@@ -742,23 +761,24 @@ fn split_tiled_forward<T: Real>(
     );
     // SAFETY: Pass 2 wrote every slot of `partials`.
     let p_init = unsafe { init(partials) };
-    let row_sums = fill(row_vals, T::ZERO);
+    let row_sums_wide = wide_zeros::<T>(row_vals_raw, rows);
     for slab in 0..outer {
-        let sm = &mut row_sums[slab * inner..(slab + 1) * inner];
+        let sm = &mut row_sums_wide[slab * inner..(slab + 1) * inner];
         for ch in 0..chunks {
             let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
             for (a, &v) in sm.iter_mut().zip(p) {
                 *a += v;
             }
         }
-        for a in sm.iter_mut() {
-            *a = clamp_sum(*a);
-        }
+    }
+    let row_sums = T::narrow_in_place(row_sums_wide);
+    for a in row_sums.iter_mut() {
+        *a = clamp_sum(*a);
     }
     let factors: &[T] = if spec.log {
-        // Reuse the first `rows` slots of `partials` (`chunks >= 2`, so `partials.len() >= 2 * rows`)
-        // to hold `log(sum)` for Pass 3.
-        let ls = &mut partials[..rows];
+        // Reuse the first `rows` slots of `partials_raw` (`chunks >= 2`, so `partials_raw.len()
+        // >= 2 * rows`) to hold `log(sum)` for Pass 3.
+        let ls = &mut partials_raw[..rows];
         assert!(T::log_into(row_sums, ls), "equal lengths");
         // SAFETY: `log_into` wrote every slot of `ls`.
         unsafe { init(ls) }
@@ -832,7 +852,7 @@ fn contiguous_forward<'m, T: Real>(
         }
     } else {
         for er in e.chunks_mut(n) {
-            let sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
+            let sum = clamp_wide_sum::<T>(zip_sum(er, er, KeepAll, |_, v, _| v.widen()));
             scale_row(er, sum);
         }
     }
@@ -866,7 +886,7 @@ fn long_row_forward<'m, T: Real>(
         lo += w;
     }
     let m = clamp_max(m);
-    let mut total = T::ZERO;
+    let mut total = <T::Wide>::ZERO;
     let mut lo = 0;
     while lo < n {
         let w = c.min(n - lo);
@@ -883,7 +903,7 @@ fn long_row_forward<'m, T: Real>(
     }
     // SAFETY: every chunk of the row was written above.
     let yr = unsafe { init(yr) };
-    let sum = clamp_sum(total);
+    let sum = clamp_wide_sum::<T>(total);
     if spec.log {
         shift_back_row(yr, log1(sum));
     } else {
@@ -902,13 +922,17 @@ const LOG_BATCH: usize = 64;
 #[inline(always)]
 fn finish_log_rows<T: Real>(n: usize, s: &mut [T], e: &[T]) {
     let rows = e.len() / n;
-    let mut sums = [T::ZERO; LOG_BATCH];
+    let mut sums = [<T::Wide>::ZERO; LOG_BATCH];
     for (sum, er) in sums.iter_mut().zip(e.chunks(n)) {
-        *sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
+        *sum = zip_sum(er, er, KeepAll, |_, v, _| v.widen());
+    }
+    let mut narrowed = [T::ZERO; LOG_BATCH];
+    for (out, &sum) in narrowed.iter_mut().zip(&sums[..rows]) {
+        *out = clamp_wide_sum::<T>(sum);
     }
     let mut logs = [MaybeUninit::uninit(); LOG_BATCH];
     let logs = &mut logs[..rows];
-    assert!(T::log_into(&sums[..rows], logs), "equal lengths");
+    assert!(T::log_into(&narrowed[..rows], logs), "equal lengths");
     // SAFETY: `log_into` returned `true`, so it wrote every element of `logs`.
     let logs = unsafe { init(logs) };
     for (sr, &ls) in s.chunks_mut(n).zip(logs.iter()) {
@@ -1021,9 +1045,10 @@ fn tiled_chunk_max<'a, T: Real>(
     mx
 }
 
-/// Shift, `exp`, and per-column source-order sum of a tiled unit over `j0..j1`, written into
-/// `dst` (length `u.width`). When `u.width == u.inner` and `stage` holds multiple rows, batches
-/// `exp` calls across consecutive `j` rows without changing the per-column summation order.
+/// Shift, `exp`, and per-column source-order sum in `T::Wide` of a tiled unit over `j0..j1`,
+/// written into `dst` (length `u.width`). When `u.width == u.inner` and `stage` holds multiple
+/// rows, batches `exp` calls across consecutive `j` rows without changing the per-column
+/// summation order.
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
 fn tiled_chunk_exp_sum<'a, T: Real>(
@@ -1037,10 +1062,10 @@ fn tiled_chunk_exp_sum<'a, T: Real>(
     mx: &[T],
     y_ptr: SendPtr<MaybeUninit<T>>,
     stage: &mut [MaybeUninit<T>],
-    dst: &'a mut [MaybeUninit<T>],
-) -> &'a mut [T] {
+    dst: &'a mut [MaybeUninit<T::Wide>],
+) -> &'a mut [T::Wide] {
     let w = u.width;
-    let sm = fill(&mut dst[..w], T::ZERO);
+    let sm = fill(&mut dst[..w], <T::Wide>::ZERO);
     let batch_j = if w == u.inner {
         (stage.len() / w).max(1)
     } else {
@@ -1112,7 +1137,7 @@ fn tiled_chunk_exp_sum<'a, T: Real>(
             let e = exp_slots(s, e_dst);
             for e_row in e.chunks_exact(w) {
                 for (a, &v) in sm.iter_mut().zip(e_row) {
-                    *a += v;
+                    *a += v.widen();
                 }
             }
             j += bj;
@@ -1164,7 +1189,7 @@ fn tiled_chunk_exp_sum<'a, T: Real>(
         let s = unsafe { init(s_dst) };
         let e = exp_slots(s, e_dst);
         for (a, &v) in sm.iter_mut().zip(e.iter()) {
-            *a += v;
+            *a += v.widen();
         }
     }
     sm
@@ -1214,14 +1239,15 @@ fn tiled_long_forward<T: Real>(
 ) {
     let c = chunk_elems::<T>();
     let w = u.width;
+    let wlen = wide_len::<T>(u.block);
     let (mx, rest) = region.split_at_mut(u.block);
-    let (sm, rest) = rest.split_at_mut(u.block);
-    let (chunk_acc, stage) = rest.split_at_mut(u.block);
+    let (sm_raw, rest) = rest.split_at_mut(wlen);
+    let (chunk_raw, stage) = rest.split_at_mut(wlen);
     let mx = fill(&mut mx[..w], T::NEG_INFINITY);
     let mut j0 = 0;
     while j0 < u.axis_len {
         let j1 = (j0 + c).min(u.axis_len);
-        let p = tiled_chunk_max(u, j0, j1, x, mask, ob, chunk_acc);
+        let p = tiled_chunk_max(u, j0, j1, x, mask, ob, &mut chunk_raw[..w]);
         for (m, &v) in mx.iter_mut().zip(p.iter()) {
             *m = nan_max(*m, v);
         }
@@ -1230,7 +1256,8 @@ fn tiled_long_forward<T: Real>(
     for m in mx.iter_mut() {
         *m = clamp_max(*m);
     }
-    let sm = fill(&mut sm[..w], T::ZERO);
+    let sm = &mut wide_zeros::<T>(sm_raw, u.block)[..w];
+    let chunk_acc = &mut wide_slots::<T>(chunk_raw, u.block)[..w];
     let mut j0 = 0;
     while j0 < u.axis_len {
         let j1 = (j0 + c).min(u.axis_len);
@@ -1240,19 +1267,20 @@ fn tiled_long_forward<T: Real>(
         }
         j0 = j1;
     }
-    for a in sm.iter_mut() {
+    let sums = T::narrow_in_place(sm);
+    for a in sums.iter_mut() {
         *a = clamp_sum(*a);
     }
     let factor: &[T] = if spec.log {
         let ls = &mut stage[..w];
-        assert!(T::log_into(sm, ls), "equal lengths");
+        assert!(T::log_into(sums, ls), "equal lengths");
         // SAFETY: `log_into` wrote every slot of `ls`.
         unsafe { init(ls) }
     } else {
-        for a in sm.iter_mut() {
+        for a in sums.iter_mut() {
             *a = T::ONE / *a;
         }
-        sm
+        sums
     };
     tiled_chunk_finish(spec.log, u, 0, u.axis_len, y_ptr, factor);
 }
@@ -1269,8 +1297,7 @@ fn tiled_forward<'m, T: Real>(
 ) {
     let w = u.width;
     let (mx, rest) = region.split_at_mut(u.block);
-    let (sm, rest) = rest.split_at_mut(u.block);
-    let (tmp, rest) = rest.split_at_mut(u.block);
+    let (sm, tmp) = rest.split_at_mut(wide_len::<T>(u.block));
     let mx = fill(&mut mx[..w], T::NEG_INFINITY);
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
@@ -1289,7 +1316,8 @@ fn tiled_forward<'m, T: Real>(
     for m in mx.iter_mut() {
         *m = clamp_max(*m);
     }
-    let sm = fill(&mut sm[..w], T::ZERO);
+    let sm = wide_zeros::<T>(sm, u.block);
+    let sm = &mut sm[..w];
     let tmp = &mut tmp[..w];
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
@@ -1299,7 +1327,7 @@ fn tiled_forward<'m, T: Real>(
         // The shifted row goes to `y` for `log` (finished in place, so the mask is read in
         // two passes, not three), to `tmp` otherwise (`exp` lands in `y`).
         let (s_dst, e_dst) = if spec.log {
-            (&mut *yr, &mut rest[..w])
+            (&mut *yr, &mut *tmp)
         } else {
             (&mut *tmp, &mut *yr)
         };
@@ -1318,17 +1346,17 @@ fn tiled_forward<'m, T: Real>(
         let s = unsafe { init(s_dst) };
         let e = exp_slots(s, e_dst);
         for (a, &v) in sm.iter_mut().zip(e.iter()) {
-            *a += v;
+            *a += v.widen();
         }
     }
-    for a in sm.iter_mut() {
+    let sums = T::narrow_in_place(sm);
+    for a in sums.iter_mut() {
         *a = clamp_sum(*a);
     }
     if spec.log {
-        let ls = &mut rest[..w];
-        assert!(T::log_into(sm, ls), "equal lengths");
-        // SAFETY: `log_into` returned `true`, so every slot of `ls` was written.
-        let ls = unsafe { init(ls) };
+        assert!(T::log_into(sums, tmp), "equal lengths");
+        // SAFETY: `log_into` returned `true`, so every slot of `tmp` was written.
+        let ls = unsafe { init(tmp) };
         for j in 0..u.axis_len {
             // SAFETY: as in the exp pass; that pass initialized every slot of the row.
             let yr = unsafe { init(slots(y_ptr, u.at(j), w)) };
@@ -1338,13 +1366,13 @@ fn tiled_forward<'m, T: Real>(
         }
     } else {
         // Multiply by the reciprocal, as `scale_row`.
-        for a in sm.iter_mut() {
+        for a in sums.iter_mut() {
             *a = T::ONE / *a;
         }
         for j in 0..u.axis_len {
             // SAFETY: as in the exp pass; the exp pass initialized every slot of the row.
             let yr = unsafe { init(slots(y_ptr, u.at(j), w)) };
-            for (v, &r) in yr.iter_mut().zip(sm.iter()) {
+            for (v, &r) in yr.iter_mut().zip(sums.iter()) {
                 *v = *v * r;
             }
         }

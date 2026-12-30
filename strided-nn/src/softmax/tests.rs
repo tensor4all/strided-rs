@@ -183,15 +183,16 @@ fn shift_group_f32_reference(src: &[f32], dst: &mut [f32], axis_len: usize) {
     }
 }
 
-/// Scalar `data /= sum(data)` per slice: the reference for the vector kernel.
+/// Scalar `data /= sum(data)` per slice, with the sum in `f64`: the reference for the
+/// vector kernel.
 fn scale_group_f32_reference(data: &mut [f32], axis_len: usize) {
     for slice in data.chunks_mut(axis_len) {
-        let sum: f32 = slice.iter().copied().sum();
+        let sum: f64 = slice.iter().map(|&value| f64::from(value)).sum();
         let safe_sum = if sum.is_nan() {
             sum
         } else {
-            sum.max(f32::MIN_POSITIVE)
-        };
+            sum.max(f64::from(f32::MIN_POSITIVE))
+        } as f32;
         for value in slice.iter_mut() {
             *value /= safe_sum;
         }

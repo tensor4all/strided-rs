@@ -28,7 +28,9 @@
 //! `sum' = max(sum_j exp(s), MIN_POSITIVE)` (NaN-propagating), then `y = exp(s) * (1 / sum')`
 //! (the reciprocal times each element, as PyTorch's CPU softmax: within one extra rounding of
 //! the true quotient, and a per-element divide costs more than the `exp` pass) or, with `log`,
-//! `y = s - log(sum')`. An all-masked or all-`-inf` row gives `y = 0` /
+//! `y = s - log(sum')`. The forward row sum `sum_j exp(s)` is accumulated in `f64` for `f32`
+//! and `f64` alike, then narrowed once to `T` before the clamp, the reciprocal / `log`, and the
+//! scaling. An all-masked or all-`-inf` row gives `y = 0` /
 //! `-inf`; a participating `NaN` or `+inf` makes the row `NaN` (a `NaN` reaches `sum'` through
 //! `exp(s)`, whether or not the maximum skipped it). `exp` and `log` are `elem-simd-math`'s.
 //!
@@ -46,12 +48,13 @@
 //!
 //! # Determinism, long rows and the thread split
 //!
-//! - A row's reduction order depends on the shape only. Contiguous rows sum in eight fixed
-//!   lane accumulators per chunk; a **long** row (more than [`ROW_CHUNK_BYTES`] of data, i.e.,
-//!   `axis_len > chunk_elems::<T>()`) is reduced chunk by chunk of [`ROW_CHUNK_BYTES`], each
-//!   chunk in eight lanes (contiguous) or source order per column (tiled), the chunk partials
-//!   merged in ascending order, and its passes re-read `x` (exact multi-pass, no online
-//!   recurrence). Short tiled rows sum per column in source order `j = 0, 1, ...`.
+//! - A row's reduction order depends on the shape only. Forward row sums accumulate in `f64`
+//!   for `f32` and `f64` alike: contiguous rows in eight fixed lane accumulators per chunk; a
+//!   **long** row (more than [`ROW_CHUNK_BYTES`] of data, i.e., `axis_len > chunk_elems::<T>()`)
+//!   is reduced chunk by chunk of [`ROW_CHUNK_BYTES`], each chunk in eight lanes (contiguous) or
+//!   source order per column (tiled), the chunk partials merged in ascending order, and its
+//!   passes re-read `x` (exact multi-pass, no online recurrence). Short tiled rows sum per
+//!   column in source order `j = 0, 1, ...`. The VJP sums follow the same order in `f64`.
 //! - **Thread split.** Short rows are split across threads as groups of whole rows (contiguous)
 //!   or `(outer slab, column block)` pairs (tiled). Long rows split whole units across threads
 //!   when there are at least as many units as workers; when fewer units than workers exist
@@ -429,16 +432,6 @@ pub(crate) fn run_flat_units<F: Fn(usize, usize, usize) + Sync>(
                 }
             }
         });
-}
-
-/// Slots of `T` that hold `len` values of `T::Wide` wherever the region starts: the values
-/// themselves plus the padding up to the wider alignment.
-pub(crate) fn wide_len<T: crate::real::Real>(len: usize) -> usize {
-    if len == 0 {
-        return 0;
-    }
-    let ratio = core::mem::size_of::<T::Wide>() / core::mem::size_of::<T>();
-    len.saturating_mul(ratio).saturating_add(ratio - 1)
 }
 
 /// `len` uninitialized `T::Wide` slots inside `region` (`region.len() >= wide_len::<T>(len)`).
