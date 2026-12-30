@@ -28,7 +28,8 @@ pub trait Real:
     /// The smallest positive normal value.
     const MIN_POSITIVE: Self;
     const NAN: Self;
-    /// The type the softmax VJP accumulates its row sums in: `f64` for both element types.
+    /// The type the softmax forward and VJP accumulate their row sums in: `f64` for both
+    /// element types.
     type Wide: Real;
     fn widen(self) -> Self::Wide;
     fn narrow(wide: Self::Wide) -> Self;
@@ -121,6 +122,31 @@ fn narrow_in_place_f32(wide: &mut [f64]) -> &mut [f32] {
 #[inline(always)]
 fn reduce_lanes<T: Real>(acc: [T; 8]) -> T {
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
+/// Slots of `T` that hold `len` values of `T::Wide` wherever the region starts: the values
+/// themselves plus the padding up to the wider alignment.
+#[inline(always)]
+pub(crate) fn wide_len<T: Real>(len: usize) -> usize {
+    let ratio = core::mem::size_of::<T::Wide>() / core::mem::size_of::<T>();
+    len * ratio + (ratio - 1)
+}
+
+/// `len` `T::Wide` values at the widest-aligned start of `region` (`wide_len::<T>(len)` slots).
+///
+/// # Safety
+/// `region.len()` must be `wide_len::<T>(len)`, and the caller must initialize the returned
+/// values before reading them (they overlap the `T` slots of `region`).
+#[inline(always)]
+pub(crate) unsafe fn wide_slots<T: Real>(region: &mut [T], len: usize) -> &mut [T::Wide] {
+    debug_assert_eq!(region.len(), wide_len::<T>(len));
+    let align = core::mem::align_of::<T::Wide>();
+    let skip = (region.as_ptr() as usize).wrapping_neg() % align / core::mem::size_of::<T>();
+    let region = &mut region[skip..];
+    assert!(core::mem::size_of_val(region) >= len * core::mem::size_of::<T::Wide>());
+    // SAFETY: the start is aligned for `T::Wide`, the length was just checked, and the borrow
+    // of `region` is carried over.
+    unsafe { core::slice::from_raw_parts_mut(region.as_mut_ptr().cast::<T::Wide>(), len) }
 }
 
 /// `sum_i f(i)` for `i in 0..n` over eight fixed lanes.

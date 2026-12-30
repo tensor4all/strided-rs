@@ -61,9 +61,9 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
   them without per-element bounds checks; their sums keep a fixed eight-lane or source order, so
   the level does not change a result. `NormRow` is not dispatched: dispatch alone made several
   `NormRow` loops slower, so they need the same rewrite and a measurement first.
-- `strided-nn`'s `f32` max/sum reductions do not auto-vectorize without fast-math, so they are
-  written over pulp's generic vectors (`splat`/`max`/`add`/`div`/`reduce_*`). One kernel serves
-  every level. Its sum order depends on the lane count, as it did with the earlier AVX2 kernel.
+- `strided-nn`'s `f32` max and scale reductions do not auto-vectorize without fast-math, so
+  they are written over pulp's generic vectors (`splat`/`max`/`div`). The `f32` forward sum
+  accumulates in `f64` over eight fixed lanes, so its order does not depend on the level.
 
 ## Regression check
 
