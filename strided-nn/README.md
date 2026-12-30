@@ -8,7 +8,8 @@ Kernels:
   rows), with uninitialized caller scratch: `softmax_row_forward` / `softmax_row_vjp` (softmax, log-softmax, and their
   masked variants through a byte `MaskRef` with broadcast offsets) and `norm_row_forward` / `norm_row_vjp_input` /
   `norm_row_vjp_params` (LayerNorm and RMSNorm with optional weight, bias and row statistics). Long rows are reduced in
-  fixed chunks; rows, never a row, are split across threads.
+  fixed 32 KiB chunks and split across threads at those chunks when fewer rows than workers exist, merging partials in
+  ascending order so results are bit-identical at every thread count.
 - `softmax_axis0_{f32,f64}`: axis-0 softmax (below).
 - `softmax_axis_{f32,f64}` / `softmax_vjp_axis_{f32,f64}`: softmax and its VJP over the middle axis of a column-major
   `[inner, axis_len, outer]` slice (`inner == 1` is `softmax_axis0`; `inner > 1` walks the strided axis without a copy).

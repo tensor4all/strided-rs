@@ -7,8 +7,8 @@ use strided_basic::Exec;
 
 use super::softmax::row_sum;
 use super::{
-    chunk_elems, elements, fill, init, run_units, slots, AxisShape, NormEntry, NormRow, NormStats,
-    NormStatsRef, RowFloat, Schedule, PARAM_CHUNK,
+    chunk_elems, elements, fill, init, run_flat_units, run_units, slots, split_width, AxisShape,
+    NormEntry, NormRow, NormStats, NormStatsRef, RowFloat, Schedule, PARAM_CHUNK,
 };
 use crate::error::NormError;
 use crate::real::{lane_sum, Real};
@@ -17,12 +17,31 @@ const CLASS: KernelClass = KernelClass::Reduce;
 /// Columns (`j`) per task when the parameter-VJP chunk partials are combined.
 const COLUMN_BLOCK: usize = 64;
 
-/// Scratch elements one task of `entry` needs (forward and input VJP).
-fn per_task(shape: AxisShape, s: &Schedule) -> usize {
+/// Scratch elements one task of `entry` needs in whole-unit mode (forward and input VJP).
+fn per_task<T: Real>(shape: AxisShape, entry: NormEntry, s: &Schedule) -> usize {
     if shape.inner == 1 {
         0
-    } else {
+    } else if shape.axis_len <= chunk_elems::<T>() {
         2 * s.block
+    } else {
+        match entry {
+            NormEntry::Forward | NormEntry::VjpInput => 3 * s.block,
+            NormEntry::VjpParams => 0,
+        }
+    }
+}
+
+/// Scratch elements for split-row mode on a long row (`shape.axis_len > chunk_elems::<T>()`).
+fn split_scratch_len<T: Real>(spec: NormRow, shape: AxisShape, entry: NormEntry) -> usize {
+    let chunks = shape.axis_len.div_ceil(chunk_elems::<T>());
+    let rows = shape.inner.saturating_mul(shape.outer);
+    let partials = chunks.saturating_mul(rows);
+    match entry {
+        NormEntry::Forward => partials.saturating_add(rows.saturating_mul(2)),
+        NormEntry::VjpInput => {
+            partials.saturating_add(rows.saturating_mul(1 + usize::from(spec.center)))
+        }
+        NormEntry::VjpParams => 0,
     }
 }
 
@@ -39,9 +58,11 @@ fn params_len(shape: AxisShape, planes: usize) -> Option<usize> {
 /// Elements of caller scratch `entry` of `spec` needs over `shape` when its [`Exec`] has the
 /// given `budget` (saturating at `usize::MAX`).
 ///
-/// Contiguous rows (`inner == 1`) need none for the forward and the input VJP; tiled rows need
-/// two block-width rows of column statistics per task. The parameter VJP needs
-/// `ceil(outer / PARAM_CHUNK) * axis_len` per output, reported here for both `dweight` and
+/// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) need none for the forward and
+/// the input VJP; short tiled rows need two block-width rows of column statistics per task. Long
+/// rows (`axis_len > chunk_elems`) need extra scratch for chunk partials when `budget` exceeds
+/// the whole-unit count (or for per-task chunk accumulators on tiled rows). The parameter VJP
+/// needs `ceil(outer / PARAM_CHUNK) * axis_len` per output, reported here for both `dweight` and
 /// `dbias` (half is enough when only one is requested).
 ///
 /// # Examples
@@ -60,15 +81,20 @@ pub fn norm_row_scratch_len<T: RowFloat>(
     entry: NormEntry,
     budget: usize,
 ) -> usize {
-    let _ = spec;
     if elements::<T>(shape).is_none_or(|n| n == 0) {
         return 0;
     }
     match entry {
         NormEntry::VjpParams => params_len(shape, 2).unwrap_or(usize::MAX),
         NormEntry::Forward | NormEntry::VjpInput => {
-            let s = Schedule::of::<T>(shape, budget);
-            s.scratch_len(per_task(shape, &s), budget)
+            let b = budget.max(1);
+            let s = Schedule::of::<T>(shape, b);
+            let whole = s.scratch_len(per_task::<T>(shape, entry, &s), b);
+            if shape.axis_len > chunk_elems::<T>() && s.units < b {
+                whole.max(split_scratch_len::<T>(spec, shape, entry))
+            } else {
+                whole
+            }
         }
     }
 }
@@ -173,7 +199,7 @@ pub fn norm_row_forward<T: RowFloat>(
     y: &mut [MaybeUninit<T>],
     stats: Option<NormStats<'_, T>>,
     scratch: &mut [MaybeUninit<T>],
-    exec: Exec<'_>,
+    mut exec: Exec<'_>,
 ) -> Result<(), NormError> {
     let (len, rows) = shape_of::<T>(shape)?;
     check_len("x", len, x.len())?;
@@ -199,14 +225,55 @@ pub fn norm_row_forward<T: RowFloat>(
         }
         return Ok(());
     }
-    let sched = Schedule::of::<T>(shape, exec.budget().get());
-    let per = per_task(shape, &sched);
+    let c = chunk_elems::<T>();
     let n = shape.axis_len;
+    let sched = Schedule::of::<T>(shape, exec.budget().get());
     let y_ptr = SendPtr(y.as_mut_ptr());
     let mean_ptr = mean.map(|m| SendPtr(m.as_mut_ptr()));
     let inv_ptr = inv.map(|s| SendPtr(s.as_mut_ptr()));
-    let s_ptr = SendPtr(scratch.as_mut_ptr());
     let center = spec.center;
+    if n > c {
+        let sections = if center { 3 } else { 2 };
+        let width = split_width(&exec, CLASS, len, sections);
+        let need = split_scratch_len::<T>(spec, shape, NormEntry::Forward);
+        if sched.units < width && scratch.len() >= need {
+            if shape.inner == 1 {
+                split_contiguous_norm_forward(
+                    center,
+                    shape,
+                    eps,
+                    x,
+                    weight,
+                    bias,
+                    y_ptr,
+                    mean_ptr,
+                    inv_ptr,
+                    scratch,
+                    width,
+                    exec.reborrow(),
+                );
+            } else {
+                split_tiled_norm_forward(
+                    center,
+                    shape,
+                    &sched,
+                    eps,
+                    x,
+                    weight,
+                    bias,
+                    y_ptr,
+                    mean_ptr,
+                    inv_ptr,
+                    scratch,
+                    width,
+                    exec.reborrow(),
+                );
+            }
+            return Ok(());
+        }
+    }
+    let per = per_task::<T>(shape, NormEntry::Forward, &sched);
+    let s_ptr = SendPtr(scratch.as_mut_ptr());
     let write_stat = |p: Option<SendPtr<T>>, r: usize, v: T| {
         if let Some(p) = p {
             // SAFETY: the statistics hold `rows` elements (checked) and `r < rows`; every row
@@ -247,24 +314,65 @@ pub fn norm_row_forward<T: RowFloat>(
                     let base = slab * shape.inner * n + col;
                     let at = |j: usize| base + j * shape.inner;
                     let count = T::from_usize(n);
-                    let (mr, sr) = region.split_at_mut(sched.block);
+                    let (mr, rest) = region.split_at_mut(sched.block);
+                    let (sr, chunk_p) = rest.split_at_mut(sched.block);
                     let mr = fill(&mut mr[..w], T::ZERO);
                     let sr = fill(&mut sr[..w], T::ZERO);
-                    if center {
-                        for j in 0..n {
-                            for (a, &v) in mr.iter_mut().zip(&x[at(j)..at(j) + w]) {
-                                *a += v;
+                    if n > c {
+                        if center {
+                            let mut j0 = 0;
+                            while j0 < n {
+                                let j1 = (j0 + c).min(n);
+                                let p = fill(&mut chunk_p[..w], T::ZERO);
+                                for j in j0..j1 {
+                                    for (a, &v) in p.iter_mut().zip(&x[at(j)..at(j) + w]) {
+                                        *a += v;
+                                    }
+                                }
+                                for (a, &v) in mr.iter_mut().zip(p.iter()) {
+                                    *a += v;
+                                }
+                                j0 = j1;
+                            }
+                            for a in mr.iter_mut() {
+                                *a = *a / count;
                             }
                         }
-                        for a in mr.iter_mut() {
-                            *a = *a / count;
+                        let mut j0 = 0;
+                        while j0 < n {
+                            let j1 = (j0 + c).min(n);
+                            let p = fill(&mut chunk_p[..w], T::ZERO);
+                            for j in j0..j1 {
+                                for ((a, &m), &v) in
+                                    p.iter_mut().zip(mr.iter()).zip(&x[at(j)..at(j) + w])
+                                {
+                                    let d = v - m;
+                                    *a += d * d;
+                                }
+                            }
+                            for (a, &v) in sr.iter_mut().zip(p.iter()) {
+                                *a += v;
+                            }
+                            j0 = j1;
                         }
-                    }
-                    for j in 0..n {
-                        for ((a, &m), &v) in sr.iter_mut().zip(mr.iter()).zip(&x[at(j)..at(j) + w])
-                        {
-                            let d = v - m;
-                            *a += d * d;
+                    } else {
+                        if center {
+                            for j in 0..n {
+                                for (a, &v) in mr.iter_mut().zip(&x[at(j)..at(j) + w]) {
+                                    *a += v;
+                                }
+                            }
+                            for a in mr.iter_mut() {
+                                *a = *a / count;
+                            }
+                        }
+                        for j in 0..n {
+                            for ((a, &m), &v) in
+                                sr.iter_mut().zip(mr.iter()).zip(&x[at(j)..at(j) + w])
+                            {
+                                let d = v - m;
+                                *a += d * d;
+                            }
                         }
                     }
                     for a in sr.iter_mut() {
@@ -291,6 +399,267 @@ pub fn norm_row_forward<T: RowFloat>(
         },
     )
     .map_err(|(need, got)| NormError::ScratchTooSmall { need, got })
+}
+
+/// Split-row contiguous long-row `NormRow` forward.
+#[allow(clippy::too_many_arguments)]
+fn split_contiguous_norm_forward<T: Real>(
+    center: bool,
+    shape: AxisShape,
+    eps: T,
+    x: &[T],
+    weight: Option<&[T]>,
+    bias: Option<&[T]>,
+    y_ptr: SendPtr<MaybeUninit<T>>,
+    mean_ptr: Option<SendPtr<T>>,
+    inv_ptr: Option<SendPtr<T>>,
+    scratch: &mut [MaybeUninit<T>],
+    width: usize,
+    mut exec: Exec<'_>,
+) {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    let outer = shape.outer;
+    let chunks = n.div_ceil(c);
+    let total_chunks = outer * chunks;
+    let count = T::from_usize(n);
+    let (partials, rest) = scratch.split_at_mut(total_chunks);
+    let (means_raw, rest) = rest.split_at_mut(outer);
+    let (invs_raw, _) = rest.split_at_mut(outer);
+    let p_ptr = SendPtr(partials.as_mut_ptr());
+
+    let means: &[T] = if center {
+        run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
+            for u in u0..u1 {
+                let (o, ch) = (u / chunks, u % chunks);
+                let lo = ch * c;
+                let w = c.min(n - lo);
+                let xr = &x[o * n + lo..o * n + lo + w];
+                let s = lane_sum(w, |k| xr[k]);
+                // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
+                unsafe { (*p_ptr.as_ptr().add(u)).write(s) };
+            }
+        });
+        // SAFETY: every slot of `partials` was written above.
+        let p_init = unsafe { init(partials) };
+        for o in 0..outer {
+            let mut total = T::ZERO;
+            for &p in &p_init[o * chunks..(o + 1) * chunks] {
+                total += p;
+            }
+            let m = total / count;
+            means_raw[o].write(m);
+            if let Some(mp) = mean_ptr {
+                // SAFETY: `mean.len() == outer` was checked and `o < outer`.
+                unsafe { *mp.as_ptr().add(o) = m };
+            }
+        }
+        // SAFETY: every mean was just written.
+        unsafe { init(means_raw) }
+    } else {
+        let z = fill(means_raw, T::ZERO);
+        if let Some(mp) = mean_ptr {
+            for o in 0..outer {
+                // SAFETY: `mean.len() == outer` was checked and `o < outer`.
+                unsafe { *mp.as_ptr().add(o) = T::ZERO };
+            }
+        }
+        z
+    };
+
+    run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
+        for u in u0..u1 {
+            let (o, ch) = (u / chunks, u % chunks);
+            let lo = ch * c;
+            let w = c.min(n - lo);
+            let xr = &x[o * n + lo..o * n + lo + w];
+            let m = means[o];
+            let s = if center {
+                lane_sum(w, |k| (xr[k] - m) * (xr[k] - m))
+            } else {
+                lane_sum(w, |k| xr[k] * xr[k])
+            };
+            // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
+            unsafe { (*p_ptr.as_ptr().add(u)).write(s) };
+        }
+    });
+    // SAFETY: every slot of `partials` was written above.
+    let p_init = unsafe { init(partials) };
+    for o in 0..outer {
+        let mut total = T::ZERO;
+        for &p in &p_init[o * chunks..(o + 1) * chunks] {
+            total += p;
+        }
+        let inv = T::ONE / (total / count + eps).sqrt();
+        invs_raw[o].write(inv);
+        if let Some(ip) = inv_ptr {
+            // SAFETY: `inv.len() == outer` was checked and `o < outer`.
+            unsafe { *ip.as_ptr().add(o) = inv };
+        }
+    }
+    // SAFETY: every inv was just written.
+    let invs: &[T] = unsafe { init(invs_raw) };
+
+    run_flat_units(total_chunks, width, exec, false, |_, u0, u1| {
+        for u in u0..u1 {
+            let (o, ch) = (u / chunks, u % chunks);
+            let lo = ch * c;
+            let w = c.min(n - lo);
+            let xr = &x[o * n + lo..o * n + lo + w];
+            let (m, s) = (means[o], invs[o]);
+            // SAFETY: `(o, ch)` spans lie inside `y` and are disjoint across `u`.
+            let yr = unsafe { slots(y_ptr, o * n + lo, w) };
+            for (k, (slot, &v)) in yr.iter_mut().zip(xr).enumerate() {
+                let j = lo + k;
+                slot.write(affine(v, m, s, weight.map(|wt| wt[j]), bias.map(|b| b[j])));
+            }
+        }
+    });
+}
+
+/// Split-row tiled long-row `NormRow` forward.
+#[allow(clippy::too_many_arguments)]
+fn split_tiled_norm_forward<T: Real>(
+    center: bool,
+    shape: AxisShape,
+    sched: &Schedule,
+    eps: T,
+    x: &[T],
+    weight: Option<&[T]>,
+    bias: Option<&[T]>,
+    y_ptr: SendPtr<MaybeUninit<T>>,
+    mean_ptr: Option<SendPtr<T>>,
+    inv_ptr: Option<SendPtr<T>>,
+    scratch: &mut [MaybeUninit<T>],
+    width: usize,
+    mut exec: Exec<'_>,
+) {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    let inner = shape.inner;
+    let outer = shape.outer;
+    let chunks = n.div_ceil(c);
+    let rows = outer * inner;
+    let total_units = sched.units * chunks;
+    let count = T::from_usize(n);
+    let (partials, rest) = scratch.split_at_mut(chunks * rows);
+    let (means_raw, rest) = rest.split_at_mut(rows);
+    let (invs_raw, _) = rest.split_at_mut(rows);
+    let p_ptr = SendPtr(partials.as_mut_ptr());
+
+    let means: &[T] = if center {
+        run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
+            for idx in u0..u1 {
+                let (tu, ch) = (idx / chunks, idx % chunks);
+                let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+                let col = b * sched.block;
+                let w = sched.block.min(inner - col);
+                let base = slab * inner * n + col;
+                let j0 = ch * c;
+                let j1 = (j0 + c).min(n);
+                let p_off = (slab * chunks + ch) * inner + col;
+                // SAFETY: disjoint per `(tu, ch)` inside `partials`.
+                let p = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
+                for j in j0..j1 {
+                    let at = base + j * inner;
+                    for (a, &v) in p.iter_mut().zip(&x[at..at + w]) {
+                        *a += v;
+                    }
+                }
+            }
+        });
+        // SAFETY: Pass 1 wrote every slot of `partials`.
+        let p_init = unsafe { init(partials) };
+        let ms = fill(means_raw, T::ZERO);
+        for slab in 0..outer {
+            let dst = &mut ms[slab * inner..(slab + 1) * inner];
+            for ch in 0..chunks {
+                let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
+                for (a, &v) in dst.iter_mut().zip(p) {
+                    *a += v;
+                }
+            }
+            for a in dst.iter_mut() {
+                *a = *a / count;
+            }
+        }
+        if let Some(mp) = mean_ptr {
+            for (r, &m) in ms.iter().enumerate() {
+                // SAFETY: `mean.len() == rows` was checked.
+                unsafe { *mp.as_ptr().add(r) = m };
+            }
+        }
+        ms
+    } else {
+        fill(means_raw, T::ZERO)
+    };
+
+    run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
+        for idx in u0..u1 {
+            let (tu, ch) = (idx / chunks, idx % chunks);
+            let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+            let col = b * sched.block;
+            let w = sched.block.min(inner - col);
+            let base = slab * inner * n + col;
+            let j0 = ch * c;
+            let j1 = (j0 + c).min(n);
+            let mr = &means[slab * inner + col..slab * inner + col + w];
+            let p_off = (slab * chunks + ch) * inner + col;
+            // SAFETY: disjoint per `(tu, ch)` inside `partials`.
+            let p = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
+            for j in j0..j1 {
+                let at = base + j * inner;
+                for ((a, &m), &v) in p.iter_mut().zip(mr.iter()).zip(&x[at..at + w]) {
+                    let d = v - m;
+                    *a += d * d;
+                }
+            }
+        }
+    });
+    // SAFETY: Pass 2 wrote every slot of `partials`.
+    let p_init = unsafe { init(partials) };
+    let invs = fill(invs_raw, T::ZERO);
+    for slab in 0..outer {
+        let dst = &mut invs[slab * inner..(slab + 1) * inner];
+        for ch in 0..chunks {
+            let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
+            for (a, &v) in dst.iter_mut().zip(p) {
+                *a += v;
+            }
+        }
+        for a in dst.iter_mut() {
+            *a = T::ONE / (*a / count + eps).sqrt();
+        }
+    }
+    if let Some(ip) = inv_ptr {
+        for (r, &s) in invs.iter().enumerate() {
+            // SAFETY: `inv.len() == rows` was checked.
+            unsafe { *ip.as_ptr().add(r) = s };
+        }
+    }
+
+    run_flat_units(total_units, width, exec, false, |_, u0, u1| {
+        for idx in u0..u1 {
+            let (tu, ch) = (idx / chunks, idx % chunks);
+            let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+            let col = b * sched.block;
+            let w = sched.block.min(inner - col);
+            let base = slab * inner * n + col;
+            let j0 = ch * c;
+            let j1 = (j0 + c).min(n);
+            let mr = &means[slab * inner + col..slab * inner + col + w];
+            let sr = &invs[slab * inner + col..slab * inner + col + w];
+            for j in j0..j1 {
+                let at = base + j * inner;
+                let (wj, bj) = (weight.map(|v| v[j]), bias.map(|v| v[j]));
+                // SAFETY: disjoint per `(tu, ch, j)` inside `y`.
+                let yr = unsafe { slots(y_ptr, at, w) };
+                for (k, (slot, &v)) in yr.iter_mut().zip(&x[at..at + w]).enumerate() {
+                    slot.write(affine(v, mr[k], sr[k], wj, bj));
+                }
+            }
+        }
+    });
 }
 
 /// Check the saved statistics against `rows`; returns the means (zeros for RMSNorm).
@@ -336,7 +705,7 @@ pub fn norm_row_vjp_input<T: RowFloat>(
     dy: &[T],
     dx: &mut [MaybeUninit<T>],
     scratch: &mut [MaybeUninit<T>],
-    exec: Exec<'_>,
+    mut exec: Exec<'_>,
 ) -> Result<(), NormError> {
     let (len, rows) = shape_of::<T>(shape)?;
     check_len("x", len, x.len())?;
@@ -348,14 +717,52 @@ pub fn norm_row_vjp_input<T: RowFloat>(
         return Ok(());
     }
     let inv = stats.inv;
-    let sched = Schedule::of::<T>(shape, exec.budget().get());
-    let per = per_task(shape, &sched);
-    let n = shape.axis_len;
     let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    let sched = Schedule::of::<T>(shape, exec.budget().get());
+    let dx_ptr = SendPtr(dx.as_mut_ptr());
+    if n > c {
+        let sections = if spec.center { 3 } else { 2 };
+        let width = split_width(&exec, CLASS, len, sections);
+        let need = split_scratch_len::<T>(spec, shape, NormEntry::VjpInput);
+        if sched.units < width && scratch.len() >= need {
+            if shape.inner == 1 {
+                split_contiguous_norm_vjp_input(
+                    spec.center,
+                    shape,
+                    x,
+                    mean,
+                    inv,
+                    weight,
+                    dy,
+                    dx_ptr,
+                    scratch,
+                    width,
+                    exec.reborrow(),
+                );
+            } else {
+                split_tiled_norm_vjp_input(
+                    spec.center,
+                    shape,
+                    &sched,
+                    x,
+                    mean,
+                    inv,
+                    weight,
+                    dy,
+                    dx_ptr,
+                    scratch,
+                    width,
+                    exec.reborrow(),
+                );
+            }
+            return Ok(());
+        }
+    }
+    let per = per_task::<T>(shape, NormEntry::VjpInput, &sched);
     let count = T::from_usize(n);
     let center = spec.center;
     let mu = |r: usize| mean.map_or(T::ZERO, |m| m[r]);
-    let dx_ptr = SendPtr(dx.as_mut_ptr());
     let s_ptr = SendPtr(scratch.as_mut_ptr());
     run_units(
         sched.units,
@@ -395,7 +802,8 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                     let base = slab * shape.inner * n + col;
                     let at = |j: usize| base + j * shape.inner;
                     let r0 = slab * shape.inner + col;
-                    let (ag, agx) = region.split_at_mut(sched.block);
+                    let (ag, rest) = region.split_at_mut(sched.block);
+                    let (agx, chunk_p) = rest.split_at_mut(sched.block);
                     let agx = fill(&mut agx[..w], T::ZERO);
                     // Per-column statistics of the block, sliced once. Without a weight
                     // `g = dy * 1` and without a mean `x - 0` are exact, so the loops below
@@ -403,19 +811,48 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                     let invs = &inv[r0..r0 + w];
                     let means = mean.map(|m| &m[r0..r0 + w]);
                     let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
-                    for j in 0..n {
-                        let wj = wt(j);
-                        let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
-                        match means {
-                            Some(ms) => {
-                                for k in 0..w {
-                                    let g = gr[k] * wj;
-                                    agx[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                    if n > c {
+                        let mut j0 = 0;
+                        while j0 < n {
+                            let j1 = (j0 + c).min(n);
+                            let p = fill(&mut chunk_p[..w], T::ZERO);
+                            for j in j0..j1 {
+                                let wj = wt(j);
+                                let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                                match means {
+                                    Some(ms) => {
+                                        for k in 0..w {
+                                            let g = gr[k] * wj;
+                                            p[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                                        }
+                                    }
+                                    None => {
+                                        for k in 0..w {
+                                            p[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                                        }
+                                    }
                                 }
                             }
-                            None => {
-                                for k in 0..w {
-                                    agx[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                            for (a, &v) in agx.iter_mut().zip(p.iter()) {
+                                *a += v;
+                            }
+                            j0 = j1;
+                        }
+                    } else {
+                        for j in 0..n {
+                            let wj = wt(j);
+                            let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                            match means {
+                                Some(ms) => {
+                                    for k in 0..w {
+                                        let g = gr[k] * wj;
+                                        agx[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                                    }
+                                }
+                                None => {
+                                    for k in 0..w {
+                                        agx[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                                    }
                                 }
                             }
                         }
@@ -425,12 +862,32 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                     }
                     let ag = if let Some(ms) = means {
                         let ag = fill(&mut ag[..w], T::ZERO);
-                        for j in 0..n {
-                            let wj = wt(j);
-                            let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
-                            for k in 0..w {
-                                let g = gr[k] * wj;
-                                ag[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                        if n > c {
+                            let mut j0 = 0;
+                            while j0 < n {
+                                let j1 = (j0 + c).min(n);
+                                let p = fill(&mut chunk_p[..w], T::ZERO);
+                                for j in j0..j1 {
+                                    let wj = wt(j);
+                                    let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                                    for k in 0..w {
+                                        let g = gr[k] * wj;
+                                        p[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                                    }
+                                }
+                                for (a, &v) in ag.iter_mut().zip(p.iter()) {
+                                    *a += v;
+                                }
+                                j0 = j1;
+                            }
+                        } else {
+                            for j in 0..n {
+                                let wj = wt(j);
+                                let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                                for k in 0..w {
+                                    let g = gr[k] * wj;
+                                    ag[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                                }
                             }
                         }
                         for a in ag.iter_mut() {
@@ -468,6 +925,301 @@ pub fn norm_row_vjp_input<T: RowFloat>(
         },
     )
     .map_err(|(need, got)| NormError::ScratchTooSmall { need, got })
+}
+
+/// Split-row contiguous long-row `NormRow` input VJP.
+#[allow(clippy::too_many_arguments)]
+fn split_contiguous_norm_vjp_input<T: Real>(
+    center: bool,
+    shape: AxisShape,
+    x: &[T],
+    mean: Option<&[T]>,
+    inv: &[T],
+    weight: Option<&[T]>,
+    dy: &[T],
+    dx_ptr: SendPtr<MaybeUninit<T>>,
+    scratch: &mut [MaybeUninit<T>],
+    width: usize,
+    mut exec: Exec<'_>,
+) {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    let outer = shape.outer;
+    let chunks = n.div_ceil(c);
+    let total_chunks = outer * chunks;
+    let count = T::from_usize(n);
+    let (partials, rest) = scratch.split_at_mut(total_chunks);
+    let (m_gx_raw, rest) = rest.split_at_mut(outer);
+    let m_gc_raw = if center {
+        &mut rest[..outer]
+    } else {
+        &mut [][..]
+    };
+    let p_ptr = SendPtr(partials.as_mut_ptr());
+
+    // Pass 1: chunk partials of `g * xhat`.
+    run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
+        for u in u0..u1 {
+            let (o, ch) = (u / chunks, u % chunks);
+            let lo = ch * c;
+            let w = c.min(n - lo);
+            let xr = &x[o * n + lo..o * n + lo + w];
+            let gr = &dy[o * n + lo..o * n + lo + w];
+            let m = mean.map_or(T::ZERO, |ms| ms[o]);
+            let s = inv[o];
+            let g = |k: usize| weight.map_or(gr[k], |wt| gr[k] * wt[lo + k]);
+            let sgx = lane_sum(w, |k| g(k) * ((xr[k] - m) * s));
+            // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
+            unsafe { (*p_ptr.as_ptr().add(u)).write(sgx) };
+        }
+    });
+    // SAFETY: Pass 1 wrote every slot of `partials`.
+    let p_init = unsafe { init(partials) };
+    for o in 0..outer {
+        let mut total = T::ZERO;
+        for &p in &p_init[o * chunks..(o + 1) * chunks] {
+            total += p;
+        }
+        m_gx_raw[o].write(total / count);
+    }
+    // SAFETY: every row `mean_gx` was just written.
+    let mean_gx: &[T] = unsafe { init(m_gx_raw) };
+
+    // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
+    let mean_gc: &[T] = if center {
+        run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
+            for u in u0..u1 {
+                let (o, ch) = (u / chunks, u % chunks);
+                let lo = ch * c;
+                let w = c.min(n - lo);
+                let xr = &x[o * n + lo..o * n + lo + w];
+                let gr = &dy[o * n + lo..o * n + lo + w];
+                let m = mean.map_or(T::ZERO, |ms| ms[o]);
+                let s = inv[o];
+                let mgx = mean_gx[o];
+                let g = |k: usize| weight.map_or(gr[k], |wt| gr[k] * wt[lo + k]);
+                let sgc = lane_sum(w, |k| g(k) - (xr[k] - m) * s * mgx);
+                // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
+                unsafe { (*p_ptr.as_ptr().add(u)).write(sgc) };
+            }
+        });
+        // SAFETY: Pass 2 wrote every slot of `partials`.
+        let p_init = unsafe { init(partials) };
+        for o in 0..outer {
+            let mut total = T::ZERO;
+            for &p in &p_init[o * chunks..(o + 1) * chunks] {
+                total += p;
+            }
+            m_gc_raw[o].write(total / count);
+        }
+        // SAFETY: every row `mean_gc` was just written.
+        unsafe { init(m_gc_raw) }
+    } else {
+        &[]
+    };
+
+    // Final pass: write `dx`.
+    run_flat_units(total_chunks, width, exec, false, |_, u0, u1| {
+        for u in u0..u1 {
+            let (o, ch) = (u / chunks, u % chunks);
+            let lo = ch * c;
+            let w = c.min(n - lo);
+            let xr = &x[o * n + lo..o * n + lo + w];
+            let gr = &dy[o * n + lo..o * n + lo + w];
+            let m = mean.map_or(T::ZERO, |ms| ms[o]);
+            let s = inv[o];
+            let mgc = if center { mean_gc[o] } else { T::ZERO };
+            let mgx = mean_gx[o];
+            // SAFETY: `(o, ch)` spans lie inside `dx` and are disjoint across `u`.
+            let dr = unsafe { slots(dx_ptr, o * n + lo, w) };
+            for (k, (slot, &v)) in dr.iter_mut().zip(xr).enumerate() {
+                let g = weight.map_or(gr[k], |wt| gr[k] * wt[lo + k]);
+                slot.write(s * (g - (v - m) * s * mgx - mgc));
+            }
+        }
+    });
+}
+
+/// Split-row tiled long-row `NormRow` input VJP.
+#[allow(clippy::too_many_arguments)]
+fn split_tiled_norm_vjp_input<T: Real>(
+    center: bool,
+    shape: AxisShape,
+    sched: &Schedule,
+    x: &[T],
+    mean: Option<&[T]>,
+    inv: &[T],
+    weight: Option<&[T]>,
+    dy: &[T],
+    dx_ptr: SendPtr<MaybeUninit<T>>,
+    scratch: &mut [MaybeUninit<T>],
+    width: usize,
+    mut exec: Exec<'_>,
+) {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    let inner = shape.inner;
+    let outer = shape.outer;
+    let chunks = n.div_ceil(c);
+    let rows = outer * inner;
+    let total_units = sched.units * chunks;
+    let count = T::from_usize(n);
+    let (partials, rest) = scratch.split_at_mut(chunks * rows);
+    let (m_gx_raw, rest) = rest.split_at_mut(rows);
+    let m_gc_raw = if center {
+        &mut rest[..rows]
+    } else {
+        &mut [][..]
+    };
+    let p_ptr = SendPtr(partials.as_mut_ptr());
+    let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
+
+    // Pass 1: chunk partials of `g * xhat`.
+    run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
+        for idx in u0..u1 {
+            let (tu, ch) = (idx / chunks, idx % chunks);
+            let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+            let col = b * sched.block;
+            let w = sched.block.min(inner - col);
+            let base = slab * inner * n + col;
+            let r0 = slab * inner + col;
+            let j0 = ch * c;
+            let j1 = (j0 + c).min(n);
+            let p_off = (slab * chunks + ch) * inner + col;
+            let invs = &inv[r0..r0 + w];
+            let means = mean.map(|m| &m[r0..r0 + w]);
+            // SAFETY: disjoint per `(tu, ch)` inside `partials`.
+            let cgx = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
+            match means {
+                Some(ms) => {
+                    for j in j0..j1 {
+                        let wj = wt(j);
+                        let at = base + j * inner;
+                        let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
+                        for k in 0..w {
+                            let g = gr[k] * wj;
+                            cgx[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                        }
+                    }
+                }
+                None => {
+                    for j in j0..j1 {
+                        let wj = wt(j);
+                        let at = base + j * inner;
+                        let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
+                        for k in 0..w {
+                            cgx[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                        }
+                    }
+                }
+            }
+        }
+    });
+    // SAFETY: Pass 1 wrote every slot of `partials`.
+    let p_init = unsafe { init(partials) };
+    let agx_all = fill(m_gx_raw, T::ZERO);
+    for slab in 0..outer {
+        let dst = &mut agx_all[slab * inner..(slab + 1) * inner];
+        for ch in 0..chunks {
+            let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
+            for (a, &v) in dst.iter_mut().zip(p) {
+                *a += v;
+            }
+        }
+        for a in dst.iter_mut() {
+            *a = *a / count;
+        }
+    }
+
+    // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
+    let ag_all: &[T] = if let Some(mean_slice) = mean {
+        run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
+            for idx in u0..u1 {
+                let (tu, ch) = (idx / chunks, idx % chunks);
+                let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+                let col = b * sched.block;
+                let w = sched.block.min(inner - col);
+                let base = slab * inner * n + col;
+                let r0 = slab * inner + col;
+                let j0 = ch * c;
+                let j1 = (j0 + c).min(n);
+                let p_off = (slab * chunks + ch) * inner + col;
+                let invs = &inv[r0..r0 + w];
+                let ms = &mean_slice[r0..r0 + w];
+                let agx = &agx_all[r0..r0 + w];
+                // SAFETY: disjoint per `(tu, ch)` inside `partials`.
+                let cg = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
+                for j in j0..j1 {
+                    let wj = wt(j);
+                    let at = base + j * inner;
+                    let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
+                    for k in 0..w {
+                        let g = gr[k] * wj;
+                        cg[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                    }
+                }
+            }
+        });
+        // SAFETY: Pass 2 wrote every slot of `partials`.
+        let p_init = unsafe { init(partials) };
+        let dst_all = fill(m_gc_raw, T::ZERO);
+        for slab in 0..outer {
+            let dst = &mut dst_all[slab * inner..(slab + 1) * inner];
+            for ch in 0..chunks {
+                let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
+                for (a, &v) in dst.iter_mut().zip(p) {
+                    *a += v;
+                }
+            }
+            for a in dst.iter_mut() {
+                *a = *a / count;
+            }
+        }
+        dst_all
+    } else {
+        &[]
+    };
+
+    // Final pass: write `dx`.
+    run_flat_units(total_units, width, exec, false, |_, u0, u1| {
+        for idx in u0..u1 {
+            let (tu, ch) = (idx / chunks, idx % chunks);
+            let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
+            let col = b * sched.block;
+            let w = sched.block.min(inner - col);
+            let base = slab * inner * n + col;
+            let r0 = slab * inner + col;
+            let j0 = ch * c;
+            let j1 = (j0 + c).min(n);
+            let invs = &inv[r0..r0 + w];
+            let means = mean.map(|m| &m[r0..r0 + w]);
+            let agx = &agx_all[r0..r0 + w];
+            let ag = if center { &ag_all[r0..r0 + w] } else { &[] };
+            for j in j0..j1 {
+                let wj = wt(j);
+                let at = base + j * inner;
+                let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
+                // SAFETY: disjoint per `(tu, ch, j)` inside `dx`.
+                let dr = unsafe { slots(dx_ptr, at, w) };
+                match means {
+                    Some(ms) => {
+                        for (k, slot) in dr.iter_mut().enumerate() {
+                            let s = invs[k];
+                            let g = gr[k] * wj;
+                            slot.write(s * (g - (xr[k] - ms[k]) * s * agx[k] - ag[k]));
+                        }
+                    }
+                    None => {
+                        for (k, slot) in dr.iter_mut().enumerate() {
+                            let s = invs[k];
+                            let g = gr[k] * wj;
+                            slot.write(s * (g - xr[k] * s * agx[k]));
+                        }
+                    }
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------- VJP params
