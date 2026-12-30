@@ -127,6 +127,7 @@
 //! - Contiguous arrays use fast paths bypassing the blocking machinery
 
 mod block;
+mod cast;
 mod complex_div;
 mod copy_plan;
 mod cost;
@@ -148,6 +149,9 @@ mod simd;
 mod slice_blas;
 mod threading;
 mod update_view;
+pub use cast::{
+    cast_into, cast_into_uninit, validate_real_cast_to_i32, validate_real_cast_to_i64, CastFrom,
+};
 pub use complex_div::{robust_complex_divide_f32, robust_complex_divide_f64};
 pub use copy_plan::{CopyPlan, UpdatePlan};
 pub use dense_update::{

@@ -4,7 +4,7 @@
 use crate::*;
 use num_complex::{Complex32, Complex64};
 use strided_basic::execution::check_static_indexing_dtype;
-use strided_basic::execution::{check_dtype, validate_uninit_no_overlap};
+use strided_basic::execution::{check_dtype, erased_view, validate_uninit_no_overlap};
 
 mod uninit;
 pub use uninit::{
@@ -56,6 +56,112 @@ impl ErasedZipOp {
             Self::Maximum => "maximum",
             Self::Minimum => "minimum",
         }
+    }
+}
+
+/// Cast one dtype-erased source view into an initialized destination view.
+///
+/// The source and destination descriptors carry their own dtypes; every pair
+/// of enabled preset dtypes is covered by the shared explicit-cast table
+/// ([`CastFrom`]). Real and complex values cast to `i32` or `i64` are checked
+/// for finiteness and range before any write, `i64 -> i32` wraps, complex ->
+/// real drops the imaginary part, and `f64 -> f32` may overflow to infinity.
+/// Both descriptors may be strided, reversed, offset or padded; only the
+/// logical destination elements are written, and the token's budget controls
+/// fan-out.
+///
+/// # Errors
+///
+/// Returns [`StridedError::UnsupportedDType`] when either dtype is not
+/// compiled in, [`StridedError::InvalidCastValue`] when a value cast to `i32`
+/// or `i64` is non-finite or out of range, [`StridedError::OverlappingInputOutput`]
+/// when the source allocation overlaps the destination,
+/// [`StridedError::RankMismatch`] or [`StridedError::ShapeMismatch`] when the
+/// descriptors have different shapes, [`StridedError::NonInjectiveOutputLayout`]
+/// when the destination layout cannot be proven injective, and
+/// [`StridedError::OffsetOverflow`] when the layout or element count cannot be
+/// represented. A refusal writes nothing.
+pub fn erased_cast_into(
+    dest: &mut ErasedRawStridedMut<'_>,
+    src: &ErasedRawStridedRef<'_>,
+    exec: Exec<'_>,
+) -> Result<()> {
+    if ErasedRawStridedPtr::from_ref(src).overlaps_mut(dest)? {
+        return Err(StridedError::OverlappingInputOutput { input: 0 });
+    }
+    match src.dtype() {
+        #[cfg(feature = "dtype-f32")]
+        KernelDType::F32 => <f32 as CastFrom>::cast_from(dest, &erased_view::<f32>(src)?, exec),
+        #[cfg(feature = "dtype-f64")]
+        KernelDType::F64 => <f64 as CastFrom>::cast_from(dest, &erased_view::<f64>(src)?, exec),
+        #[cfg(feature = "dtype-i32")]
+        KernelDType::I32 => <i32 as CastFrom>::cast_from(dest, &erased_view::<i32>(src)?, exec),
+        #[cfg(feature = "dtype-i64")]
+        KernelDType::I64 => <i64 as CastFrom>::cast_from(dest, &erased_view::<i64>(src)?, exec),
+        #[cfg(feature = "dtype-bool")]
+        KernelDType::Bool => <bool as CastFrom>::cast_from(dest, &erased_view::<bool>(src)?, exec),
+        #[cfg(feature = "dtype-c32")]
+        KernelDType::C32 => {
+            <Complex32 as CastFrom>::cast_from(dest, &erased_view::<Complex32>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-c64")]
+        KernelDType::C64 => {
+            <Complex64 as CastFrom>::cast_from(dest, &erased_view::<Complex64>(src)?, exec)
+        }
+        _ => Err(StridedError::UnsupportedDType {
+            dtype: src.dtype().label(),
+        }),
+    }
+}
+
+/// Cast one dtype-erased source view into an uninitialized destination view.
+///
+/// On success every logical destination element is initialized and holes are
+/// untouched. Semantics, strided-view handling, threading and refusals match
+/// [`erased_cast_into`].
+///
+/// # Errors
+///
+/// See [`erased_cast_into`]. The destination is not modified when this returns
+/// an error.
+pub fn erased_cast_into_uninit(
+    dest: &mut ErasedRawStridedUninitMut<'_>,
+    src: &ErasedRawStridedRef<'_>,
+    exec: Exec<'_>,
+) -> Result<()> {
+    validate_uninit_no_overlap(dest, &ErasedRawStridedPtr::from_ref(src), 0)?;
+    match src.dtype() {
+        #[cfg(feature = "dtype-f32")]
+        KernelDType::F32 => {
+            <f32 as CastFrom>::cast_from_uninit(dest, &erased_view::<f32>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-f64")]
+        KernelDType::F64 => {
+            <f64 as CastFrom>::cast_from_uninit(dest, &erased_view::<f64>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-i32")]
+        KernelDType::I32 => {
+            <i32 as CastFrom>::cast_from_uninit(dest, &erased_view::<i32>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-i64")]
+        KernelDType::I64 => {
+            <i64 as CastFrom>::cast_from_uninit(dest, &erased_view::<i64>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-bool")]
+        KernelDType::Bool => {
+            <bool as CastFrom>::cast_from_uninit(dest, &erased_view::<bool>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-c32")]
+        KernelDType::C32 => {
+            <Complex32 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex32>(src)?, exec)
+        }
+        #[cfg(feature = "dtype-c64")]
+        KernelDType::C64 => {
+            <Complex64 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex64>(src)?, exec)
+        }
+        _ => Err(StridedError::UnsupportedDType {
+            dtype: src.dtype().label(),
+        }),
     }
 }
 
