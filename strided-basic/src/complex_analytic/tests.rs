@@ -33,6 +33,16 @@ fn assert_signed_f32(got: Complex32, re: f32, im: f32, label: &str) {
     assert_eq!(got.im.to_bits(), im.to_bits(), "{label}: imag part {got:?}");
 }
 
+fn assert_within_ulps_f32(got: f32, want: f32, max_ulps: u32, label: &str) {
+    let distance = got.to_bits().abs_diff(want.to_bits());
+    assert!(
+        distance <= max_ulps,
+        "{label}: got {got:?} ({:#010x}), want {want:?} ({:#010x}), {distance} ulps apart",
+        got.to_bits(),
+        want.to_bits(),
+    );
+}
+
 #[test]
 fn expm1_f64_matches_high_precision_references() {
     // References from bc -l at 60 decimal digits (c * expm1(x), s * expm1).
@@ -474,5 +484,8 @@ fn nan_and_infinity_follow_the_analytic_limits() {
     assert!(e32.re.is_nan() && e32.im.is_nan());
     let l32 = complex_log1p_f32(Complex32::new(f32::NEG_INFINITY, 0.0));
     assert_eq!(l32.re, f32::INFINITY);
-    assert_eq!(l32.im, core::f32::consts::PI);
+    // The imaginary part is the limit atan2(y, 1 + x) = atan2(+0, -inf).
+    // glibc returns the correctly rounded π (0x40490fdb); Apple arm64 libm
+    // returns 0x40490fda, one ulp below, so allow one ulp of platform libm.
+    assert_within_ulps_f32(l32.im, core::f32::consts::PI, 1, "f32 log1p(-inf,+0) imag");
 }
