@@ -132,14 +132,6 @@ pub enum StridedError {
     #[error("failed to convert scalar for scaling")]
     ScalarConversion,
 
-    /// A cast refused a source value that is non-finite or outside the
-    /// destination integer range.
-    #[error("{message}")]
-    InvalidCastValue {
-        /// The refusal reason, including the offending value and target dtype.
-        message: String,
-    },
-
     /// Matrix is not square when a square matrix was required.
     #[error("non-square matrix: rows={rows}, cols={cols}")]
     NonSquare { rows: usize, cols: usize },

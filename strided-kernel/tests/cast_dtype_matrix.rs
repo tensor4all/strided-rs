@@ -15,7 +15,7 @@ use core::ptr::NonNull;
 use num_complex::{Complex32, Complex64};
 use strided_kernel::{
     cast_into, cast_into_uninit, erased_cast_into, erased_cast_into_uninit,
-    validate_real_cast_to_i32, validate_real_cast_to_i64, CastFrom, ErasedRawStridedMut,
+    validate_real_cast_to_i32, validate_real_cast_to_i64, CastError, CastFrom, ErasedRawStridedMut,
     ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec, KernelDType,
     KernelStorageElement, StridedError, StridedView, StridedViewMut,
 };
@@ -184,7 +184,7 @@ fn full_dtype_matrix_covers_every_pair() {
     );
 }
 
-fn cast_typed_serial<S, D>(src: &[S]) -> Result<Vec<D>, StridedError>
+fn cast_typed_serial<S, D>(src: &[S]) -> Result<Vec<D>, CastError>
 where
     S: CastFrom + Send + Sync,
     D: KernelStorageElement + Send + Sync + Default,
@@ -311,11 +311,48 @@ fn integer_range_edges_accept_exact_boundaries_and_refuse_neighbours() {
 }
 
 #[test]
-fn wrapping_overflow_and_f32_overflow_keep_their_semantics() {
-    let wrapped =
-        cast_typed_serial::<i64, i32>(&[i64::MAX, i64::MIN, 0x1_0000_0001, -0x1_0000_0001])
-            .unwrap();
-    assert_eq!(wrapped, [-1, 0, 1, -1]);
+fn i64_to_i32_refusal_and_f32_overflow_keep_their_semantics() {
+    for bad in [
+        i64::MAX,
+        i64::MIN,
+        0x1_0000_0001,
+        -0x1_0000_0001,
+        i32::MAX as i64 + 1,
+        i32::MIN as i64 - 1,
+    ] {
+        let err = cast_typed_serial::<i64, i32>(&[bad]).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                CastError::RefusedValue {
+                    source: "i64",
+                    target: "i32",
+                    ..
+                }
+            ),
+            "{bad}"
+        );
+    }
+    let in_range = cast_typed_serial::<i64, i32>(&[i32::MIN as i64, i32::MAX as i64, 0]).unwrap();
+    assert_eq!(in_range, [i32::MIN, i32::MAX, 0]);
+
+    let bad_src = [1_i64, i64::MAX, 3];
+    let mut untouched = [7_i32; 6];
+    let err = cast_into(
+        &mut StridedViewMut::new(&mut untouched, &[3], &[2], 1).unwrap(),
+        &StridedView::new(&bad_src, &[3], &[1], 0).unwrap(),
+        Exec::serial(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        CastError::RefusedValue {
+            value,
+            source: "i64",
+            target: "i32"
+        } if value == i64::MAX as f64
+    ));
+    assert_eq!(untouched, [7_i32; 6]);
 
     let f64_to_f32 = cast_typed_serial::<f64, f32>(&[
         f64::MAX,
@@ -355,7 +392,14 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
     {
         let mut dest = StridedViewMut::new(&mut backing, &dims, &strides, 1).unwrap();
         let err = cast_into(&mut dest, &source, Exec::serial()).unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                value,
+                source: "f64",
+                target: "i32"
+            } if value.is_nan()
+        ));
     }
     assert_eq!(backing, [7_i32; 10]);
 
@@ -363,7 +407,14 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
     {
         let mut dest = StridedViewMut::new(&mut uninit_backing, &dims, &strides, 1).unwrap();
         let err = cast_into_uninit(&mut dest, &source, Exec::serial()).unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                value,
+                source: "f64",
+                target: "i32"
+            } if value.is_nan()
+        ));
     }
     for value in uninit_backing {
         assert_eq!(unsafe { value.assume_init() }, 7);
@@ -376,7 +427,14 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
         let mut dest =
             ErasedRawStridedMut::from_slice_mut(&mut raw_backing, &dims, &strides, 1).unwrap();
         let err = erased_cast_into(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                value,
+                source: "f64",
+                target: "i32"
+            } if value.is_nan()
+        ));
     }
     assert_eq!(raw_backing, [9_i32; 10]);
 
@@ -386,7 +444,14 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
             ErasedRawStridedUninitMut::from_uninit_slice(&mut raw_uninit, &dims, &strides, 1)
                 .unwrap();
         let err = erased_cast_into_uninit(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                value,
+                source: "f64",
+                target: "i32"
+            } if value.is_nan()
+        ));
     }
     for value in raw_uninit {
         assert_eq!(unsafe { value.assume_init() }, 9);
@@ -414,7 +479,7 @@ fn erased_cast_pointer_checks_overlap_and_bool_bytes_before_reading() {
         let err = erased_cast_into(&mut dest, &src, Exec::serial()).unwrap_err();
         assert!(matches!(
             err,
-            StridedError::OverlappingInputOutput { input: 0 }
+            CastError::Strided(StridedError::OverlappingInputOutput { input: 0 })
         ));
     }
     assert_eq!(data, [1, 2, 3]);
@@ -437,7 +502,7 @@ fn erased_cast_pointer_checks_overlap_and_bool_bytes_before_reading() {
         let err = erased_cast_into_uninit(&mut dest, &src, Exec::serial()).unwrap_err();
         assert!(matches!(
             err,
-            StridedError::OverlappingInputOutput { input: 0 }
+            CastError::Strided(StridedError::OverlappingInputOutput { input: 0 })
         ));
     }
     assert!(uninit
@@ -459,7 +524,10 @@ fn erased_cast_pointer_checks_overlap_and_bool_bytes_before_reading() {
     let mut out = [9_i32; 1];
     let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &[1], &[1], 0).unwrap();
     let err = erased_cast_into(&mut dest, &bad_bool, Exec::serial()).unwrap_err();
-    assert!(matches!(err, StridedError::InvalidBoolByte { value: 2 }));
+    assert!(matches!(
+        err,
+        CastError::Strided(StridedError::InvalidBoolByte { value: 2 })
+    ));
     assert_eq!(out, [9]);
 }
 
@@ -760,7 +828,14 @@ mod parallel_identical {
             exec,
         )
         .unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                source: "f64",
+                target: "i32",
+                ..
+            }
+        ));
         assert!(out.iter().all(|&value| value == 7));
         assert!(
             threadteam::ledger::installs(root) > 0,

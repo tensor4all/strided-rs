@@ -13,7 +13,7 @@
 mod f32_i32 {
     use core::mem::MaybeUninit;
     use strided_basic::{
-        cast_into, cast_into_uninit, Exec, StridedError, StridedView, StridedViewMut,
+        cast_into, cast_into_uninit, CastError, Exec, StridedView, StridedViewMut,
     };
 
     #[test]
@@ -49,7 +49,14 @@ mod f32_i32 {
             Exec::serial(),
         )
         .unwrap_err();
-        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(matches!(
+            err,
+            CastError::RefusedValue {
+                source: "f32",
+                target: "i32",
+                ..
+            }
+        ));
         assert_eq!(untouched, [7_i32; 6]);
     }
 }

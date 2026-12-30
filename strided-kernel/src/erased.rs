@@ -64,28 +64,48 @@ impl ErasedZipOp {
 /// The source and destination descriptors carry their own dtypes; every pair
 /// of enabled preset dtypes is covered by the shared explicit-cast table
 /// ([`CastFrom`]). Real and complex values cast to `i32` or `i64` are checked
-/// for finiteness and range before any write, `i64 -> i32` wraps, complex ->
-/// real drops the imaginary part, and `f64 -> f32` may overflow to infinity.
-/// Both descriptors may be strided, reversed, offset or padded; only the
-/// logical destination elements are written, and the token's budget controls
-/// fan-out.
+/// for finiteness and range before any write, an `i64` cast to `i32` is
+/// checked for range, complex -> real drops the imaginary part, and
+/// `f64 -> f32` may overflow to infinity. Both descriptors may be strided,
+/// reversed, offset or padded; only the logical destination elements are
+/// written, and the token's budget controls fan-out.
 ///
 /// # Errors
 ///
-/// Returns [`StridedError::UnsupportedDType`] when either dtype is not
-/// compiled in, [`StridedError::InvalidCastValue`] when a value cast to `i32`
-/// or `i64` is non-finite or out of range, [`StridedError::OverlappingInputOutput`]
-/// when the source allocation overlaps the destination,
-/// [`StridedError::RankMismatch`] or [`StridedError::ShapeMismatch`] when the
-/// descriptors have different shapes, [`StridedError::NonInjectiveOutputLayout`]
-/// when the destination layout cannot be proven injective, and
-/// [`StridedError::OffsetOverflow`] when the layout or element count cannot be
-/// represented. A refusal writes nothing.
+/// Returns [`CastError::RefusedValue`] when a source value cannot be
+/// represented in the destination integer dtype, and [`CastError::Strided`]
+/// wrapping [`StridedError::UnsupportedDType`] when either dtype is not
+/// compiled in, [`StridedError::InvalidBoolByte`] when a `bool` source holds
+/// an invalid byte, [`StridedError::OverlappingInputOutput`] when the source
+/// allocation overlaps the destination, [`StridedError::RankMismatch`] or
+/// [`StridedError::ShapeMismatch`] when the descriptors have different
+/// shapes, [`StridedError::NonInjectiveOutputLayout`] when the destination
+/// layout cannot be proven injective, or [`StridedError::OffsetOverflow`]
+/// when the layout or element count cannot be represented. A refusal writes
+/// nothing.
+///
+/// # Examples
+///
+/// ```
+/// use strided_kernel::{
+///     erased_cast_into, ErasedRawStridedMut, ErasedRawStridedPtr, ErasedRawStridedRef, Exec,
+/// };
+///
+/// let src = [1.5_f64, -2.0];
+/// let dims = [2usize];
+/// let strides = [1isize];
+/// let raw_src = ErasedRawStridedRef::from_slice(&src, &dims, &strides, 0).unwrap();
+/// let ptr = ErasedRawStridedPtr::from_ref(&raw_src);
+/// let mut out = [0_i32; 2];
+/// let mut dest = ErasedRawStridedMut::from_slice_mut(&mut out, &dims, &strides, 0).unwrap();
+/// erased_cast_into(&mut dest, &ptr, Exec::serial()).unwrap();
+/// assert_eq!(out, [1, -2]);
+/// ```
 pub fn erased_cast_into(
     dest: &mut ErasedRawStridedMut<'_>,
     src: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
-) -> Result<()> {
+) -> core::result::Result<(), CastError> {
     validate_no_overlap(dest, src, 0)?;
     // SAFETY: `validate_no_overlap` proved `dest`, the only mutable allocation
     // in this call, does not overlap `src`'s byte extent; the pointer's
@@ -111,9 +131,9 @@ pub fn erased_cast_into(
         KernelDType::C64 => {
             <Complex64 as CastFrom>::cast_from(dest, &erased_view::<Complex64>(&src)?, exec)
         }
-        _ => Err(StridedError::UnsupportedDType {
+        _ => Err(CastError::Strided(StridedError::UnsupportedDType {
             dtype: src.dtype().label(),
-        }),
+        })),
     }
 }
 
@@ -127,11 +147,35 @@ pub fn erased_cast_into(
 ///
 /// See [`erased_cast_into`]. The destination is not modified when this returns
 /// an error.
+///
+/// # Examples
+///
+/// ```
+/// use strided_kernel::{
+///     erased_cast_into_uninit, ErasedRawStridedPtr, ErasedRawStridedRef,
+///     ErasedRawStridedUninitMut, Exec,
+/// };
+///
+/// let src = [1.5_f64, -2.0];
+/// let dims = [2usize];
+/// let strides = [1isize];
+/// let raw_src = ErasedRawStridedRef::from_slice(&src, &dims, &strides, 0).unwrap();
+/// let ptr = ErasedRawStridedPtr::from_ref(&raw_src);
+/// let mut out = [core::mem::MaybeUninit::<i32>::uninit(); 2];
+/// let mut dest =
+///     ErasedRawStridedUninitMut::from_uninit_slice(&mut out, &dims, &strides, 0).unwrap();
+/// erased_cast_into_uninit(&mut dest, &ptr, Exec::serial()).unwrap();
+/// // SAFETY: the successful cast initialized both logical elements.
+/// assert_eq!(
+///     [unsafe { out[0].assume_init() }, unsafe { out[1].assume_init() }],
+///     [1, -2]
+/// );
+/// ```
 pub fn erased_cast_into_uninit(
     dest: &mut ErasedRawStridedUninitMut<'_>,
     src: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
-) -> Result<()> {
+) -> core::result::Result<(), CastError> {
     validate_uninit_no_overlap(dest, src, 0)?;
     // SAFETY: `validate_uninit_no_overlap` proved `dest`, the only mutable
     // allocation in this call, does not overlap `src`'s byte extent; the
@@ -167,9 +211,9 @@ pub fn erased_cast_into_uninit(
         KernelDType::C64 => {
             <Complex64 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex64>(&src)?, exec)
         }
-        _ => Err(StridedError::UnsupportedDType {
+        _ => Err(CastError::Strided(StridedError::UnsupportedDType {
             dtype: src.dtype().label(),
-        }),
+        })),
     }
 }
 
