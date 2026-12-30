@@ -234,17 +234,17 @@ fn log1p_f32_matches_references() {
         ),
         (
             Complex32::new(-0.2, 0.6),
-            Complex32::new(1.1920929132713809e-8, 0.6435011029243469),
+            Complex32::new(1.192_092_9e-8, 0.643_501_1),
             "unit circle near 1",
         ),
         (
             Complex32::new(-0.7358301, -0.9644762),
-            Complex32::new(5.754267107249689e-8, -1.3034532070159912),
+            Complex32::new(5.754_267e-8, -1.303_453_2),
             "unit circle near 1 negative im",
         ),
         (
             Complex32::new(3.0e38, 3.0e38),
-            Complex32::new(88.94342041015625, core::f32::consts::FRAC_PI_4),
+            Complex32::new(88.943_42, core::f32::consts::FRAC_PI_4),
             "near max",
         ),
     ];
@@ -279,7 +279,7 @@ fn expm1_large_arguments_do_not_overflow_early() {
     assert_eq!(got.re, f32::INFINITY);
     assert_close_f32(
         Complex32::new(0.0, got.im),
-        Complex32::new(0.0, 4.489612381675503e35),
+        Complex32::new(0.0, 4.489_612_4e35),
         5.0e-7,
         0.0,
         "f32 expm1 (89, 1e-3) imag",
