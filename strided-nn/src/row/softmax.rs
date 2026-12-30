@@ -424,7 +424,7 @@ pub fn softmax_row_forward<T: RowFloat>(
     let c = chunk_elems::<T>();
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
-    if n > c {
+    if !exec.is_serial() && n > c {
         let width = split_width(&exec, FORWARD_CLASS.estimate(len), 3);
         if sched.units < width {
             let (fixed, stage) =
@@ -1419,7 +1419,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
     } else {
         KernelClass::Reduce
     };
-    if n > c {
+    if !exec.is_serial() && n > c {
         // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
         // log VJP is dominated by its `exp` pass (`Transcendental`).
         let est = if spec.log {
@@ -1826,7 +1826,25 @@ fn tiled_chunk_vjp_reduce<'a, T: Real>(
     let acc = fill(&mut dst[..w], <T::Wide>::ZERO);
     match mask {
         None => {
-            if log {
+            if w == u.inner {
+                let elems = (j1 - j0) * w;
+                if log {
+                    for gr in dy[u.at(j0)..u.at(j0) + elems].chunks_exact(w) {
+                        for (a, &g) in acc.iter_mut().zip(gr) {
+                            *a += g.widen();
+                        }
+                    }
+                } else {
+                    for (yr, gr) in y[u.at(j0)..u.at(j0) + elems]
+                        .chunks_exact(w)
+                        .zip(dy[u.at(j0)..u.at(j0) + elems].chunks_exact(w))
+                    {
+                        for ((a, &yv), &g) in acc.iter_mut().zip(yr).zip(gr) {
+                            *a += yv.widen() * g.widen();
+                        }
+                    }
+                }
+            } else if log {
                 for j in j0..j1 {
                     let gr = &dy[u.at(j)..u.at(j) + w];
                     for (a, &g) in acc.iter_mut().zip(gr) {

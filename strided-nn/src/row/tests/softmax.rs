@@ -1664,3 +1664,60 @@ fn long_row_scratch_budget_monotonicity_and_fallback() {
         }
     }
 }
+
+/// A 1-thread pool (`width == 1`) stays on the whole-unit long-row softmax path (zero pool
+/// installs) and matches `Exec::serial()` bit-for-bit, and `f32` forward `f64` summation (#649)
+/// preserves small terms identically under 4-thread chunk splitting on contiguous and tiled long
+/// rows.
+#[test]
+fn long_row_softmax_width1_and_f32_wide_sum_split() {
+    let pool1 = zero_cost_pool(1);
+    let pool4 = zero_cost_pool(4);
+    for s in [shape(1, 16_384, 1), shape(2, 16_384, 1)] {
+        let total = s.inner * s.axis_len * s.outer;
+        let mut x = vec![-17.0f32; total];
+        for i in 0..s.inner {
+            x[idx(s, i, 0, 0)] = 0.0;
+        }
+        let dy = conv::<f32>(&rand(total, 0x9911, 1.0));
+        let sum = 1.0f64 + (s.axis_len - 1) as f64 * (-17.0f64).exp();
+        let want_plain = 1.0 / sum;
+        let want_log = -sum.ln();
+        for spec in [PLAIN, LOG] {
+            let y_ser = fwd(spec, s, &x, None, Exec::serial(), 1);
+            let dx_ser = vjp(spec, s, &y_ser, None, &dy, Exec::serial(), 1);
+
+            let mut e1 = Exec::new(&pool1, 1).unwrap();
+            let root1 = e1.ledger_root().unwrap();
+            let y1 = fwd(spec, s, &x, None, e1.reborrow(), 4);
+            let dx1 = vjp(spec, s, &y_ser, None, &dy, e1, 4);
+            assert_eq!(
+                threadteam::ledger::installs(root1),
+                0,
+                "width==1 softmax must not fan out for {s:?} {spec:?}"
+            );
+            assert_bits_eq(&y1, &y_ser, &format!("w1 sm fwd {s:?} {spec:?}"));
+            assert_bits_eq(&dx1, &dx_ser, &format!("w1 sm vjp {s:?} {spec:?}"));
+
+            let mut e4 = Exec::new(&pool4, 4).unwrap();
+            let root4 = e4.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, None, e4.reborrow(), 4);
+            assert!(
+                threadteam::ledger::installs(root4) > 0,
+                "4-thread split must fan out for {s:?} {spec:?}"
+            );
+            assert_bits_eq(&y4, &y_ser, &format!("w4 sm fwd {s:?} {spec:?}"));
+            let want = if spec.log { want_log } else { want_plain };
+            for i in 0..s.inner {
+                let at = idx(s, i, 0, 0);
+                assert!(
+                    (f64::from(y4[at]) - want).abs() <= 5e-7,
+                    "{s:?} {spec:?} split f32 wide sum lost small terms: {} vs {want}",
+                    y4[at]
+                );
+            }
+            let dx4 = vjp(spec, s, &y_ser, None, &dy, e4, 4);
+            assert_bits_eq(&dx4, &dx_ser, &format!("w4 sm vjp {s:?} {spec:?}"));
+        }
+    }
+}
