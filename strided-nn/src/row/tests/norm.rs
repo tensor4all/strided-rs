@@ -144,15 +144,16 @@ fn reference(
                 .map(|j| dy[at(j)] * w.map_or(1.0, |w| w[j]))
                 .collect();
             let xh: Vec<f64> = xs.iter().map(|v| (v - mean) * inv).collect();
-            let mg = if spec.center {
-                g.iter().sum::<f64>() / n as f64
+            let mgx = g.iter().zip(&xh).map(|(a, b)| a * b).sum::<f64>() / n as f64;
+            let gc: Vec<f64> = g.iter().zip(&xh).map(|(a, b)| a - b * mgx).collect();
+            let mgc = if spec.center {
+                gc.iter().sum::<f64>() / n as f64
             } else {
                 0.0
             };
-            let mgx = g.iter().zip(&xh).map(|(a, b)| a * b).sum::<f64>() / n as f64;
             for j in 0..n {
                 y[at(j)] = xh[j] * w.map_or(1.0, |w| w[j]) + b.map_or(0.0, |b| b[j]);
-                dx[at(j)] = inv * (g[j] - mg - xh[j] * mgx);
+                dx[at(j)] = inv * (gc[j] - mgc);
                 dw[j] += dy[at(j)] * xh[j];
                 db[j] += dy[at(j)];
             }
