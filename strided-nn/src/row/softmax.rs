@@ -133,7 +133,8 @@ fn exp_slots<'a, T: Real>(src: &[T], dst: &'a mut [MaybeUninit<T>]) -> &'a mut [
     unsafe { init(dst) }
 }
 
-/// `log(v)` through the vector kernel, so it rounds as the `log` of every other path.
+/// `log(v)` through the vector kernel, so it rounds as the `log` of every other path. For the one
+/// sum of a long row; short rows batch theirs ([`finish_log_rows`]).
 #[inline(always)]
 fn log1<T: Real>(v: T) -> T {
     let mut out = [MaybeUninit::new(v)];
@@ -172,7 +173,8 @@ pub(crate) fn row_sum<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> T) -> T 
 
 /// [`lane_sum`] of the terms `f(keep, a[j], b[j])`, `j in 0..a.len()`, in the same order. It
 /// walks the slices in fixed chunks of eight, so the lane loop has no bounds check and
-/// vectorizes. `a` and `b` have equal lengths. The chunked shape follows the lane reductions of
+/// vectorizes, and it indexes the lanes by constants only (the tail too), so they stay in
+/// registers on a short row. `a` and `b` have equal lengths. The chunked shape follows the lane reductions of
 /// tenferro-rs `crates/tenferro-cpu/src/softmax.rs` (same authors, `d92ff4834`), with this
 /// crate's order.
 #[inline(always)]
@@ -192,8 +194,11 @@ fn zip_sum<'m, T: Copy, W: Real>(
                 acc[k] += f(m[k] != 0, x[k], y[k]);
             }
         }
-        for (((a, &x), &y), &m) in acc.iter_mut().zip(ar).zip(br).zip(mr) {
-            *a += f(m != 0, x, y);
+        let (br, mr) = (&br[..ar.len()], &mr[..ar.len()]);
+        for k in 0..8 {
+            if k < ar.len() {
+                acc[k] += f(mr[k] != 0, ar[k], br[k]);
+            }
         }
     } else {
         for (i, (x, y)) in ac.iter().zip(bc).enumerate() {
@@ -202,8 +207,11 @@ fn zip_sum<'m, T: Copy, W: Real>(
             }
         }
         let body = 8 * ac.len();
-        for (k, ((a, &x), &y)) in acc.iter_mut().zip(ar).zip(br).enumerate() {
-            *a += f(keep.keep(body + k), x, y);
+        let br = &br[..ar.len()];
+        for k in 0..8 {
+            if k < ar.len() {
+                acc[k] += f(keep.keep(body + k), ar[k], br[k]);
+            }
         }
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
@@ -230,55 +238,78 @@ fn zip_row_sum<'m, T: Copy, W: Real>(
     total
 }
 
-/// Lanes of [`row_max`]: several vectors at every level, so the loop is bound by throughput and
-/// not by the latency of one compare-select.
+/// Lanes of the main loop of [`row_max`]: several vectors at every level, so the loop is bound by
+/// throughput and not by the latency of one maximum.
 const MAX_LANES: usize = 32;
 
-/// NaN-propagating max of the kept entries of `x` over independent lanes. A maximum is exact, so
-/// the lanes give the value of the serial fold; with a `NaN` among the kept terms the result is
-/// `NaN`.
+/// Lanes of [`row_max`] for what is left below [`MAX_LANES`], all of a shorter row.
+const SHORT_MAX_LANES: usize = 8;
+
+/// The larger of `acc` and `v`; a `NaN` in `v` is skipped. This is the operand order of the x86
+/// `max` instructions, so a lane costs one instruction where [`nan_max`] costs four.
+#[inline(always)]
+fn ordered_max<T: Real>(acc: T, v: T) -> T {
+    if v > acc {
+        v
+    } else {
+        acc
+    }
+}
+
+/// Max of the kept entries of `x` that are not `NaN`, `-inf` if there is none.
+///
+/// Skipping a `NaN` here does not lose it: a kept `NaN` is still `NaN` after the shift by any
+/// maximum, so it reaches the row sum through `exp` and from there every output of the row. The
+/// ordered compare follows `fast_max` of tenferro-rs `crates/tenferro-cpu/src/softmax.rs` (same
+/// authors, `ed618c19`). A maximum is exact, so the lanes give the value of the serial fold.
 #[inline(always)]
 fn row_max<'m, T: Real>(x: &[T], keep: impl MaskRun<'m>) -> T {
-    let mut acc = [T::NEG_INFINITY; MAX_LANES];
-    let (chunks, rem) = x.as_chunks::<MAX_LANES>();
-    if let Some(bytes) = keep.bytes() {
-        let (mc, mr) = bytes[..x.len()].as_chunks::<MAX_LANES>();
-        for (c, m) in chunks.iter().zip(mc) {
-            for k in 0..MAX_LANES {
-                let v = if m[k] != 0 { c[k] } else { T::NEG_INFINITY };
-                acc[k] = nan_max(acc[k], v);
-            }
+    let (wide, rest) = x.as_chunks::<MAX_LANES>();
+    let (short, tail) = rest.as_chunks::<SHORT_MAX_LANES>();
+    let short_at = x.len() - rest.len();
+    let tail_at = x.len() - tail.len();
+    let mut m = T::NEG_INFINITY;
+    if !wide.is_empty() {
+        m = chunks_max(wide, keep.sub(0, short_at));
+    }
+    if !short.is_empty() {
+        m = ordered_max(m, chunks_max(short, keep.sub(short_at, tail_at - short_at)));
+    }
+    for (k, &v) in tail.iter().enumerate() {
+        if keep.keep(tail_at + k) {
+            m = ordered_max(m, v);
         }
-        for ((a, &v), &m) in acc.iter_mut().zip(rem).zip(mr) {
-            let v = if m != 0 { v } else { T::NEG_INFINITY };
-            *a = nan_max(*a, v);
+    }
+    m
+}
+
+/// [`row_max`] of whole chunks of `L` lanes (a power of two); `keep` covers exactly `chunks`.
+#[inline(always)]
+fn chunks_max<'m, T: Real, const L: usize>(chunks: &[[T; L]], keep: impl MaskRun<'m>) -> T {
+    let mut acc = [T::NEG_INFINITY; L];
+    if let Some(bytes) = keep.bytes() {
+        for (c, m) in chunks.iter().zip(bytes.as_chunks::<L>().0) {
+            for k in 0..L {
+                acc[k] = ordered_max(acc[k], if m[k] != 0 { c[k] } else { T::NEG_INFINITY });
+            }
         }
     } else {
         for (i, c) in chunks.iter().enumerate() {
-            for k in 0..MAX_LANES {
-                let v = if keep.keep(MAX_LANES * i + k) {
+            for k in 0..L {
+                let v = if keep.keep(L * i + k) {
                     c[k]
                 } else {
                     T::NEG_INFINITY
                 };
-                acc[k] = nan_max(acc[k], v);
+                acc[k] = ordered_max(acc[k], v);
             }
         }
-        let body = MAX_LANES * chunks.len();
-        for (k, (a, &v)) in acc.iter_mut().zip(rem).enumerate() {
-            let v = if keep.keep(body + k) {
-                v
-            } else {
-                T::NEG_INFINITY
-            };
-            *a = nan_max(*a, v);
-        }
     }
-    let mut width = MAX_LANES;
+    let mut width = L;
     while width > 1 {
         width /= 2;
         for k in 0..width {
-            acc[k] = nan_max(acc[k], acc[k + width]);
+            acc[k] = ordered_max(acc[k], acc[k + width]);
         }
     }
     acc[0]
@@ -424,14 +455,13 @@ fn contiguous_forward<'m, T: Real>(
     let s = unsafe { init(s_dst) };
     let e = exp_slots(s, e_dst);
     if spec.log {
-        for (sr, er) in s.chunks_mut(n).zip(e.chunks(n)) {
-            let sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
-            finish_row(spec, sr, sum);
+        for (sb, eb) in s.chunks_mut(LOG_BATCH * n).zip(e.chunks(LOG_BATCH * n)) {
+            finish_log_rows(n, sb, eb);
         }
     } else {
         for er in e.chunks_mut(n) {
             let sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
-            finish_row(spec, er, sum);
+            scale_row(er, sum);
         }
     }
 }
@@ -479,26 +509,57 @@ fn long_row_forward<'m, T: Real>(
     }
     // SAFETY: every chunk of the row was written above.
     let yr = unsafe { init(yr) };
-    finish_row(spec, yr, clamp_sum(total));
+    let sum = clamp_sum(total);
+    if spec.log {
+        shift_back_row(yr, log1(sum));
+    } else {
+        scale_row(yr, sum);
+    }
 }
 
-/// E2 of one row: `y = e * (1 / sum')` in place, or `y = s - log(sum')` in place.
+/// Rows whose sums share one `log` call in [`finish_log_rows`].
+const LOG_BATCH: usize = 64;
+
+/// `y = s - log(sum')` in place for up to [`LOG_BATCH`] whole rows of `n`; `e` is `exp(s)`.
 ///
-/// The plain variant multiplies by the reciprocal of the sum, as PyTorch's CPU softmax does: a
-/// per-element divide costs more than the `exp` pass on the measured cores, and the result is
-/// within one extra rounding of the true quotient `e / sum'`.
+/// The sums of the batch go through one `log` call: a call on a single value goes through the
+/// padded tail of the vector kernel, which costs several times the `log` itself. The kernel
+/// rounds a value the same way at every position, so the batch does not change a result.
 #[inline(always)]
-fn finish_row<T: Real>(spec: SoftmaxRow, row: &mut [T], sum: T) {
-    if spec.log {
-        let ls = log1(sum);
-        for v in row {
-            *v = *v - ls;
-        }
-    } else {
-        let r = T::ONE / sum;
-        for v in row {
-            *v = *v * r;
-        }
+fn finish_log_rows<T: Real>(n: usize, s: &mut [T], e: &[T]) {
+    let rows = e.len() / n;
+    let mut sums = [T::ZERO; LOG_BATCH];
+    for (sum, er) in sums.iter_mut().zip(e.chunks(n)) {
+        *sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
+    }
+    let mut logs = [MaybeUninit::uninit(); LOG_BATCH];
+    let logs = &mut logs[..rows];
+    assert!(T::log_into(&sums[..rows], logs), "equal lengths");
+    // SAFETY: `log_into` returned `true`, so it wrote every element of `logs`.
+    let logs = unsafe { init(logs) };
+    for (sr, &ls) in s.chunks_mut(n).zip(logs.iter()) {
+        shift_back_row(sr, ls);
+    }
+}
+
+/// `y = s - ls` in place, `ls = log(sum')`.
+#[inline(always)]
+fn shift_back_row<T: Real>(row: &mut [T], ls: T) {
+    for v in row {
+        *v = *v - ls;
+    }
+}
+
+/// `y = e * (1 / sum')` in place.
+///
+/// Multiplies by the reciprocal of the sum, as PyTorch's CPU softmax does: a per-element divide
+/// costs more than the `exp` pass on the measured cores, and the result is within one extra
+/// rounding of the true quotient `e / sum'`.
+#[inline(always)]
+fn scale_row<T: Real>(row: &mut [T], sum: T) {
+    let r = T::ONE / sum;
+    for v in row {
+        *v = *v * r;
     }
 }
 
@@ -614,7 +675,7 @@ fn tiled_forward<'m, T: Real>(
             }
         }
     } else {
-        // Multiply by the reciprocal, as `finish_row`.
+        // Multiply by the reciprocal, as `scale_row`.
         for a in sm.iter_mut() {
             *a = T::ONE / *a;
         }

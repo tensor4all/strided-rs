@@ -1109,3 +1109,156 @@ fn errors_and_empty_calls() {
         );
     }
 }
+
+// ------------------------------------------------------- short rows, `NaN`, batched logs
+
+/// The mask layouts of a contiguous row, over rows of `n` with one spare flag per row.
+fn row_masks(bytes: &[u8], strided: &[u8], n: usize) -> [(&'static str, Option<[usize; 2]>); 3] {
+    assert!(strided.is_empty() || strided.len() == 2 * bytes.len());
+    [
+        ("none", None),
+        ("bytes", Some([1, n])),
+        ("strided", Some([2, 2 * n])),
+    ]
+}
+
+/// Every row length around the 32-lane, 8-lane and scalar parts of the maximum, every position:
+/// the only finite kept entry has `y = 1` (`log y = 0`) and the others `0` (`-inf`), exactly. With
+/// a mask a larger value sits at a masked-out entry and must not be taken.
+#[test]
+fn maximum_is_found_at_every_position_of_short_rows() {
+    let ni = f64::NEG_INFINITY;
+    for n in 1..=75 {
+        let s = shape(1, n, 1);
+        for p in 0..n {
+            let mut x = vec![ni; n];
+            x[p] = -3.5;
+            let mut bytes = vec![1u8; n];
+            if n > 1 {
+                bytes[(p + 1) % n] = 0;
+            }
+            let strided: Vec<u8> = bytes.iter().flat_map(|&b| [b, 1 - b]).collect();
+            for (name, layout) in row_masks(&bytes, &strided, n) {
+                let mut x = x.clone();
+                if layout.is_some() && n > 1 {
+                    x[(p + 1) % n] = 100.0;
+                }
+                let mask = layout.map(|[axis_stride, outer]| MaskRef {
+                    data: if axis_stride == 1 { &bytes } else { &strided },
+                    inner: Map::Linear(0),
+                    axis_stride,
+                    outer: Map::Linear(outer),
+                });
+                let mut want = vec![0.0; n];
+                want[p] = 1.0;
+                assert_eq!(fwd1(PLAIN, s, &x, mask), want, "{name} n={n} p={p}");
+                let mut want = vec![ni; n];
+                want[p] = 0.0;
+                assert_eq!(fwd1(LOG, s, &x, mask), want, "{name} n={n} p={p} log");
+            }
+        }
+    }
+}
+
+/// The maximum skips a `NaN`, the outputs must not: a kept `NaN` at any position of a row, next to
+/// finite values, `+inf` or only `-inf`, makes every output of that row `NaN` and leaves the rows
+/// around it bit for bit unchanged. A masked-out `NaN` changes nothing.
+fn nan_reaches_the_whole_row<T: F>() {
+    let bits = |v: &[T]| v.iter().map(|e| e.to().to_bits()).collect::<Vec<_>>();
+    let long = chunk_elems::<T>() + 9;
+    let short = (1..=41).map(|n| (n, (0..n).collect::<Vec<_>>()));
+    let long = [(long, vec![0, 31, 40, long - 10, long - 9, long - 1])];
+    for (n, positions) in short.chain(long) {
+        let s = shape(1, n, 3);
+        for (fill, other) in [
+            ("finite", None),
+            ("+inf", Some(f64::INFINITY)),
+            ("-inf", Some(f64::NEG_INFINITY)),
+        ] {
+            let mut clean = conv::<T>(&rand(3 * n, 31, 4.0));
+            if let Some(v) = other {
+                clean[n..2 * n].fill(T::f(v));
+            }
+            for &p in &positions {
+                let mut x = clean.clone();
+                x[n + p] = T::NAN;
+                let keep = vec![1u8; 3 * n];
+                let mut drop = keep.clone();
+                drop[n + p] = 0;
+                let twice = |b: &[u8]| b.iter().flat_map(|&b| [b, 1 - b]).collect::<Vec<u8>>();
+                let (keep2, drop2) = (twice(&keep), twice(&drop));
+                for spec in [PLAIN, LOG] {
+                    let run = |x: &[T], m| fwd(spec, s, x, m, Exec::serial(), 1);
+                    let want = run(&clean, None);
+                    for (name, layout) in row_masks(&keep, &keep2, n) {
+                        let mask = |one, two| {
+                            layout.map(|[axis_stride, outer]| MaskRef {
+                                data: if axis_stride == 1 { one } else { two },
+                                inner: Map::Linear(0),
+                                axis_stride,
+                                outer: Map::Linear(outer),
+                            })
+                        };
+                        let at = format!("{name} {fill} n={n} p={p} {spec:?}");
+                        let got = run(&x, mask(&keep[..], &keep2[..]));
+                        assert!(got[n..2 * n].iter().all(|v| v.is_nan()), "{at}");
+                        assert_eq!(bits(&got[..n]), bits(&want[..n]), "{at}");
+                        assert_eq!(bits(&got[2 * n..]), bits(&want[2 * n..]), "{at}");
+                        if layout.is_some() {
+                            let m = mask(&drop[..], &drop2[..]);
+                            let mut zeroed = x.clone();
+                            zeroed[n + p] = T::ZERO;
+                            let (got, want) = (run(&x, m), run(&zeroed, m));
+                            assert_eq!(bits(&got), bits(&want), "{at} masked out");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nan_reaches_the_whole_row_f32() {
+    nan_reaches_the_whole_row::<f32>();
+}
+
+#[test]
+fn nan_reaches_the_whole_row_f64() {
+    nan_reaches_the_whole_row::<f64>();
+}
+
+/// The rows of a group share `log` calls; each row still gets bit for bit the result it has when
+/// it is computed alone, for row counts below, at and above the batch and with special rows in it.
+fn batched_logs_match_single_rows<T: F>() {
+    for n in [1, 3, 8, 16, 21] {
+        for rows in [1, 2, 7, 8, 9, 63, 64, 65, 130] {
+            let mut x = conv::<T>(&rand(n * rows, (n + rows) as u64, 5.0));
+            if rows > 8 {
+                x[2 * n] = T::NAN;
+                x[5 * n..6 * n].fill(T::NEG_INFINITY);
+                x[7 * n] = T::f(f64::INFINITY);
+            }
+            let got = fwd(LOG, shape(1, n, rows), &x, None, Exec::serial(), 1);
+            for (r, (g, xr)) in got.chunks(n).zip(x.chunks(n)).enumerate() {
+                let want = fwd(LOG, shape(1, n, 1), xr, None, Exec::serial(), 1);
+                for (g, w) in g.iter().zip(&want) {
+                    assert!(
+                        g.to().to_bits() == w.to().to_bits() || (g.is_nan() && w.is_nan()),
+                        "n={n} rows={rows} row {r}: {g:?} vs {w:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn batched_logs_match_single_rows_f32() {
+    batched_logs_match_single_rows::<f32>();
+}
+
+#[test]
+fn batched_logs_match_single_rows_f64() {
+    batched_logs_match_single_rows::<f64>();
+}

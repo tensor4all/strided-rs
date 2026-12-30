@@ -24,13 +24,13 @@
 //! # Numerics
 //!
 //! `SoftmaxRow` forward (masked entries are read as `-inf` before anything else):
-//! `m' = max(max_j x'[j], LOWEST)` (NaN-propagating), `s = x' - m'`,
+//! `m' = max(max_j x'[j], LOWEST)`, `s = x' - m'`,
 //! `sum' = max(sum_j exp(s), MIN_POSITIVE)` (NaN-propagating), then `y = exp(s) * (1 / sum')`
 //! (the reciprocal times each element, as PyTorch's CPU softmax: within one extra rounding of
 //! the true quotient, and a per-element divide costs more than the `exp` pass) or, with `log`,
 //! `y = s - log(sum')`. An all-masked or all-`-inf` row gives `y = 0` /
-//! `-inf`; a participating `NaN` or `+inf` makes the row `NaN`. `exp` and `log` are
-//! `elem-simd-math`'s.
+//! `-inf`; a participating `NaN` or `+inf` makes the row `NaN` (a `NaN` reaches `sum'` through
+//! `exp(s)`, whether or not the maximum skipped it). `exp` and `log` are `elem-simd-math`'s.
 //!
 //! `SoftmaxRow` VJP, from the saved output `y`: `dx = y * (dy - sum(y * dy))`, or with `log`
 //! `dx = dy - exp(y) * sum(dy)`. With a mask, the sums run over the kept entries only and a
