@@ -117,6 +117,12 @@ fn narrow_in_place_f32(wide: &mut [f64]) -> &mut [f32] {
     unsafe { core::slice::from_raw_parts_mut(dst, len) }
 }
 
+/// Sum of eight fixed lane accumulators, combined in a fixed tree.
+#[inline(always)]
+fn reduce_lanes<T: Real>(acc: [T; 8]) -> T {
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+}
+
 /// `sum_i f(i)` for `i in 0..n` over eight fixed lanes.
 #[inline(always)]
 pub(crate) fn lane_sum<T: Real>(n: usize, f: impl Fn(usize) -> T) -> T {
@@ -132,5 +138,30 @@ pub(crate) fn lane_sum<T: Real>(n: usize, f: impl Fn(usize) -> T) -> T {
     for (k, a) in acc.iter_mut().enumerate().take(n - body) {
         *a += f(body + k);
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    reduce_lanes(acc)
+}
+
+/// Three sums `sum_i f(i).0`, `.1`, `.2` for `i in 0..n`, accumulated together over eight
+/// fixed lanes each (same lane order as three separate [`lane_sum`] calls).
+#[inline(always)]
+pub(crate) fn lane_sum3<T: Real>(n: usize, f: impl Fn(usize) -> (T, T, T)) -> (T, T, T) {
+    let (mut a, mut b, mut c) = ([T::ZERO; 8], [T::ZERO; 8], [T::ZERO; 8]);
+    let body = n - n % 8;
+    let mut i = 0;
+    while i < body {
+        for k in 0..8 {
+            let (x, y, z) = f(i + k);
+            a[k] += x;
+            b[k] += y;
+            c[k] += z;
+        }
+        i += 8;
+    }
+    for k in 0..(n - body) {
+        let (x, y, z) = f(body + k);
+        a[k] += x;
+        b[k] += y;
+        c[k] += z;
+    }
+    (reduce_lanes(a), reduce_lanes(b), reduce_lanes(c))
 }

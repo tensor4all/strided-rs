@@ -278,6 +278,52 @@ fn exact_vjps() {
     }
 }
 
+/// Fixed-input check of the one-pass LayerNorm input-VJP sums: `x = [1, 3, 1, 3]` has
+/// `mean = 2`, `inv = 1`, `xhat = [-1, 1, -1, 1]` (`sum(xhat) = 0`). For `dy = [1, 2, 4, 8]`,
+/// `mean(g * xhat) = 5/4`, `mean(g) = mean(g_c) = 15/4`, and `dx = [-3/2, -3, 3/2, 3]`; for
+/// `dy = [2, 1, 8, 4]`, `mean(g * xhat) = -5/4` and `dx = [-3, -3/2, 3, 3/2]`. With weight
+/// `[1, 2, 0.5, 1]`, the second row has `g = [2, 2, 4, 4]`, `mean(g * xhat) = 0`, and
+/// `dx = [-1, -1, 1, 1]`. Contiguous rows and tiled columns both compute these sums in one pass.
+#[test]
+fn one_pass_sums_fixed_input() {
+    let base = [1.0, 3.0, 1.0, 3.0];
+    let w = [1.0, 2.0, 0.5, 1.0];
+    let dy = [[1.0, 2.0, 4.0, 8.0], [2.0, 1.0, 8.0, 4.0]];
+    let want = [[-1.5, -3.0, 1.5, 3.0], [-3.0, -1.5, 3.0, 1.5]];
+    let want_w = [[-0.5, -2.0, 0.5, 2.0], [-1.0, -1.0, 1.0, 1.0]];
+    for s in [shape(1, 4, 2), shape(2, 4, 1)] {
+        let at = |r: usize, j: usize| {
+            if s.inner == 1 {
+                idx(s, 0, j, r)
+            } else {
+                idx(s, r, j, 0)
+            }
+        };
+        let mut x = vec![0.0; 8];
+        let mut g = vec![0.0; 8];
+        for r in 0..2 {
+            for j in 0..4 {
+                x[at(r, j)] = base[j];
+                g[at(r, j)] = dy[r][j];
+            }
+        }
+        let f = fwd(LN, s, 0.0, &x, None, None, Exec::serial(), 1);
+        let dx = vjp_in(LN, s, &x, &f, None, &g, Exec::serial(), 1);
+        for r in 0..2 {
+            for j in 0..4 {
+                assert_eq!(dx[at(r, j)], want[r][j], "s={s:?} r={r} j={j}");
+            }
+        }
+        let f = fwd(LN, s, 0.0, &x, Some(&w), None, Exec::serial(), 1);
+        let dx = vjp_in(LN, s, &x, &f, Some(&w), &g, Exec::serial(), 1);
+        for r in 0..2 {
+            for j in 0..4 {
+                assert_eq!(dx[at(r, j)], want_w[r][j], "weighted s={s:?} r={r} j={j}");
+            }
+        }
+    }
+}
+
 /// Large-offset LayerNorm rows whose rounded centered values do not sum to zero (strided-rs#641):
 /// `x = [2^52, 2^52 + 1]` rounds `mean` to `2^52`, leaving `c = [0, 1]` with `mean(c) = 0.5 != 0`.
 /// The input VJP must center the corrected cotangent `g_c = g - xhat * mean(g * xhat)`, matching

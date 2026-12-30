@@ -353,6 +353,32 @@ suite!(
     silu_vjp_f64
 );
 
+/// Fixed-input check of the fused one-pass LayerNorm input-VJP sums: with `deriv = [1; 4]`
+/// the gate is `dy = [1, 2, 4, 8]`, giving `dx = [-3/2, -3, 3/2, 3]`.
+#[test]
+fn one_pass_sums_fixed_input_f64() {
+    use crate::norm_silu::*;
+
+    let x = [1.0, 3.0, 1.0, 3.0];
+    let dy = [1.0, 2.0, 4.0, 8.0];
+    let deriv = [1.0; 4];
+    let (mean, inv) = ([2.0], [1.0]);
+    let mut dx = [0.0; 4];
+    layer_norm_silu_vjp_input_f64(
+        4,
+        &x,
+        &mean,
+        &inv,
+        None,
+        &deriv,
+        &dy,
+        &mut dx,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(dx, [-1.5, -3.0, 1.5, 3.0]);
+}
+
 #[test]
 fn large_offset_layer_norm_silu_vjp_input_f64() {
     use crate::norm_silu::*;

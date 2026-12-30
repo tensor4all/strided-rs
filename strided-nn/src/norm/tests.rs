@@ -459,6 +459,36 @@ dtype_tests!(
     rms_norm_vjp_weight_f64
 );
 
+/// Fixed-input check of the one-pass LayerNorm input-VJP sums: `x = [1, 3, 1, 3]` has
+/// `xhat = [-1, 1, -1, 1]` and `inv = 1`; with `dy = [1, 2, 4, 8]`, `mean(g * xhat) = 5/4`,
+/// `mean(g_c) = 15/4`, and `dx = [-3/2, -3, 3/2, 3]`.
+#[test]
+fn one_pass_sums_fixed_input() {
+    let x = [1.0, 3.0, 1.0, 3.0];
+    let dy = [1.0, 2.0, 4.0, 8.0];
+    let (mean, inv) = ([2.0], [1.0]);
+    let mut dx = [0.0; 4];
+    layer_norm_vjp_input_f64(4, &x, &mean, &inv, None, &dy, &mut dx, Exec::serial()).unwrap();
+    assert_eq!(dx, [-1.5, -3.0, 1.5, 3.0]);
+
+    let x32 = [1.0f32, 3.0, 1.0, 3.0];
+    let dy32 = [1.0f32, 2.0, 4.0, 8.0];
+    let (mean32, inv32) = ([2.0f32], [1.0f32]);
+    let mut dx32 = [0.0f32; 4];
+    layer_norm_vjp_input_f32(
+        4,
+        &x32,
+        &mean32,
+        &inv32,
+        None,
+        &dy32,
+        &mut dx32,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(dx32, [-1.5f32, -3.0, 1.5, 3.0]);
+}
+
 #[test]
 fn large_offset_layer_norm_vjp_input_f64() {
     let base = (1_u64 << 52) as f64;
