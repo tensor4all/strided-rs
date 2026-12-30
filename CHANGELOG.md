@@ -4,6 +4,16 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+
+- Add `cast_into` / `cast_into_uninit` and the dtype-erased one-shot
+  `erased_cast_into` / `erased_cast_into_uninit` entries over the shared
+  explicit-cast table. Real and complex values cast to `i32` or `i64` are
+  range-checked by a fold over contiguous runs, split through the execution
+  token, before any write; refusals return `StridedError::InvalidCastValue`.
+
 ## 0.19.6
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.6
