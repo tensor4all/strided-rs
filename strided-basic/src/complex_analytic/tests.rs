@@ -108,7 +108,7 @@ fn log1p_f64_matches_high_precision_references() {
         ),
         (
             Complex64::new(1.5, 2.5),
-            Complex64::new(1.2628643221541277, 0.7853981633974483),
+            Complex64::new(1.2628643221541277, core::f64::consts::FRAC_PI_4),
             "moderate",
         ),
         (
@@ -195,7 +195,7 @@ fn log1p_f32_matches_references() {
         ),
         (
             Complex32::new(1.5, 2.5),
-            Complex32::new(1.2628643, 0.7853982),
+            Complex32::new(1.2628643, core::f32::consts::FRAC_PI_4),
             "moderate",
         ),
         (
