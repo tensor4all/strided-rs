@@ -386,18 +386,13 @@ pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
     Ok(())
 }
 
-/// Width of a multi-pass flat entry (`sections` flat `for_ranges` passes) over `elements`
-/// elements of `class`.
-pub(crate) fn split_width(
-    exec: &Exec<'_>,
-    class: KernelClass,
-    elements: usize,
-    sections: u32,
-) -> usize {
+/// Width of a multi-pass flat entry (`sections` flat `for_ranges` passes) whose serial work
+/// takes `estimate`.
+pub(crate) fn split_width(exec: &Exec<'_>, estimate: core::time::Duration, sections: u32) -> usize {
     if exec.is_serial() {
         return 1;
     }
-    exec.width_for(class.estimate(elements), sections).get()
+    exec.width_for(estimate, sections).get()
 }
 
 /// Run `units` work units across at most `width` tasks in one flat section (`Exec::for_ranges`),

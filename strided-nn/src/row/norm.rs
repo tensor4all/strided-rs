@@ -234,7 +234,11 @@ pub fn norm_row_forward<T: RowFloat>(
     let center = spec.center;
     if n > c {
         let sections = if center { 3 } else { 2 };
-        let width = split_width(&exec, CLASS, len, sections);
+        let red_passes = if center { 2 } else { 1 };
+        // One or two reduction passes (`Reduce`) plus the affine output pass (`Map`).
+        let est = KernelClass::Reduce.estimate(len.saturating_mul(red_passes))
+            + KernelClass::Map.estimate(len);
+        let width = split_width(&exec, est, sections);
         let need = split_scratch_len::<T>(spec, shape, NormEntry::Forward);
         if sched.units < width && scratch.len() >= need {
             if shape.inner == 1 {
@@ -723,7 +727,11 @@ pub fn norm_row_vjp_input<T: RowFloat>(
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     if n > c {
         let sections = if spec.center { 3 } else { 2 };
-        let width = split_width(&exec, CLASS, len, sections);
+        let red_passes = if spec.center { 2 } else { 1 };
+        // One or two reduction passes (`Reduce`) plus one elementwise output pass (`Map`).
+        let est = KernelClass::Reduce.estimate(len.saturating_mul(red_passes))
+            + KernelClass::Map.estimate(len);
+        let width = split_width(&exec, est, sections);
         let need = split_scratch_len::<T>(spec, shape, NormEntry::VjpInput);
         if sched.units < width && scratch.len() >= need {
             if shape.inner == 1 {

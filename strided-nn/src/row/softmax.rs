@@ -16,12 +16,15 @@ use crate::real::{lane_sum, Real};
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 
-/// Per-task staging buffer for a tiled row: `chunk_elems::<T>()` when `blocks == 1` on a long
-/// row so `exp` calls batch multiple `j` rows instead of dispatching on narrow `inner`;
-/// otherwise one `s.block` row. Always `>= s.block`.
+/// Per-task staging buffer for a tiled row: `chunk_elems::<T>()` on a long row whose `inner`
+/// stays a single column block at every budget (`inner <= max(512 / size, 16)`) so `exp` calls
+/// batch multiple `j` rows instead of dispatching on narrow `inner`; otherwise one `s.block`
+/// row. Independent of `budget` whenever `inner` is narrow, keeping scratch size monotonic in
+/// `budget` and always `>= s.block`.
 fn tiled_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
     let c = chunk_elems::<T>();
-    if shape.axis_len > c && s.blocks == 1 && shape.inner < c {
+    let narrow_floor = (512 / core::mem::size_of::<T>().max(1)).max(16);
+    if shape.axis_len > c && s.blocks == 1 && shape.inner <= narrow_floor && shape.inner < c {
         c
     } else {
         s.block
@@ -413,7 +416,7 @@ pub fn softmax_row_forward<T: RowFloat>(
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
     if n > c {
-        let width = split_width(&exec, FORWARD_CLASS, len, 3);
+        let width = split_width(&exec, FORWARD_CLASS.estimate(len), 3);
         if sched.units < width {
             let (fixed, stage) =
                 split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Forward, &sched);
@@ -1387,7 +1390,14 @@ pub fn softmax_row_vjp<T: RowFloat>(
         KernelClass::Reduce
     };
     if n > c {
-        let width = split_width(&exec, class, len, 2);
+        // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
+        // log VJP is dominated by its `exp` pass (`Transcendental`).
+        let est = if spec.log {
+            KernelClass::Transcendental.estimate(len)
+        } else {
+            KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
+        };
+        let width = split_width(&exec, est, 2);
         if sched.units < width {
             let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
             let min_need = if stage == 0 {
@@ -1396,11 +1406,9 @@ pub fn softmax_row_vjp<T: RowFloat>(
                 fixed.saturating_add(2usize.saturating_mul(stage))
             };
             if scratch.len() >= min_need {
-                let task_cap = if stage == 0 {
-                    usize::MAX
-                } else {
-                    (scratch.len() - fixed) / stage
-                };
+                let task_cap = (scratch.len() - fixed)
+                    .checked_div(stage)
+                    .unwrap_or(usize::MAX);
                 let chunks = n.div_ceil(c);
                 let total_units = sched.units * chunks;
                 let eff_width = width.min(task_cap).min(total_units);
