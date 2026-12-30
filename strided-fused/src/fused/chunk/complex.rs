@@ -8,7 +8,8 @@
 //! using the exact scalar formulas (no FMA contraction or reassociation), and
 //! interleaves the output planes back to the destination buffers.
 //!
-//! `Divide` keeps `strided_basic::robust_complex_divide_*`; transcendental ops
+//! `Divide` keeps `strided_basic::robust_complex_divide_*` and `Expm1`/`Log1p`
+//! use `strided_basic::complex_expm1_*`/`complex_log1p_*`; transcendental ops
 //! call the exact `FusedScalar` methods in per-op monomorphized loops so every
 //! operation stays bitwise identical to the per-element interpreter.
 

@@ -6,9 +6,10 @@
 //! task, which the caller provides.
 //!
 //! The pipeline shape follows PyTorch's `_vec_softmax_lastdim`; the vectorized
-//! `exp` comes from `elem-simd-math`, and the `f32` max/sum reductions run over
-//! pulp vectors at the host's runtime SIMD level, because LLVM does not
-//! vectorize a scalar `+=` fold without fast-math.
+//! `exp` comes from `elem-simd-math`, and the `f32` max and scale reductions run
+//! over pulp vectors at the host's runtime SIMD level, because LLVM does not
+//! vectorize a scalar `+=` fold without fast-math. The `f32` forward sum is
+//! accumulated in `f64` over eight fixed lanes.
 
 use core::mem::MaybeUninit;
 

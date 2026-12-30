@@ -10,7 +10,7 @@ use super::{
     MaskRef, MaskRun, RowFloat, Schedule, Seg, SoftmaxEntry, SoftmaxRow,
 };
 use crate::error::SoftmaxError;
-use crate::real::{lane_sum, Real};
+use crate::real::{lane_sum, wide_len, Real};
 
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
@@ -36,17 +36,10 @@ fn per_task<T: Real>(
         }
     } else {
         match entry {
-            SoftmaxEntry::Forward => (3 + log) * s.block,
+            SoftmaxEntry::Forward => 2 * s.block + wide_len::<T>(s.block),
             SoftmaxEntry::Vjp => wide_len::<T>(s.block) + log * s.block,
         }
     }
-}
-
-/// Slots of `T` that hold `len` values of `T::Wide` wherever the region starts: the values
-/// themselves plus the padding up to the wider alignment.
-fn wide_len<T: Real>(len: usize) -> usize {
-    let ratio = core::mem::size_of::<T::Wide>() / core::mem::size_of::<T>();
-    len * ratio + (ratio - 1)
 }
 
 /// `len` zeroed `T::Wide` values inside `region` (`wide_len::<T>(len)` slots).
@@ -70,10 +63,10 @@ fn wide_zeros<T: Real>(region: &mut [MaybeUninit<T>], len: usize) -> &mut [T::Wi
 ///
 /// Contiguous rows (`inner == 1`): the forward stages one group of whole short rows (or one
 /// [`ROW_CHUNK_BYTES`](super::ROW_CHUNK_BYTES) chunk of a long row) per task; the VJP needs
-/// that only for `log`. Tiled rows: `3` (`4` with `log`) block-width rows per task for the
-/// forward. The tiled VJP keeps one `f64` sum per column (for `f32`, two elements per column
-/// plus one for alignment) and, with `log`, one more block-width row. A zero-element shape needs
-/// none.
+/// that only for `log`. Tiled rows: two block-width rows of `T` (the running max and the
+/// temporary row) plus one `f64` running-sum row per task for the forward. The tiled VJP keeps
+/// one `f64` sum per column (for `f32`, two elements per column plus one for alignment) and,
+/// with `log`, one more block-width row. A zero-element shape needs none.
 ///
 /// # Examples
 ///
@@ -153,6 +146,12 @@ fn clamp_max<T: Real>(m: T) -> T {
 #[inline(always)]
 fn clamp_sum<T: Real>(s: T) -> T {
     nan_max(s, T::MIN_POSITIVE)
+}
+
+/// A forward row sum accumulated in `T::Wide`, narrowed once and clamped in `T`.
+#[inline(always)]
+fn clamp_wide_sum<T: Real>(s: T::Wide) -> T {
+    clamp_sum(T::narrow(s))
 }
 
 /// Sum of a row of `n` terms: eight lanes per chunk of `c`, chunks added in ascending order.
@@ -455,7 +454,7 @@ fn contiguous_forward<'m, T: Real>(
         }
     } else {
         for er in e.chunks_mut(n) {
-            let sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
+            let sum = clamp_wide_sum::<T>(zip_sum(er, er, KeepAll, |_, v, _| v.widen()));
             scale_row(er, sum);
         }
     }
@@ -480,7 +479,7 @@ fn long_row_forward<'m, T: Real>(
 ) {
     let n = xr.len();
     let m = clamp_max(row_max(xr, keep));
-    let mut total = T::ZERO;
+    let mut total = <T::Wide>::ZERO;
     let mut lo = 0;
     while lo < n {
         let w = c.min(n - lo);
@@ -491,20 +490,20 @@ fn long_row_forward<'m, T: Real>(
             // SAFETY: every slot of the chunk was just written.
             let s = unsafe { init(&mut yr[lo..lo + w]) };
             let e = exp_slots(s, t);
-            zip_sum(e, e, KeepAll, |_, v, _| v)
+            zip_sum(e, e, KeepAll, |_, v, _| v.widen())
         } else {
             shift_into(&xr[lo..lo + w], t, m, kchunk);
             // SAFETY: every slot of `t` was just written.
             let s = unsafe { init(t) };
             let e = exp_slots(s, &mut yr[lo..lo + w]);
-            zip_sum(e, e, KeepAll, |_, v, _| v)
+            zip_sum(e, e, KeepAll, |_, v, _| v.widen())
         };
         total += partial;
         lo += w;
     }
     // SAFETY: every chunk of the row was written above.
     let yr = unsafe { init(yr) };
-    let sum = clamp_sum(total);
+    let sum = clamp_wide_sum::<T>(total);
     if spec.log {
         shift_back_row(yr, log1(sum));
     } else {
@@ -523,13 +522,17 @@ const LOG_BATCH: usize = 64;
 #[inline(always)]
 fn finish_log_rows<T: Real>(n: usize, s: &mut [T], e: &[T]) {
     let rows = e.len() / n;
-    let mut sums = [T::ZERO; LOG_BATCH];
+    let mut sums = [<T::Wide>::ZERO; LOG_BATCH];
     for (sum, er) in sums.iter_mut().zip(e.chunks(n)) {
-        *sum = clamp_sum(zip_sum(er, er, KeepAll, |_, v, _| v));
+        *sum = zip_sum(er, er, KeepAll, |_, v, _| v.widen());
+    }
+    let mut narrowed = [T::ZERO; LOG_BATCH];
+    for (out, &sum) in narrowed.iter_mut().zip(&sums[..rows]) {
+        *out = clamp_wide_sum::<T>(sum);
     }
     let mut logs = [MaybeUninit::uninit(); LOG_BATCH];
     let logs = &mut logs[..rows];
-    assert!(T::log_into(&sums[..rows], logs), "equal lengths");
+    assert!(T::log_into(&narrowed[..rows], logs), "equal lengths");
     // SAFETY: `log_into` returned `true`, so it wrote every element of `logs`.
     let logs = unsafe { init(logs) };
     for (sr, &ls) in s.chunks_mut(n).zip(logs.iter()) {
@@ -602,8 +605,7 @@ fn tiled_forward<'m, T: Real>(
 ) {
     let w = u.width;
     let (mx, rest) = region.split_at_mut(u.block);
-    let (sm, rest) = rest.split_at_mut(u.block);
-    let (tmp, rest) = rest.split_at_mut(u.block);
+    let (sm, tmp) = rest.split_at_mut(wide_len::<T>(u.block));
     let mx = fill(&mut mx[..w], T::NEG_INFINITY);
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
@@ -622,7 +624,8 @@ fn tiled_forward<'m, T: Real>(
     for m in mx.iter_mut() {
         *m = clamp_max(*m);
     }
-    let sm = fill(&mut sm[..w], T::ZERO);
+    let sm = wide_zeros::<T>(sm, u.block);
+    let sm = &mut sm[..w];
     let tmp = &mut tmp[..w];
     for j in 0..u.axis_len {
         let xr = &x[u.at(j)..u.at(j) + w];
@@ -632,7 +635,7 @@ fn tiled_forward<'m, T: Real>(
         // The shifted row goes to `y` for `log` (finished in place, so the mask is read in
         // two passes, not three), to `tmp` otherwise (`exp` lands in `y`).
         let (s_dst, e_dst) = if spec.log {
-            (&mut *yr, &mut rest[..w])
+            (&mut *yr, &mut *tmp)
         } else {
             (&mut *tmp, &mut *yr)
         };
@@ -651,17 +654,17 @@ fn tiled_forward<'m, T: Real>(
         let s = unsafe { init(s_dst) };
         let e = exp_slots(s, e_dst);
         for (a, &v) in sm.iter_mut().zip(e.iter()) {
-            *a += v;
+            *a += v.widen();
         }
     }
-    for a in sm.iter_mut() {
+    let sums = T::narrow_in_place(sm);
+    for a in sums.iter_mut() {
         *a = clamp_sum(*a);
     }
     if spec.log {
-        let ls = &mut rest[..w];
-        assert!(T::log_into(sm, ls), "equal lengths");
-        // SAFETY: `log_into` returned `true`, so every slot of `ls` was written.
-        let ls = unsafe { init(ls) };
+        assert!(T::log_into(sums, tmp), "equal lengths");
+        // SAFETY: `log_into` returned `true`, so every slot of `tmp` was written.
+        let ls = unsafe { init(tmp) };
         for j in 0..u.axis_len {
             // SAFETY: as in the exp pass; that pass initialized every slot of the row.
             let yr = unsafe { init(slots(y_ptr, u.at(j), w)) };
@@ -671,13 +674,13 @@ fn tiled_forward<'m, T: Real>(
         }
     } else {
         // Multiply by the reciprocal, as `scale_row`.
-        for a in sm.iter_mut() {
+        for a in sums.iter_mut() {
             *a = T::ONE / *a;
         }
         for j in 0..u.axis_len {
             // SAFETY: as in the exp pass; the exp pass initialized every slot of the row.
             let yr = unsafe { init(slots(y_ptr, u.at(j), w)) };
-            for (v, &r) in yr.iter_mut().zip(sm.iter()) {
+            for (v, &r) in yr.iter_mut().zip(sums.iter()) {
                 *v = *v * r;
             }
         }

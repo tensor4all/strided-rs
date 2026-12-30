@@ -4,7 +4,8 @@
 //! AVX2, NEON, scalar) is picked at run time and a baseline build still reaches AVX-512
 //! (`scripts/check-runtime-simd-dispatch.py`). The leaves are elementwise across the
 //! contiguous columns of one row; the only reductions are the per-column running max and
-//! sum across rows (source order), and the per-row dot of the contiguous VJP.
+//! sum across rows (source order, with the forward sum accumulated in `f64`), and the per-row
+//! dot of the contiguous VJP.
 
 use core::mem::MaybeUninit;
 
@@ -26,8 +27,8 @@ pub(crate) trait Lanes: Real {
     fn max_into(acc: &mut [Self], row: &[Self]);
     /// `temp = row - max`.
     fn shift_into(row: &[Self], max: &[Self], temp: &mut [Self]);
-    /// `acc += row`.
-    fn add_into(acc: &mut [Self], row: &[Self]);
+    /// `acc += row` with the accumulator widened to `Self::Wide` (the forward row sum).
+    fn add_wide_into(acc: &mut [Self::Wide], row: &[Self]);
     /// `row /= sum`.
     fn div_into(row: &mut [Self], sum: &[Self]);
     /// `row += eps`.
@@ -48,6 +49,23 @@ pub(crate) trait Lanes: Real {
             for (slot, &value) in out.iter_mut().zip(temp) {
                 slot.write(value.exp());
             }
+        }
+    }
+}
+
+/// `acc += row` with the accumulator widened to `f64` (the `f32` forward row sum).
+struct AddWide<'a, T: Real> {
+    acc: &'a mut [T::Wide],
+    row: &'a [T],
+}
+
+impl<T: Real> pulp::WithSimd for AddWide<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) {
+        for (a, &r) in self.acc.iter_mut().zip(self.row) {
+            *a += r.widen();
         }
     }
 }
@@ -105,23 +123,8 @@ macro_rules! lanes {
                 }
                 pulp::Arch::new().dispatch(Op(row, max, temp));
             }
-            fn add_into(acc: &mut [Self], row: &[Self]) {
-                struct Op<'a>(&'a mut [$t], &'a [$t]);
-                impl pulp::WithSimd for Op<'_> {
-                    type Output = ();
-                    #[inline(always)]
-                    fn with_simd<S: pulp::Simd>(self, simd: S) {
-                        let (ah, at) = S::$as_mut(self.0);
-                        let (rh, rt) = S::$as(self.1);
-                        for (a, &r) in ah.iter_mut().zip(rh) {
-                            *a = simd.$add(*a, r);
-                        }
-                        for (a, &r) in at.iter_mut().zip(rt) {
-                            *a += r;
-                        }
-                    }
-                }
-                pulp::Arch::new().dispatch(Op(acc, row));
+            fn add_wide_into(acc: &mut [Self::Wide], row: &[Self]) {
+                pulp::Arch::new().dispatch(AddWide { acc, row });
             }
             fn div_into(row: &mut [Self], sum: &[Self]) {
                 struct Op<'a>(&'a mut [$t], &'a [$t]);

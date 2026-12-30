@@ -1,18 +1,19 @@
 //! Group kernels for the `f32` softmax reductions over pulp vectors.
 //!
 //! LLVM vectorizes the `max` fold but not the `+=` sum fold without fast-math,
-//! so the `f32` reductions and scale run over explicit vectors. The `f64` group
-//! functions keep their scalar source order (a source-order sum) and rely on
-//! auto-vectorization of the shift and divide. Both run inside one pulp dispatch
-//! per group call, which selects the level at run time (AVX-512, AVX2, NEON or
-//! scalar), so a baseline build still reaches AVX-512.
+//! so the `f32` max and scale run over explicit vectors, while the `f32` sum is
+//! accumulated in `f64` over eight fixed lanes (the forward row sums are widened
+//! too). The `f64` group functions keep their scalar source order (a source-order
+//! sum) and rely on auto-vectorization of the shift and divide. Both run inside
+//! one pulp dispatch per group call, which selects the level at run time
+//! (AVX-512, AVX2, NEON or scalar), so a baseline build still reaches AVX-512.
 
 /// `dst = src - max(src)` per slice of `axis_len` elements, vectorized.
 pub(crate) fn shift_group_f32(src: &[f32], dst: &mut [f32], axis_len: usize) {
     pulp::Arch::new().dispatch(ShiftGroup { src, dst, axis_len });
 }
 
-/// `data /= sum(data)` per slice of `axis_len` elements, with a vectorized sum.
+/// `data /= sum(data)` per slice of `axis_len` elements, with the sum in `f64`.
 pub(crate) fn scale_group_f32(data: &mut [f32], axis_len: usize) {
     pulp::Arch::new().dispatch(ScaleGroup { data, axis_len });
 }
@@ -66,21 +67,26 @@ impl pulp::WithSimd for ScaleGroup<'_> {
     #[inline(always)]
     fn with_simd<S: pulp::Simd>(self, simd: S) {
         for slice in self.data.chunks_mut(self.axis_len) {
-            let (head, tail) = S::as_mut_simd_f32s(slice);
-            let mut acc = simd.splat_f32s(0.0);
-            for &value in head.iter() {
-                acc = simd.add_f32s(acc, value);
+            let mut acc = [0.0f64; 8];
+            let (chunks, rem) = slice.as_chunks::<8>();
+            for chunk in chunks {
+                for (k, &value) in chunk.iter().enumerate() {
+                    acc[k] += f64::from(value);
+                }
             }
-            let mut sum = simd.reduce_sum_f32s(acc);
-            for &value in tail.iter() {
-                sum += value;
+            for (k, &value) in rem.iter().enumerate() {
+                acc[k] += f64::from(value);
             }
+            let sum =
+                ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]));
             let safe_sum = if sum.is_nan() {
                 sum
             } else {
-                sum.max(f32::MIN_POSITIVE)
+                sum.max(f64::from(f32::MIN_POSITIVE))
             };
+            let safe_sum = safe_sum as f32;
             let divisor = simd.splat_f32s(safe_sum);
+            let (head, tail) = S::as_mut_simd_f32s(slice);
             for value in head.iter_mut() {
                 *value = simd.div_f32s(*value, divisor);
             }

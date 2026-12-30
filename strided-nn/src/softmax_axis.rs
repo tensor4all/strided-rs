@@ -16,11 +16,13 @@
 //!   is one more read of the block per pass, not a second full-size buffer.
 //!
 //! Numerics are those of the axis-0 kernel: subtract the exact axis maximum,
-//! `exp` (the same `elem-simd-math` kernel), sum, divide. `max`, `shift`, `exp` and the
-//! division are elementwise-identical to the contiguous kernel; only the order of
-//! the summation can differ. The strided path sums the axis in source order
-//! (`j = 0, 1, ...`), which is bit-identical to `softmax_axis0_f64` (a source-order
-//! sum) and differs from the lane-order `softmax_axis0_f32` sum by rounding only.
+//! `exp` (the same `elem-simd-math` kernel), sum, divide. The forward sum is
+//! accumulated in `f64` for `f32` and `f64` alike, then narrowed once to `T`.
+//! `max`, `shift`, `exp` and the division are elementwise-identical to the
+//! contiguous kernel; only the order of the summation can differ. The strided path
+//! sums the axis in source order (`j = 0, 1, ...`), which is bit-identical to
+//! `softmax_axis0_f64` (a source-order sum) and differs from the lane-order
+//! `softmax_axis0_f32` sum by rounding only.
 //!
 //! # `+ epsilon` variant (routing)
 //!
@@ -46,6 +48,7 @@ use strided_basic::Exec;
 
 use crate::error::SoftmaxError;
 use crate::par::{for_unit_ranges, span_mut};
+use crate::real::{wide_len, wide_slots, Real};
 use crate::softmax::{fan_out, scratch_len as axis0_scratch_len};
 
 mod lanes;
@@ -164,18 +167,23 @@ fn units(
 /// call's [`Exec`] has the given `budget`.
 ///
 /// For `inner == 1` this is [`scratch_len`](crate::scratch_len) of the contiguous
-/// kernel; otherwise three block-width rows (running max, running sum, shifted row)
-/// per task.
+/// kernel; otherwise a block-width row of `T` for the running max, a block-width row of
+/// `T` for the shifted row, and a block-width row of `f64` for the running sum (for
+/// `f32`, two `T` slots per column plus one for alignment) per task.
 ///
 /// ```
 /// use strided_nn::{softmax_axis_scratch_len, AxisShape};
 /// let shape = |inner, axis_len, outer| AxisShape { inner, axis_len, outer };
-/// // A contiguous axis needs the axis-0 scratch; a strided one three 16-column rows per task here.
+/// // A contiguous axis needs the axis-0 scratch; a strided one two 16-column `f32` rows
+/// // plus a 16-column `f64` row (33 slots) per task here.
 /// assert!(softmax_axis_scratch_len::<f32>(shape(1, 64, 8), 1) > 0);
-/// assert_eq!(softmax_axis_scratch_len::<f32>(shape(16, 4096, 1), 4), 3 * 16);
+/// assert_eq!(softmax_axis_scratch_len::<f32>(shape(16, 4096, 1), 4), 2 * 16 + 33);
 /// ```
 pub fn softmax_axis_scratch_len<T>(shape: AxisShape, budget: usize) -> usize {
-    strided_scratch_len::<T>(shape, budget, 3)
+    strided_scratch_len::<T>(shape, budget, |block| {
+        let ratio = core::mem::size_of::<f64>() / core::mem::size_of::<T>().max(1);
+        2 * block + block * ratio + ratio.saturating_sub(1)
+    })
 }
 
 /// Elements of caller scratch [`softmax_vjp_axis_f32`]/[`softmax_vjp_axis_f64`] need:
@@ -191,10 +199,14 @@ pub fn softmax_vjp_axis_scratch_len<T>(shape: AxisShape, budget: usize) -> usize
     if shape.inner == 1 {
         return 0;
     }
-    strided_scratch_len::<T>(shape, budget, 1)
+    strided_scratch_len::<T>(shape, budget, |block| block)
 }
 
-fn strided_scratch_len<T>(shape: AxisShape, budget: usize, rows: usize) -> usize {
+fn strided_scratch_len<T>(
+    shape: AxisShape,
+    budget: usize,
+    per_task: impl Fn(usize) -> usize,
+) -> usize {
     let AxisShape {
         inner,
         axis_len,
@@ -211,8 +223,13 @@ fn strided_scratch_len<T>(shape: AxisShape, budget: usize, rows: usize) -> usize
         return 0;
     }
     let (block, units) = units(inner, axis_len, outer, size, budget);
-    rows.saturating_mul(block)
-        .saturating_mul(units.min(budget.max(1)))
+    per_task(block).saturating_mul(units.min(budget.max(1)))
+}
+
+/// Scratch slots of `T` one forward task needs for `block` columns: the running max, the
+/// shifted row, and the widened running sum.
+fn forward_per_task<T: Real>(block: usize) -> usize {
+    2 * block + wide_len::<T>(block)
 }
 
 /// The initialized view of an output span that `exp_into` has filled.
@@ -238,7 +255,7 @@ fn split(
     shape: AxisShape,
     size: usize,
     scratch_len: usize,
-    rows: usize,
+    per_task: impl Fn(usize) -> usize,
     width: usize,
     budget: usize,
 ) -> Result<Split, SoftmaxError> {
@@ -248,10 +265,11 @@ fn split(
         outer,
     } = shape;
     let (block, units) = units(inner, axis_len, outer, size, budget);
-    let capacity = scratch_len / (rows * block);
+    let per = per_task(block);
+    let capacity = scratch_len / per;
     if capacity == 0 {
         return Err(SoftmaxError::ScratchTooSmall {
-            need: rows * block,
+            need: per,
             got: scratch_len,
         });
     }
@@ -306,34 +324,39 @@ fn forward<T: Lanes>(
         shape_in,
         size,
         scratch.len(),
-        3,
+        |block| forward_per_task::<T>(block),
         width.get(),
         exec.budget().get(),
     )?;
     let exec = exec.limit(width);
     let out_ptr = SendPtr(output.as_mut_ptr());
     let scratch_ptr = SendPtr(scratch.as_mut_ptr());
+    let per = forward_per_task::<T>(plan.block);
     let body = |task: usize| {
-        // SAFETY: `split` kept `tasks <= scratch.len() / (3 * block)`, and `task < tasks`, so
-        // `task * 3 * block .. (task + 1) * 3 * block` lies inside `scratch`; tasks get disjoint
+        // SAFETY: `split` kept `tasks <= scratch.len() / per`, and `task < tasks`, so
+        // `task * per .. (task + 1) * per` lies inside `scratch`; tasks get disjoint
         // regions, and `scratch` is borrowed `&mut` for the call.
-        let region = unsafe { span_mut(scratch_ptr, task * 3 * plan.block, 3 * plan.block) };
+        let region = unsafe { span_mut(scratch_ptr, task * per, per) };
         let (max, rest) = region.split_at_mut(plan.block);
-        let (sum, temp) = rest.split_at_mut(plan.block);
+        let (sum_slots, temp) = rest.split_at_mut(wide_len::<T>(plan.block));
         let first = task * plan.per_task;
         for unit in first..(first + plan.per_task).min(plan.units) {
             let (slab, block_index) = (unit / plan.blocks, unit % plan.blocks);
             let col = block_index * plan.block;
             let w = plan.block.min(inner - col);
             let base = slab * inner * axis_len + col;
-            let (max, sum, temp) = (&mut max[..w], &mut sum[..w], &mut temp[..w]);
+            let (max, temp) = (&mut max[..w], &mut temp[..w]);
+            // SAFETY: `sum_slots` has `wide_len::<T>(plan.block)` slots, and `scratch` is
+            // borrowed `&mut` for the call; the wide values are initialized below.
+            let sum = unsafe { wide_slots::<T>(sum_slots, plan.block) };
+            let sum = &mut sum[..w];
             max.fill(T::NEG_INFINITY);
             for j in 0..axis_len {
                 let at = base + j * inner;
                 T::max_into(max, &input[at..at + w]);
             }
             T::clamp_max(max);
-            sum.fill(T::ZERO);
+            sum.fill(<T::Wide>::ZERO);
             for j in 0..axis_len {
                 let at = base + j * inner;
                 T::shift_into(&input[at..at + w], max, temp);
@@ -346,8 +369,9 @@ fn forward<T: Lanes>(
                 T::exp_into_slots(temp, row);
                 // SAFETY: `exp_into_slots` wrote every element of `row`.
                 let row = unsafe { initialized(row) };
-                T::add_into(sum, row);
+                T::add_wide_into(sum, row);
             }
+            let sum = T::narrow_in_place(sum);
             T::clamp_sum(sum);
             for j in 0..axis_len {
                 let at = base + j * inner;
@@ -412,7 +436,7 @@ fn vjp<T: Lanes>(
         shape_in,
         size,
         scratch.len(),
-        1,
+        |block| block,
         width.get(),
         exec.budget().get(),
     )?;

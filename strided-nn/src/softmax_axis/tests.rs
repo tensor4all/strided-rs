@@ -474,6 +474,28 @@ fn errors_and_empty() {
     assert_eq!(softmax_vjp_axis_scratch_len::<f32>(sh(1, 0, 0), 1), 0);
 }
 
+/// The `f32` forward sums of `softmax_axis_f32` are accumulated in `f64`, on the contiguous
+/// (`inner == 1`, through `softmax_axis0_f32`) and the strided (`inner = 2`) forms: one `0`
+/// and the rest `-17` keeps the small terms.
+#[test]
+fn softmax_axis_f32_preserves_small_terms() {
+    for (inner, n) in [(1usize, 8192usize), (2, 16_384), (2, 100_001)] {
+        let mut x = vec![-17.0f32; inner * n];
+        for slot in x.iter_mut().take(inner) {
+            *slot = 0.0;
+        }
+        let sum = 1.0f64 + (n - 1) as f64 * (-17.0f64).exp();
+        let want = 1.0 / sum;
+        let got = fwd!(softmax_axis_f32, f32, inner, n, 1, &x, Exec::serial(), 1);
+        for &value in got.iter().take(inner) {
+            assert!(
+                (f64::from(value) - want).abs() <= 5e-7,
+                "inner={inner} n={n}: {value} vs {want}"
+            );
+        }
+    }
+}
+
 #[test]
 fn extreme_logits_stay_finite() {
     let (inner, a) = (20usize, 8usize);

@@ -416,7 +416,7 @@ macro_rules! impl_real_fused_scalar {
 }
 
 macro_rules! impl_complex_fused_scalar {
-    ($ty:ty, $div:path) => {
+    ($ty:ty, $div:path, $expm1:path, $log1p:path) => {
         impl FusedScalar for $ty {
             #[inline(always)]
             fn fused_add(self, rhs: Self) -> Self {
@@ -518,12 +518,12 @@ macro_rules! impl_complex_fused_scalar {
 
             #[inline(always)]
             fn fused_expm1(self) -> Self {
-                self.exp() - Self::new(1.0, 0.0)
+                $expm1(self)
             }
 
             #[inline(always)]
             fn fused_log1p(self) -> Self {
-                (self + Self::new(1.0, 0.0)).ln()
+                $log1p(self)
             }
         }
     };
@@ -533,11 +533,15 @@ impl_real_fused_scalar!(f32);
 impl_real_fused_scalar!(f64);
 impl_complex_fused_scalar!(
     num_complex::Complex32,
-    strided_basic::robust_complex_divide_f32
+    strided_basic::robust_complex_divide_f32,
+    strided_basic::complex_expm1_f32,
+    strided_basic::complex_log1p_f32
 );
 impl_complex_fused_scalar!(
     num_complex::Complex64,
-    strided_basic::robust_complex_divide_f64
+    strided_basic::robust_complex_divide_f64,
+    strided_basic::complex_expm1_f64,
+    strided_basic::complex_log1p_f64
 );
 
 macro_rules! impl_signed_integer_fused_scalar {
@@ -2058,7 +2062,8 @@ pub fn has_vectorized_replay<T: FusedScalar>() -> bool {
 /// magnitude, so an exponential chain is not bit-stable to `std`. Every other real
 /// instruction (`Add`, `Subtract`, `Multiply`, `Negate`, `Conj`, `Divide`,
 /// `Abs`, `Maximum`, `Minimum`, `Clamp`, `Sqrt`, `Rsqrt`, `Pow`) and every complex
-/// instruction (`Complex32`/`Complex64`, with `Divide` keeping `robust_complex_divide_*`)
+/// instruction (`Complex32`/`Complex64`, with `Divide` keeping `robust_complex_divide_*`
+/// and `Expm1`/`Log1p` using `complex_expm1_*`/`complex_log1p_*`)
 /// keep the exact scalar formulas of [`FusedScalar`] and are bit-identical to the
 /// per-element replay.
 ///
