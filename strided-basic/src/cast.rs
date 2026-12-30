@@ -4,8 +4,9 @@
 //! pair of preset dtypes has an arm. A value-changing cast checks every source
 //! value before writing anything: real or complex values cast to `i32` or `i64`
 //! must be finite and inside the destination range (the imaginary part of a
-//! complex value is dropped first), while `i64 -> i32` wraps, complex -> real
-//! drops the imaginary part, and `f64 -> f32` may overflow to infinity.
+//! complex value is dropped first), and an `i64` cast to `i32` must fit in
+//! `i32`; complex -> real drops the imaginary part, and `f64 -> f32` may
+//! overflow to infinity. Refused values are reported by [`CastError`].
 //!
 //! Casts read the logical elements of the source view directly, including
 //! negative strides, offsets and padding, and write through the shared
@@ -26,7 +27,95 @@ use crate::map_view::{map_into_validated, validate_destination_layout};
 use crate::threading::{
     for_each_inner_block_with_offsets, mapreduce_threaded_fold, parallel_map_reduce, SendPtr,
 };
-use crate::{Exec, Result, StridedError, StridedView, StridedViewMut};
+use crate::{Exec, StridedError, StridedView, StridedViewMut};
+
+/// Error returned by the dtype cast entries.
+///
+/// Refused source values carry the exact offending value and the source and
+/// target dtype labels: [`CastError::RefusedValue`] for float and complex
+/// sources, [`CastError::RefusedInt`] for integer sources; layout, shape and
+/// dtype errors wrap [`StridedError`].
+///
+/// # Examples
+///
+/// ```
+/// use strided_basic::{validate_real_cast_to_i32, CastError};
+///
+/// let err = validate_real_cast_to_i32(3.0e9).unwrap_err();
+/// assert!(matches!(
+///     err,
+///     CastError::RefusedValue {
+///         source: "f64",
+///         target: "i32",
+///         ..
+///     }
+/// ));
+/// ```
+#[derive(Debug)]
+pub enum CastError {
+    /// A float or complex source value is non-finite or outside the destination
+    /// range.
+    RefusedValue {
+        /// The refused value: the real part for a complex source.
+        value: f64,
+        /// The source dtype label.
+        source: &'static str,
+        /// The destination dtype label.
+        target: &'static str,
+    },
+
+    /// An integer source value is outside the destination range.
+    RefusedInt {
+        /// The refused value, exact.
+        value: i64,
+        /// The source dtype label.
+        source: &'static str,
+        /// The destination dtype label.
+        target: &'static str,
+    },
+
+    /// An underlying strided layout, shape or dtype error.
+    Strided(StridedError),
+}
+
+impl core::fmt::Display for CastError {
+    fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::RefusedValue {
+                value,
+                source,
+                target,
+            } => write!(
+                formatter,
+                "value {value} of dtype {source} cannot be cast to {target}"
+            ),
+            Self::RefusedInt {
+                value,
+                source,
+                target,
+            } => write!(
+                formatter,
+                "value {value} of dtype {source} cannot be cast to {target}"
+            ),
+            Self::Strided(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for CastError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::RefusedValue { .. } | Self::RefusedInt { .. } => None,
+            Self::Strided(error) => Some(error),
+        }
+    }
+}
+
+impl From<StridedError> for CastError {
+    fn from(error: StridedError) -> Self {
+        Self::Strided(error)
+    }
+}
 
 /// A source dtype's explicit-cast table.
 ///
@@ -38,13 +127,31 @@ use crate::{Exec, Result, StridedError, StridedView, StridedViewMut};
 ///
 /// # Errors
 ///
-/// Returns [`StridedError::UnsupportedDType`] when the destination dtype is
-/// not compiled in, [`StridedError::InvalidCastValue`] when a real or complex
-/// value cast to `i32` or `i64` is non-finite or out of range,
-/// [`StridedError::RankMismatch`] or [`StridedError::ShapeMismatch`] when the
-/// views have different shapes, and [`StridedError::NonInjectiveOutputLayout`]
-/// when the destination layout cannot be proven injective. A refusal writes
-/// nothing.
+/// Returns [`CastError::RefusedValue`] for a float or complex source value and
+/// [`CastError::RefusedInt`] for an integer source value that cannot be
+/// represented in the destination integer dtype, and [`CastError::Strided`]
+/// wrapping [`StridedError::UnsupportedDType`] when the destination dtype is
+/// not compiled in, [`StridedError::RankMismatch`] or
+/// [`StridedError::ShapeMismatch`] when the views have different shapes,
+/// [`StridedError::NonInjectiveOutputLayout`] when the destination layout
+/// cannot be proven injective, or [`StridedError::OffsetOverflow`] when the
+/// layout or element count cannot be represented. A refusal writes nothing.
+///
+/// # Examples
+///
+/// ```
+/// use strided_basic::{CastFrom, ErasedRawStridedMut, Exec, StridedView};
+///
+/// let src = [1.5_f64, -2.0];
+/// let dims = [2usize];
+/// let strides = [1isize];
+/// let source = StridedView::new(&src, &dims, &strides, 0).unwrap();
+/// let mut out = [0_i32; 2];
+/// let mut dest =
+///     ErasedRawStridedMut::from_slice_mut(&mut out, &dims, &strides, 0).unwrap();
+/// <f64 as CastFrom>::cast_from(&mut dest, &source, Exec::serial()).unwrap();
+/// assert_eq!(out, [1, -2]);
+/// ```
 pub trait CastFrom: Copy + KernelStorageElement {
     /// Cast every logical element of `src` into the initialized `dest`.
     ///
@@ -56,7 +163,7 @@ pub trait CastFrom: Copy + KernelStorageElement {
         dest: &mut ErasedRawStridedMut<'_>,
         src: &StridedView<'_, Self>,
         exec: Exec<'_>,
-    ) -> Result<()>;
+    ) -> Result<(), CastError>;
 
     /// Cast every logical element of `src` into the uninitialized `dest`.
     ///
@@ -68,7 +175,7 @@ pub trait CastFrom: Copy + KernelStorageElement {
         dest: &mut ErasedRawStridedUninitMut<'_>,
         src: &StridedView<'_, Self>,
         exec: Exec<'_>,
-    ) -> Result<()>;
+    ) -> Result<(), CastError>;
 }
 
 #[inline]
@@ -83,6 +190,11 @@ fn invalid_real_cast_to_i64(value: f64) -> bool {
     !value.is_finite() || !(I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&value)
 }
 
+#[inline]
+fn invalid_i64_cast_to_i32(value: i64) -> bool {
+    value < i32::MIN as i64 || value > i32::MAX as i64
+}
+
 /// Fold `invalid` over every logical element of `src` without an early exit.
 ///
 /// Contiguous runs are folded as slices so the check vectorizes, and the work
@@ -91,7 +203,7 @@ fn any_invalid_value<S>(
     src: &StridedView<'_, S>,
     invalid: impl Fn(S) -> bool + Sync,
     exec: Exec<'_>,
-) -> Result<bool>
+) -> Result<bool, StridedError>
 where
     S: Copy + Send + Sync,
 {
@@ -130,7 +242,7 @@ where
                        blocks: &[usize],
                        strides_list: &[&[isize]],
                        offsets: &[isize]|
-     -> Result<bool> {
+     -> Result<bool, StridedError> {
         let mut any = false;
         for_each_inner_block_with_offsets(
             dims,
@@ -138,6 +250,9 @@ where
             strides_list,
             offsets,
             |offsets, len, strides| {
+                // SAFETY: the block walk visits only reachable offsets of the
+                // validated view, and `offsets[0]` is the block's starting
+                // element offset within that view.
                 let mut ptr = unsafe { src_ptr.as_const().offset(offsets[0]) };
                 let stride = strides[0];
                 if stride == 1 {
@@ -185,33 +300,61 @@ where
 fn validate_real_values_cast_to_i32<S: Copy + Send + Sync>(
     src: &StridedView<'_, S>,
     real: impl Fn(S) -> f64 + Sync,
+    source: &'static str,
     exec: Exec<'_>,
-) -> Result<()> {
+) -> Result<(), CastError> {
     if !any_invalid_value(src, |value| invalid_real_cast_to_i32(real(value)), exec)? {
         return Ok(());
     }
     // Rescan in logical order only on failure to report the first offending value.
-    for_each_logical_element(src, |value| validate_real_cast_to_i32(real(value)))
+    for_each_logical_element(src, |value| {
+        validate_real_value_cast_to_i32(real(value), source)
+    })
 }
 
 /// Refuse a source whose logical real values are not representable as `i64`.
 fn validate_real_values_cast_to_i64<S: Copy + Send + Sync>(
     src: &StridedView<'_, S>,
     real: impl Fn(S) -> f64 + Sync,
+    source: &'static str,
     exec: Exec<'_>,
-) -> Result<()> {
+) -> Result<(), CastError> {
     if !any_invalid_value(src, |value| invalid_real_cast_to_i64(real(value)), exec)? {
         return Ok(());
     }
     // Rescan in logical order only on failure to report the first offending value.
-    for_each_logical_element(src, |value| validate_real_cast_to_i64(real(value)))
+    for_each_logical_element(src, |value| {
+        validate_real_value_cast_to_i64(real(value), source)
+    })
+}
+
+/// Refuse a source whose logical `i64` values are not representable as `i32`.
+fn validate_i64_values_cast_to_i32(
+    src: &StridedView<'_, i64>,
+    exec: Exec<'_>,
+) -> Result<(), CastError> {
+    if !any_invalid_value(src, invalid_i64_cast_to_i32, exec)? {
+        return Ok(());
+    }
+    // Rescan in logical order only on failure to report the first offending value.
+    for_each_logical_element(src, |value| {
+        if invalid_i64_cast_to_i32(value) {
+            Err(CastError::RefusedInt {
+                value,
+                source: "i64",
+                target: "i32",
+            })
+        } else {
+            Ok(())
+        }
+    })
 }
 
 /// Visit every logical element of `src` once, advancing the offset incrementally.
 fn for_each_logical_element<T: Copy>(
     src: &StridedView<'_, T>,
-    mut visit: impl FnMut(T) -> Result<()>,
-) -> Result<()> {
+    mut visit: impl FnMut(T) -> Result<(), CastError>,
+) -> Result<(), CastError> {
     let dims = src.dims();
     if dims.contains(&0) {
         return Ok(());
@@ -228,12 +371,12 @@ fn for_each_logical_element<T: Copy>(
         resets.push(reset);
     }
 
-    // SAFETY: the layout validation of `src` proves every combination of
-    // coordinates lands inside its backing storage, and the odometer keeps
-    // each coordinate below its extent while moving by whole strides.
     let ptr = src.ptr();
     let mut offset = 0isize;
     loop {
+        // SAFETY: the layout validation of `src` proves every combination of
+        // coordinates lands inside its backing storage, and the odometer keeps
+        // each coordinate below its extent while moving by whole strides.
         visit(unsafe { *ptr.offset(offset) })?;
 
         let mut axis = 0;
@@ -265,8 +408,7 @@ fn for_each_logical_element<T: Copy>(
 ///
 /// # Errors
 ///
-/// Returns [`StridedError::InvalidCastValue`] for a non-finite or out-of-range
-/// value.
+/// Returns [`CastError::RefusedValue`] for a non-finite or out-of-range value.
 ///
 /// # Examples
 ///
@@ -278,16 +420,17 @@ fn for_each_logical_element<T: Copy>(
 /// assert!(validate_real_cast_to_i32(f64::NAN).is_err());
 /// assert!(validate_real_cast_to_i32(i32::MAX as f64 + 1.0).is_err());
 /// ```
-pub fn validate_real_cast_to_i32(value: f64) -> Result<()> {
-    if !value.is_finite() {
-        return Err(invalid_cast_value(format!(
-            "real value must be finite when casting to i32, got {value}"
-        )));
-    }
-    if value < i32::MIN as f64 || value > i32::MAX as f64 {
-        return Err(invalid_cast_value(format!(
-            "real value {value} is out of i32 range"
-        )));
+pub fn validate_real_cast_to_i32(value: f64) -> Result<(), CastError> {
+    validate_real_value_cast_to_i32(value, "f64")
+}
+
+fn validate_real_value_cast_to_i32(value: f64, source: &'static str) -> Result<(), CastError> {
+    if invalid_real_cast_to_i32(value) {
+        return Err(CastError::RefusedValue {
+            value,
+            source,
+            target: "i32",
+        });
     }
     Ok(())
 }
@@ -300,8 +443,7 @@ pub fn validate_real_cast_to_i32(value: f64) -> Result<()> {
 ///
 /// # Errors
 ///
-/// Returns [`StridedError::InvalidCastValue`] for a non-finite or out-of-range
-/// value.
+/// Returns [`CastError::RefusedValue`] for a non-finite or out-of-range value.
 ///
 /// # Examples
 ///
@@ -313,28 +455,22 @@ pub fn validate_real_cast_to_i32(value: f64) -> Result<()> {
 /// assert!(validate_real_cast_to_i64(i64::MAX as f64).is_err());
 /// assert!(validate_real_cast_to_i64(f64::INFINITY).is_err());
 /// ```
-pub fn validate_real_cast_to_i64(value: f64) -> Result<()> {
-    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
-    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+pub fn validate_real_cast_to_i64(value: f64) -> Result<(), CastError> {
+    validate_real_value_cast_to_i64(value, "f64")
+}
 
-    if !value.is_finite() {
-        return Err(invalid_cast_value(format!(
-            "real value must be finite when casting to i64, got {value}"
-        )));
-    }
-    if !(I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&value) {
-        return Err(invalid_cast_value(format!(
-            "real value {value} is out of i64 range"
-        )));
+fn validate_real_value_cast_to_i64(value: f64, source: &'static str) -> Result<(), CastError> {
+    if invalid_real_cast_to_i64(value) {
+        return Err(CastError::RefusedValue {
+            value,
+            source,
+            target: "i64",
+        });
     }
     Ok(())
 }
 
-fn invalid_cast_value(message: String) -> StridedError {
-    StridedError::InvalidCastValue { message }
-}
-
-fn no_validation<S>(_: &StridedView<'_, S>, _: Exec<'_>) -> Result<()> {
+fn no_validation<S>(_: &StridedView<'_, S>, _: Exec<'_>) -> Result<(), CastError> {
     Ok(())
 }
 
@@ -343,9 +479,9 @@ fn cast_map<S, Out>(
     dest: &mut StridedViewMut<Out>,
     src: &StridedView<S>,
     map: impl Fn(S) -> Out + Sync,
-    validate: impl FnOnce(&StridedView<S>, Exec<'_>) -> Result<()>,
+    validate: impl FnOnce(&StridedView<S>, Exec<'_>) -> Result<(), CastError>,
     mut exec: Exec<'_>,
-) -> Result<()>
+) -> Result<(), CastError>
 where
     S: Copy + Send + Sync,
     Out: Copy + Send + Sync,
@@ -353,7 +489,7 @@ where
     ensure_same_shape(dest.dims(), src.dims())?;
     let validated = validate_destination_layout(dest.dims(), dest.strides())?;
     validate(src, exec.reborrow())?;
-    map_into_validated(dest, src, map, validated, exec)
+    Ok(map_into_validated(dest, src, map, validated, exec)?)
 }
 
 macro_rules! cast_into_arm {
@@ -396,7 +532,7 @@ macro_rules! impl_cast_from {
                 dest: &mut ErasedRawStridedMut<'_>,
                 src: &StridedView<'_, Self>,
                 exec: Exec<'_>,
-            ) -> Result<()> {
+            ) -> Result<(), CastError> {
                 match dest.dtype() {
                     $(
                         #[cfg(feature = $feature)]
@@ -404,9 +540,9 @@ macro_rules! impl_cast_from {
                             cast_into_arm!(dest, src, exec, $source, $dst, $map, $validate)
                         }
                     )*
-                    other => Err(StridedError::UnsupportedDType {
+                    other => Err(CastError::Strided(StridedError::UnsupportedDType {
                         dtype: other.label(),
-                    }),
+                    })),
                 }
             }
 
@@ -414,7 +550,7 @@ macro_rules! impl_cast_from {
                 dest: &mut ErasedRawStridedUninitMut<'_>,
                 src: &StridedView<'_, Self>,
                 exec: Exec<'_>,
-            ) -> Result<()> {
+            ) -> Result<(), CastError> {
                 match dest.dtype() {
                     $(
                         #[cfg(feature = $feature)]
@@ -422,9 +558,9 @@ macro_rules! impl_cast_from {
                             cast_uninit_arm!(dest, src, exec, $source, $dst, $map, $validate)
                         }
                     )*
-                    other => Err(StridedError::UnsupportedDType {
+                    other => Err(CastError::Strided(StridedError::UnsupportedDType {
                         dtype: other.label(),
-                    }),
+                    })),
                 }
             }
         }
@@ -442,14 +578,14 @@ impl_cast_from!(
             I32,
             i32,
             |x: f32| x as i32,
-            |src, exec| validate_real_values_cast_to_i32(src, |x| x as f64, exec)
+            |src, exec| validate_real_values_cast_to_i32(src, |x| x as f64, "f32", exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |x: f32| x as i64,
-            |src, exec| validate_real_values_cast_to_i64(src, |x| x as f64, exec)
+            |src, exec| validate_real_values_cast_to_i64(src, |x| x as f64, "f32", exec)
         ),
         ("dtype-bool", Bool, bool, |x: f32| x != 0.0, no_validation),
         (
@@ -480,14 +616,14 @@ impl_cast_from!(
             I32,
             i32,
             |x: f64| x as i32,
-            |src, exec| validate_real_values_cast_to_i32(src, |x| x, exec)
+            |src, exec| validate_real_values_cast_to_i32(src, |x| x, "f64", exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |x: f64| x as i64,
-            |src, exec| validate_real_values_cast_to_i64(src, |x| x, exec)
+            |src, exec| validate_real_values_cast_to_i64(src, |x| x, "f64", exec)
         ),
         ("dtype-bool", Bool, bool, |x: f64| x != 0.0, no_validation),
         (
@@ -539,7 +675,13 @@ impl_cast_from!(
     [
         ("dtype-f32", F32, f32, |x: i64| x as f32, no_validation),
         ("dtype-f64", F64, f64, |x: i64| x as f64, no_validation),
-        ("dtype-i32", I32, i32, |x: i64| x as i32, no_validation),
+        (
+            "dtype-i32",
+            I32,
+            i32,
+            |x: i64| x as i32,
+            validate_i64_values_cast_to_i32
+        ),
         ("dtype-i64", I64, i64, |x: i64| x, no_validation),
         ("dtype-bool", Bool, bool, |x: i64| x != 0, no_validation),
         (
@@ -626,14 +768,14 @@ impl_cast_from!(
             I32,
             i32,
             |z: Complex32| z.re as i32,
-            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re as f64, exec)
+            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re as f64, "c32", exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |z: Complex32| z.re as i64,
-            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re as f64, exec)
+            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re as f64, "c32", exec)
         ),
         (
             "dtype-bool",
@@ -670,14 +812,14 @@ impl_cast_from!(
             I32,
             i32,
             |z: Complex64| z.re as i32,
-            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re, exec)
+            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re, "c64", exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |z: Complex64| z.re as i64,
-            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re, exec)
+            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re, "c64", exec)
         ),
         (
             "dtype-bool",
@@ -702,21 +844,23 @@ impl_cast_from!(
 /// The conversion is selected by the compile-time source and destination
 /// types. It follows the shared explicit-cast table: real and complex values
 /// cast to `i32` or `i64` are checked for finiteness and range before anything
-/// is written, `i64 -> i32` wraps, complex -> real drops the imaginary part,
-/// and `f64 -> f32` may overflow to infinity. Both views may be strided,
-/// reversed, offset or padded; only the destination's logical elements are
-/// written. The token's budget controls whether the element map fans out.
+/// is written, an `i64` cast to `i32` is checked for range, complex -> real
+/// drops the imaginary part, and `f64 -> f32` may overflow to infinity. Both
+/// views may be strided, reversed, offset or padded; only the destination's
+/// logical elements are written. The token's budget controls whether the
+/// element map fans out.
 ///
 /// # Errors
 ///
-/// Returns [`StridedError::UnsupportedDType`] when the destination dtype is
-/// not compiled in, [`StridedError::InvalidCastValue`] when a value cast to
-/// `i32` or `i64` is non-finite or out of range,
-/// [`StridedError::RankMismatch`] or [`StridedError::ShapeMismatch`] when the
-/// views have different shapes, [`StridedError::NonInjectiveOutputLayout`]
-/// when the destination layout cannot be proven injective, and
-/// [`StridedError::OffsetOverflow`] when the layout or element count cannot be
-/// represented. A refusal writes nothing.
+/// Returns [`CastError::RefusedValue`] for a float or complex source value and
+/// [`CastError::RefusedInt`] for an integer source value that cannot be
+/// represented in the destination integer dtype, and [`CastError::Strided`]
+/// wrapping [`StridedError::UnsupportedDType`] when the destination dtype is
+/// not compiled in, [`StridedError::RankMismatch`] or
+/// [`StridedError::ShapeMismatch`] when the views have different shapes,
+/// [`StridedError::NonInjectiveOutputLayout`] when the destination layout
+/// cannot be proven injective, or [`StridedError::OffsetOverflow`] when the
+/// layout or element count cannot be represented. A refusal writes nothing.
 ///
 /// # Examples
 ///
@@ -737,7 +881,7 @@ pub fn cast_into<S, D>(
     dest: &mut StridedViewMut<D>,
     src: &StridedView<S>,
     exec: Exec<'_>,
-) -> Result<()>
+) -> Result<(), CastError>
 where
     S: CastFrom,
     D: KernelStorageElement,
@@ -785,7 +929,7 @@ pub fn cast_into_uninit<S, D>(
     dest: &mut StridedViewMut<MaybeUninit<D>>,
     src: &StridedView<S>,
     exec: Exec<'_>,
-) -> Result<()>
+) -> Result<(), CastError>
 where
     S: CastFrom,
     D: KernelStorageElement,
