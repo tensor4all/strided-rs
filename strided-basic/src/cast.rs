@@ -213,7 +213,7 @@ fn no_validation<S>(_: &StridedView<'_, S>) -> Result<()> {
 }
 
 /// Validate shape, destination layout and cast values, then run the map.
-fn cast_map<S, D, Out>(
+fn cast_map<S, Out>(
     dest: &mut StridedViewMut<Out>,
     src: &StridedView<S>,
     map: impl Fn(S) -> Out + Sync,
@@ -237,7 +237,7 @@ macro_rules! cast_into_arm {
         let offset = $dest.offset();
         let data = $dest.data_as_mut::<$dst>()?;
         let mut view = StridedViewMut::new(data, dims, strides, offset)?;
-        cast_map::<$source, $dst, $dst>(&mut view, $src, $map, $validate, $exec)
+        cast_map::<$source, $dst>(&mut view, $src, $map, $validate, $exec)
     }};
 }
 
@@ -248,7 +248,7 @@ macro_rules! cast_uninit_arm {
         let offset = $dest.offset();
         let data = $dest.data_as_uninit_mut::<$dst>()?;
         let mut view = StridedViewMut::new(data, dims, strides, offset)?;
-        cast_map::<$source, $dst, MaybeUninit<$dst>>(
+        cast_map::<$source, MaybeUninit<$dst>>(
             &mut view,
             $src,
             |x| MaybeUninit::new(($map)(x)),
