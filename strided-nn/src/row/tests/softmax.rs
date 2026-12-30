@@ -983,6 +983,40 @@ fn softmax_row_short_f32_preserves_small_terms() {
     }
 }
 
+/// The contiguous long-row `f32` forward sums are accumulated in `f64` across chunks, so the
+/// same small terms survive on `inner = 1` at 16384 entries (two chunks).
+#[test]
+fn softmax_row_long_contiguous_f32_preserves_small_terms() {
+    let n = 16_384;
+    let mut x = vec![-17.0f32; n];
+    x[0] = 0.0;
+    let s = shape(1, n, 1);
+    let all = vec![1u8; n];
+    let mask = MaskRef {
+        data: &all,
+        inner: Map::Linear(1),
+        axis_stride: 1,
+        outer: Map::Linear(0),
+    };
+    let sum = 1.0f64 + (n - 1) as f64 * (-17.0f64).exp();
+    let want_log = -sum.ln();
+    let want_plain = 1.0 / sum;
+    for mask in [None, Some(mask)] {
+        let y = fwd(PLAIN, s, &x, mask, Exec::serial(), 1);
+        assert!(
+            (f64::from(y[0]) - want_plain).abs() <= 5e-7,
+            "plain {} vs {want_plain}",
+            y[0]
+        );
+        let y = fwd(LOG, s, &x, mask, Exec::serial(), 1);
+        assert!(
+            (f64::from(y[0]) - want_log).abs() <= 5e-7,
+            "log {} vs {want_log}",
+            y[0]
+        );
+    }
+}
+
 /// The tiled `f32` forward sums are accumulated in `f64` per column, so the same small terms
 /// survive on `inner = 2` at 16384 and 100001 entries (the old `f32` sums rounded the first to
 /// `0` in log and the second to `1.0000000` in plain).
