@@ -458,3 +458,38 @@ dtype_tests!(
     rms_norm_vjp_input_f64,
     rms_norm_vjp_weight_f64
 );
+
+#[test]
+fn large_offset_layer_norm_vjp_input_f64() {
+    let base = (1_u64 << 52) as f64;
+    let x = [base, base + 1.0];
+    let dy = [0.0, 1.0];
+    let mut y = [0.0; 2];
+    let mut mean = [0.0; 1];
+    let mut inv = [0.0; 1];
+    layer_norm_forward_f64(
+        2,
+        EPS,
+        &x,
+        None,
+        None,
+        &mut y,
+        Some((&mut mean, &mut inv)),
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(mean, [base]);
+
+    let mut dx = [0.0; 2];
+    layer_norm_vjp_input_f64(2, &x, &mean, &inv, None, &dy, &mut dx, Exec::serial()).unwrap();
+
+    let expected_inv = 1.0 / (0.5 + EPS).sqrt();
+    let want = expected_inv * EPS / (1.0 + 2.0 * EPS);
+    assert_eq!(dx[0], -dx[1]);
+    assert!(dx[0] < 0.0 && dx[1] > 0.0, "dx = {dx:?}");
+    assert!(
+        (dx[0] - (-want)).abs() <= 1e-10 * want && (dx[1] - want).abs() <= 1e-10 * want,
+        "got {dx:?}, want [{}, {want}]",
+        -want
+    );
+}

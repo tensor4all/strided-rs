@@ -352,3 +352,62 @@ suite!(
     silu_forward_f64,
     silu_vjp_f64
 );
+
+#[test]
+fn large_offset_layer_norm_silu_vjp_input_f64() {
+    use crate::norm_silu::*;
+
+    let base = (1_u64 << 52) as f64;
+    let eps = 1e-5_f64;
+    let x = [base, base + 1.0];
+    let dy = [0.0, 1.0];
+    let mut y = [0.0; 2];
+    let mut mean = [0.0; 1];
+    let mut inv = [0.0; 1];
+    let mut deriv = [0.0; 2];
+    let mut sc = vec![0.0; norm_silu_scratch_len(1, 2, 1).unwrap()];
+    layer_norm_silu_forward_f64(
+        2,
+        eps,
+        &x,
+        None,
+        None,
+        &mut y,
+        Some((&mut mean, &mut inv)),
+        Some(&mut deriv),
+        &mut sc,
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(mean, [base]);
+
+    let mut dx = [0.0; 2];
+    layer_norm_silu_vjp_input_f64(
+        2,
+        &x,
+        &mean,
+        &inv,
+        None,
+        &deriv,
+        &dy,
+        &mut dx,
+        Exec::serial(),
+    )
+    .unwrap();
+
+    // Exact two-pass reference: `dz = [0, deriv[1]]`, so `dx = deriv[1] * [-want, +want]`.
+    let mut dz = [0.0; 2];
+    act::silu_vjp_f64(&dy, &deriv, &mut dz, Exec::serial()).unwrap();
+    let mut dx_ref = [0.0; 2];
+    nm::layer_norm_vjp_input_f64(2, &x, &mean, &inv, None, &dz, &mut dx_ref, Exec::serial())
+        .unwrap();
+    assert_eq!(dx, dx_ref);
+
+    let want = deriv[1] * (1.0 / (0.5 + eps).sqrt()) * eps / (1.0 + 2.0 * eps);
+    assert_eq!(dx[0], -dx[1]);
+    assert!(
+        (dx[0] - (-want)).abs() <= 1e-10 * want && (dx[1] - want).abs() <= 1e-10 * want,
+        "got {dx:?}, want [{}, {want}]",
+        -want
+    );
+}

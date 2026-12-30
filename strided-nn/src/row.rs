@@ -40,9 +40,9 @@
 //!
 //! `NormRow` forward: `mean = sum x / n` (`center`; RMSNorm skips it), `c = x - mean`,
 //! `inv = 1 / sqrt(sum c^2 / n + eps)`, `y = ((c * inv) * w) + b` with the weight and bias
-//! optional for both norms. The VJPs are the closed forms `dx = inv * (g - mean(g) - xhat *
-//! mean(g * xhat))` (RMSNorm drops `mean(g)`) with `g = dy * w`, `xhat = c * inv`, and
-//! `dweight = sum dy * xhat`, `dbias = sum dy` over every axis except the reduced one.
+//! optional for both norms. The VJPs are the closed forms `dx = inv * (g_c - mean(g_c))` with
+//! `g_c = g - xhat * mean(g * xhat)` (RMSNorm drops `mean(g_c)`), `g = dy * w`, `xhat = c * inv`,
+//! and `dweight = sum dy * xhat`, `dbias = sum dy` over every axis except the reduced one.
 //!
 //! # Determinism, long rows and the thread split
 //!

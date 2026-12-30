@@ -254,13 +254,13 @@ fn row_vjp_staged<T: Real>(
             }
         }
     }
-    let mean_g = match center {
-        Some(_) => lane_sum(n, |i| dx[i]) / count,
+    let mean_gx = lane_sum(n, |i| dx[i] * ((x[i] - mu) * scale)) / count;
+    let mean_gc = match center {
+        Some(_) => lane_sum(n, |i| dx[i] - (x[i] - mu) * scale * mean_gx) / count,
         None => T::ZERO,
     };
-    let mean_gx = lane_sum(n, |i| dx[i] * ((x[i] - mu) * scale)) / count;
     for (o, &v) in dx.iter_mut().zip(x) {
-        *o = scale * (*o - mean_g - (v - mu) * scale * mean_gx);
+        *o = scale * (*o - (v - mu) * scale * mean_gx - mean_gc);
     }
 }
 
