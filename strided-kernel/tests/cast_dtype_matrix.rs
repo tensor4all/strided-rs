@@ -15,8 +15,8 @@ use num_complex::{Complex32, Complex64};
 use strided_kernel::{
     cast_into, cast_into_uninit, erased_cast_into, erased_cast_into_uninit,
     validate_real_cast_to_i32, validate_real_cast_to_i64, CastFrom, ErasedRawStridedMut,
-    ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec, KernelStorageElement, StridedError,
-    StridedView, StridedViewMut,
+    ErasedRawStridedPtr, ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec,
+    KernelStorageElement, StridedError, StridedView, StridedViewMut,
 };
 
 fn assert_typed_and_erased<S, D>(src: &[S], expected: &[D])
@@ -52,11 +52,12 @@ where
     assert_eq!(got, expected);
 
     let raw_source = ErasedRawStridedRef::from_slice(src, &dims, &strides, 0).unwrap();
+    let raw_ptr = ErasedRawStridedPtr::from_ref(&raw_source);
     let mut raw_initialized: Vec<D> = vec![D::default(); len];
     {
         let mut dest =
             ErasedRawStridedMut::from_slice_mut(&mut raw_initialized, &dims, &strides, 0).unwrap();
-        erased_cast_into(&mut dest, &raw_source, Exec::serial()).unwrap();
+        erased_cast_into(&mut dest, &raw_ptr, Exec::serial()).unwrap();
     }
     assert_eq!(raw_initialized, expected);
 
@@ -69,7 +70,7 @@ where
             0,
         )
         .unwrap();
-        erased_cast_into_uninit(&mut dest, &raw_source, Exec::serial()).unwrap();
+        erased_cast_into_uninit(&mut dest, &raw_ptr, Exec::serial()).unwrap();
     }
     let got: Vec<D> = raw_uninitialized
         .into_iter()
@@ -368,11 +369,12 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
     }
 
     let raw_source = ErasedRawStridedRef::from_slice(&src, &dims, &[1isize], 0).unwrap();
+    let raw_ptr = ErasedRawStridedPtr::from_ref(&raw_source);
     let mut raw_backing = [9_i32; 10];
     {
         let mut dest =
             ErasedRawStridedMut::from_slice_mut(&mut raw_backing, &dims, &strides, 1).unwrap();
-        let err = erased_cast_into(&mut dest, &raw_source, Exec::serial()).unwrap_err();
+        let err = erased_cast_into(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
         assert!(matches!(err, StridedError::InvalidCastValue { .. }));
     }
     assert_eq!(raw_backing, [9_i32; 10]);
@@ -382,7 +384,7 @@ fn refusal_writes_nothing_to_initialized_or_uninitialized_destinations() {
         let mut dest =
             ErasedRawStridedUninitMut::from_uninit_slice(&mut raw_uninit, &dims, &strides, 1)
                 .unwrap();
-        let err = erased_cast_into_uninit(&mut dest, &raw_source, Exec::serial()).unwrap_err();
+        let err = erased_cast_into_uninit(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
         assert!(matches!(err, StridedError::InvalidCastValue { .. }));
     }
     for value in raw_uninit {
@@ -454,6 +456,91 @@ fn strided_views_with_negative_strides_offsets_and_padding() {
     )
     .unwrap();
     assert_eq!(out, [1, 3, 5, 2, 4, 6]);
+}
+
+#[test]
+fn complex_to_integer_range_edges_check_only_the_real_part() {
+    let c64_i32 = cast_typed_serial::<Complex64, i32>(&[
+        Complex64::new(i32::MIN as f64, f64::INFINITY),
+        Complex64::new(i32::MAX as f64, f64::NAN),
+        Complex64::new(-0.0, 5.0),
+    ])
+    .unwrap();
+    assert_eq!(c64_i32, [i32::MIN, i32::MAX, 0]);
+    for bad in [
+        Complex64::new(f64::NAN, 0.0),
+        Complex64::new(f64::INFINITY, 0.0),
+        Complex64::new(f64::NEG_INFINITY, 0.0),
+        Complex64::new((i32::MIN as f64).next_down(), 0.0),
+        Complex64::new((i32::MAX as f64).next_up(), 0.0),
+    ] {
+        assert!(
+            cast_typed_serial::<Complex64, i32>(&[bad]).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    let max_exclusive = 9_223_372_036_854_775_808.0_f64;
+    let max_representable = max_exclusive.next_down();
+    let c64_i64 = cast_typed_serial::<Complex64, i64>(&[
+        Complex64::new(i64::MIN as f64, f64::NEG_INFINITY),
+        Complex64::new(max_representable, f64::NAN),
+    ])
+    .unwrap();
+    assert_eq!(c64_i64, [i64::MIN, max_representable as i64]);
+    for bad in [
+        Complex64::new(f64::NAN, 1.0),
+        Complex64::new(f64::NEG_INFINITY, 0.0),
+        Complex64::new((i64::MIN as f64).next_down(), 0.0),
+        Complex64::new(max_exclusive, 0.0),
+        Complex64::new(i64::MAX as f64, 0.0),
+    ] {
+        assert!(
+            cast_typed_serial::<Complex64, i64>(&[bad]).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    let f32_min_i32 = i32::MIN as f32;
+    let f32_max_valid_i32 = 2_147_483_648.0_f32.next_down();
+    let c32_i32 = cast_typed_serial::<Complex32, i32>(&[
+        Complex32::new(f32_min_i32, f32::INFINITY),
+        Complex32::new(f32_max_valid_i32, f32::NAN),
+    ])
+    .unwrap();
+    assert_eq!(c32_i32, [i32::MIN, 2_147_483_520]);
+    for bad in [
+        Complex32::new(f32::NAN, 0.0),
+        Complex32::new(f32::INFINITY, 0.0),
+        Complex32::new(f32::NEG_INFINITY, 0.0),
+        Complex32::new(f32_min_i32.next_down(), 0.0),
+        Complex32::new(2_147_483_648.0_f32, 0.0),
+    ] {
+        assert!(
+            cast_typed_serial::<Complex32, i32>(&[bad]).is_err(),
+            "{bad:?}"
+        );
+    }
+
+    let f32_min_i64 = -9_223_372_036_854_775_808.0_f32;
+    let f32_max_valid_i64 = 9_223_372_036_854_775_808.0_f32.next_down();
+    let c32_i64 = cast_typed_serial::<Complex32, i64>(&[
+        Complex32::new(f32_min_i64, f32::NAN),
+        Complex32::new(f32_max_valid_i64, f32::INFINITY),
+    ])
+    .unwrap();
+    assert_eq!(c32_i64, [i64::MIN, f32_max_valid_i64 as i64]);
+    for bad in [
+        Complex32::new(f32::NAN, 0.0),
+        Complex32::new(f32::NEG_INFINITY, 0.0),
+        Complex32::new(f32_min_i64.next_down(), 0.0),
+        Complex32::new(9_223_372_036_854_775_808.0_f32, 0.0),
+    ] {
+        assert!(
+            cast_typed_serial::<Complex32, i64>(&[bad]).is_err(),
+            "{bad:?}"
+        );
+    }
 }
 
 #[cfg(feature = "parallel")]
@@ -534,5 +621,79 @@ mod parallel_identical {
                 .collect::<Vec<_>>()
         };
         assert_eq!(serial_uninit, pooled_uninit);
+    }
+
+    #[test]
+    fn strided_casts_match_serial_and_fork() {
+        const ROWS: usize = 256;
+        const COLS: usize = 256;
+        let len = ROWS * COLS;
+        let dims = [ROWS, COLS];
+        let src_strides = [2isize, (2 * ROWS) as isize];
+        let dst_strides = [1isize, ROWS as isize];
+        let mut backing = vec![0.0_f64; 4 * len];
+        for i in 0..ROWS {
+            for j in 0..COLS {
+                backing[i * 2 + j * 2 * ROWS] = ((i + j) % 2000) as f64 * 0.25 - 250.0;
+            }
+        }
+        let source_view = StridedView::new(&backing, &dims, &src_strides, 0).unwrap();
+        let pool = cheap_pool();
+        let serial = {
+            let mut out = vec![0_i32; len];
+            cast_into(
+                &mut StridedViewMut::new(&mut out, &dims, &dst_strides, 0).unwrap(),
+                &source_view,
+                Exec::serial(),
+            )
+            .unwrap();
+            out
+        };
+        let pooled = {
+            let mut out = vec![0_i32; len];
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            cast_into(
+                &mut StridedViewMut::new(&mut out, &dims, &dst_strides, 0).unwrap(),
+                &source_view,
+                exec,
+            )
+            .unwrap();
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "the strided cast validation never left the calling thread"
+            );
+            out
+        };
+        assert_eq!(serial, pooled);
+    }
+
+    #[test]
+    fn parallel_refusal_writes_nothing_and_forks() {
+        const ROWS: usize = 256;
+        const COLS: usize = 256;
+        let len = ROWS * COLS;
+        let dims = [ROWS, COLS];
+        let src_strides = [2isize, (2 * ROWS) as isize];
+        let dst_strides = [1isize, ROWS as isize];
+        let mut backing = vec![1.0_f64; 4 * len];
+        backing[(ROWS - 1) * 2 + (COLS - 1) * 2 * ROWS] = f64::NAN;
+        let source_view = StridedView::new(&backing, &dims, &src_strides, 0).unwrap();
+        let mut out = vec![7_i32; len];
+        let pool = cheap_pool();
+        let exec = Exec::new(&pool, 4).unwrap();
+        let root = exec.ledger_root().unwrap();
+        let err = cast_into(
+            &mut StridedViewMut::new(&mut out, &dims, &dst_strides, 0).unwrap(),
+            &source_view,
+            exec,
+        )
+        .unwrap_err();
+        assert!(matches!(err, StridedError::InvalidCastValue { .. }));
+        assert!(out.iter().all(|&value| value == 7));
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "the strided cast validation never left the calling thread"
+        );
     }
 }

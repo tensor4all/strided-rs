@@ -17,9 +17,15 @@ use strided_view::{
     ErasedRawStridedMut, ErasedRawStridedUninitMut, KernelDType, KernelStorageElement,
 };
 
+use crate::cost::{for_len_tree, is_parallel, KernelClass};
 use crate::execution::ensure_same_shape;
-use crate::inline::InlineVec;
+use crate::fuse::compute_costs;
+use crate::inline::{InlineVec, OperandVec};
+use crate::kernel::{build_plan_fused, same_contiguous_layout, total_len};
 use crate::map_view::{map_into_validated, validate_destination_layout};
+use crate::threading::{
+    for_each_inner_block_with_offsets, mapreduce_threaded_fold, parallel_map_reduce, SendPtr,
+};
 use crate::{Exec, Result, StridedError, StridedView, StridedViewMut};
 
 /// A source dtype's explicit-cast table.
@@ -65,19 +71,139 @@ pub trait CastFrom: Copy + KernelStorageElement {
     ) -> Result<()>;
 }
 
-/// Refuse a source whose logical real values are not representable as `i32`.
-fn validate_real_values_cast_to_i32<S: Copy>(
+#[inline]
+fn invalid_real_cast_to_i32(value: f64) -> bool {
+    !value.is_finite() || value < i32::MIN as f64 || value > i32::MAX as f64
+}
+
+#[inline]
+fn invalid_real_cast_to_i64(value: f64) -> bool {
+    const I64_MIN_F64: f64 = -9_223_372_036_854_775_808.0;
+    const I64_MAX_EXCLUSIVE_F64: f64 = 9_223_372_036_854_775_808.0;
+    !value.is_finite() || !(I64_MIN_F64..I64_MAX_EXCLUSIVE_F64).contains(&value)
+}
+
+/// Fold `invalid` over every logical element of `src` without an early exit.
+///
+/// Contiguous runs are folded as slices so the check vectorizes, and the work
+/// is split through `exec`; returns whether any element was refused.
+fn any_invalid_value<S>(
     src: &StridedView<'_, S>,
-    real: impl Fn(S) -> f64,
+    invalid: impl Fn(S) -> bool + Sync,
+    exec: Exec<'_>,
+) -> Result<bool>
+where
+    S: Copy + Send + Sync,
+{
+    let dims = src.dims();
+    if dims.contains(&0) {
+        return Ok(false);
+    }
+    let total = total_len(dims)?;
+    if same_contiguous_layout(dims, &[src.strides()]).is_some() {
+        // SAFETY: the contiguous layout and the view's construction bounds prove
+        // that `total` consecutive elements from `src.ptr()` are readable.
+        let slice = unsafe { std::slice::from_raw_parts(src.ptr(), total) };
+        let fold = |range: core::ops::Range<usize>| -> bool {
+            slice[range]
+                .iter()
+                .fold(false, |any, &value| any | invalid(value))
+        };
+        if is_parallel(KernelClass::Reduce, total, &exec) {
+            return Ok(parallel_map_reduce(
+                0..total,
+                for_len_tree(exec, KernelClass::Reduce, total),
+                &fold,
+                &|left, right| left | right,
+            ));
+        }
+        return Ok(fold(0..total));
+    }
+
+    let strides_list: [&[isize]; 1] = [src.strides()];
+    let (fused_dims, ordered_strides, plan) =
+        build_plan_fused(dims, &strides_list, None, &[core::mem::size_of::<S>()]);
+    let total = total_len(&fused_dims)?;
+    let src_ptr = SendPtr(src.ptr() as *mut S);
+    let invalid = &invalid;
+    let fold_region = |dims: &[usize],
+                       blocks: &[usize],
+                       strides_list: &[&[isize]],
+                       offsets: &[isize]|
+     -> Result<bool> {
+        let mut any = false;
+        for_each_inner_block_with_offsets(
+            dims,
+            blocks,
+            strides_list,
+            offsets,
+            |offsets, len, strides| {
+                let mut ptr = unsafe { src_ptr.as_const().offset(offsets[0]) };
+                let stride = strides[0];
+                if stride == 1 {
+                    // SAFETY: the unit-stride block is `len` reachable elements
+                    // of the validated view.
+                    let run = unsafe { std::slice::from_raw_parts(ptr, len) };
+                    any |= run.iter().fold(false, |acc, &value| acc | invalid(value));
+                } else {
+                    for index in 0..len {
+                        // SAFETY: the block walk visits only reachable offsets
+                        // of the validated view.
+                        any |= invalid(unsafe { *ptr });
+                        if index + 1 < len {
+                            // SAFETY: the next element of the same reachable run.
+                            ptr = ptr.wrapping_offset(stride);
+                        }
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        Ok(any)
+    };
+    let initial_offsets: OperandVec<isize> = ordered_strides.iter().map(|_| 0isize).collect();
+    if is_parallel(KernelClass::Reduce, total, &exec) {
+        let costs = compute_costs(&ordered_strides);
+        mapreduce_threaded_fold(
+            &fused_dims,
+            &plan.block,
+            &ordered_strides,
+            &initial_offsets,
+            &costs,
+            KernelClass::Reduce,
+            exec,
+            &fold_region,
+            &|left, right| left | right,
+        )
+    } else {
+        let stride_refs: [&[isize]; 1] = [ordered_strides[0].as_slice()];
+        fold_region(&fused_dims, &plan.block, &stride_refs, &initial_offsets)
+    }
+}
+
+/// Refuse a source whose logical real values are not representable as `i32`.
+fn validate_real_values_cast_to_i32<S: Copy + Send + Sync>(
+    src: &StridedView<'_, S>,
+    real: impl Fn(S) -> f64 + Sync,
+    exec: Exec<'_>,
 ) -> Result<()> {
+    if !any_invalid_value(src, |value| invalid_real_cast_to_i32(real(value)), exec)? {
+        return Ok(());
+    }
+    // Rescan in logical order only on failure to report the first offending value.
     for_each_logical_element(src, |value| validate_real_cast_to_i32(real(value)))
 }
 
 /// Refuse a source whose logical real values are not representable as `i64`.
-fn validate_real_values_cast_to_i64<S: Copy>(
+fn validate_real_values_cast_to_i64<S: Copy + Send + Sync>(
     src: &StridedView<'_, S>,
-    real: impl Fn(S) -> f64,
+    real: impl Fn(S) -> f64 + Sync,
+    exec: Exec<'_>,
 ) -> Result<()> {
+    if !any_invalid_value(src, |value| invalid_real_cast_to_i64(real(value)), exec)? {
+        return Ok(());
+    }
+    // Rescan in logical order only on failure to report the first offending value.
     for_each_logical_element(src, |value| validate_real_cast_to_i64(real(value)))
 }
 
@@ -102,7 +228,7 @@ fn for_each_logical_element<T: Copy>(
         resets.push(reset);
     }
 
-    // INVARIANT: the layout validation of `src` proves every combination of
+    // SAFETY: the layout validation of `src` proves every combination of
     // coordinates lands inside its backing storage, and the odometer keeps
     // each coordinate below its extent while moving by whole strides.
     let ptr = src.ptr();
@@ -208,7 +334,7 @@ fn invalid_cast_value(message: String) -> StridedError {
     StridedError::InvalidCastValue { message }
 }
 
-fn no_validation<S>(_: &StridedView<'_, S>) -> Result<()> {
+fn no_validation<S>(_: &StridedView<'_, S>, _: Exec<'_>) -> Result<()> {
     Ok(())
 }
 
@@ -217,8 +343,8 @@ fn cast_map<S, Out>(
     dest: &mut StridedViewMut<Out>,
     src: &StridedView<S>,
     map: impl Fn(S) -> Out + Sync,
-    validate: impl FnOnce(&StridedView<S>) -> Result<()>,
-    exec: Exec<'_>,
+    validate: impl FnOnce(&StridedView<S>, Exec<'_>) -> Result<()>,
+    mut exec: Exec<'_>,
 ) -> Result<()>
 where
     S: Copy + Send + Sync,
@@ -226,7 +352,7 @@ where
 {
     ensure_same_shape(dest.dims(), src.dims())?;
     let validated = validate_destination_layout(dest.dims(), dest.strides())?;
-    validate(src)?;
+    validate(src, exec.reborrow())?;
     map_into_validated(dest, src, map, validated, exec)
 }
 
@@ -316,14 +442,14 @@ impl_cast_from!(
             I32,
             i32,
             |x: f32| x as i32,
-            |src| validate_real_values_cast_to_i32(src, |x| x as f64)
+            |src, exec| validate_real_values_cast_to_i32(src, |x| x as f64, exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |x: f32| x as i64,
-            |src| validate_real_values_cast_to_i64(src, |x| x as f64)
+            |src, exec| validate_real_values_cast_to_i64(src, |x| x as f64, exec)
         ),
         ("dtype-bool", Bool, bool, |x: f32| x != 0.0, no_validation),
         (
@@ -354,14 +480,14 @@ impl_cast_from!(
             I32,
             i32,
             |x: f64| x as i32,
-            |src| validate_real_values_cast_to_i32(src, |x| x)
+            |src, exec| validate_real_values_cast_to_i32(src, |x| x, exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |x: f64| x as i64,
-            |src| validate_real_values_cast_to_i64(src, |x| x)
+            |src, exec| validate_real_values_cast_to_i64(src, |x| x, exec)
         ),
         ("dtype-bool", Bool, bool, |x: f64| x != 0.0, no_validation),
         (
@@ -500,14 +626,14 @@ impl_cast_from!(
             I32,
             i32,
             |z: Complex32| z.re as i32,
-            |src| validate_real_values_cast_to_i32(src, |z| z.re as f64)
+            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re as f64, exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |z: Complex32| z.re as i64,
-            |src| validate_real_values_cast_to_i64(src, |z| z.re as f64)
+            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re as f64, exec)
         ),
         (
             "dtype-bool",
@@ -544,14 +670,14 @@ impl_cast_from!(
             I32,
             i32,
             |z: Complex64| z.re as i32,
-            |src| validate_real_values_cast_to_i32(src, |z| z.re)
+            |src, exec| validate_real_values_cast_to_i32(src, |z| z.re, exec)
         ),
         (
             "dtype-i64",
             I64,
             i64,
             |z: Complex64| z.re as i64,
-            |src| validate_real_values_cast_to_i64(src, |z| z.re)
+            |src, exec| validate_real_values_cast_to_i64(src, |z| z.re, exec)
         ),
         (
             "dtype-bool",

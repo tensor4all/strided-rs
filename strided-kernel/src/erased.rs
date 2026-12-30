@@ -83,30 +83,33 @@ impl ErasedZipOp {
 /// represented. A refusal writes nothing.
 pub fn erased_cast_into(
     dest: &mut ErasedRawStridedMut<'_>,
-    src: &ErasedRawStridedRef<'_>,
+    src: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
 ) -> Result<()> {
-    if ErasedRawStridedPtr::from_ref(src).overlaps_mut(dest)? {
-        return Err(StridedError::OverlappingInputOutput { input: 0 });
-    }
+    validate_no_overlap(dest, src, 0)?;
+    // SAFETY: `validate_no_overlap` proved `dest`, the only mutable allocation
+    // in this call, does not overlap `src`'s byte extent; the pointer's
+    // construction contract guarantees its allocation is readable and not
+    // concurrently mutated while the result is used.
+    let src = unsafe { src.try_as_ref_after_no_overlap() }?;
     match src.dtype() {
         #[cfg(feature = "dtype-f32")]
-        KernelDType::F32 => <f32 as CastFrom>::cast_from(dest, &erased_view::<f32>(src)?, exec),
+        KernelDType::F32 => <f32 as CastFrom>::cast_from(dest, &erased_view::<f32>(&src)?, exec),
         #[cfg(feature = "dtype-f64")]
-        KernelDType::F64 => <f64 as CastFrom>::cast_from(dest, &erased_view::<f64>(src)?, exec),
+        KernelDType::F64 => <f64 as CastFrom>::cast_from(dest, &erased_view::<f64>(&src)?, exec),
         #[cfg(feature = "dtype-i32")]
-        KernelDType::I32 => <i32 as CastFrom>::cast_from(dest, &erased_view::<i32>(src)?, exec),
+        KernelDType::I32 => <i32 as CastFrom>::cast_from(dest, &erased_view::<i32>(&src)?, exec),
         #[cfg(feature = "dtype-i64")]
-        KernelDType::I64 => <i64 as CastFrom>::cast_from(dest, &erased_view::<i64>(src)?, exec),
+        KernelDType::I64 => <i64 as CastFrom>::cast_from(dest, &erased_view::<i64>(&src)?, exec),
         #[cfg(feature = "dtype-bool")]
-        KernelDType::Bool => <bool as CastFrom>::cast_from(dest, &erased_view::<bool>(src)?, exec),
+        KernelDType::Bool => <bool as CastFrom>::cast_from(dest, &erased_view::<bool>(&src)?, exec),
         #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => {
-            <Complex32 as CastFrom>::cast_from(dest, &erased_view::<Complex32>(src)?, exec)
+            <Complex32 as CastFrom>::cast_from(dest, &erased_view::<Complex32>(&src)?, exec)
         }
         #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => {
-            <Complex64 as CastFrom>::cast_from(dest, &erased_view::<Complex64>(src)?, exec)
+            <Complex64 as CastFrom>::cast_from(dest, &erased_view::<Complex64>(&src)?, exec)
         }
         _ => Err(StridedError::UnsupportedDType {
             dtype: src.dtype().label(),
@@ -126,38 +129,43 @@ pub fn erased_cast_into(
 /// an error.
 pub fn erased_cast_into_uninit(
     dest: &mut ErasedRawStridedUninitMut<'_>,
-    src: &ErasedRawStridedRef<'_>,
+    src: &ErasedRawStridedPtr<'_>,
     exec: Exec<'_>,
 ) -> Result<()> {
-    validate_uninit_no_overlap(dest, &ErasedRawStridedPtr::from_ref(src), 0)?;
+    validate_uninit_no_overlap(dest, src, 0)?;
+    // SAFETY: `validate_uninit_no_overlap` proved `dest`, the only mutable
+    // allocation in this call, does not overlap `src`'s byte extent; the
+    // pointer's construction contract guarantees its allocation is readable
+    // and not concurrently mutated while the result is used.
+    let src = unsafe { src.try_as_ref_after_no_overlap() }?;
     match src.dtype() {
         #[cfg(feature = "dtype-f32")]
         KernelDType::F32 => {
-            <f32 as CastFrom>::cast_from_uninit(dest, &erased_view::<f32>(src)?, exec)
+            <f32 as CastFrom>::cast_from_uninit(dest, &erased_view::<f32>(&src)?, exec)
         }
         #[cfg(feature = "dtype-f64")]
         KernelDType::F64 => {
-            <f64 as CastFrom>::cast_from_uninit(dest, &erased_view::<f64>(src)?, exec)
+            <f64 as CastFrom>::cast_from_uninit(dest, &erased_view::<f64>(&src)?, exec)
         }
         #[cfg(feature = "dtype-i32")]
         KernelDType::I32 => {
-            <i32 as CastFrom>::cast_from_uninit(dest, &erased_view::<i32>(src)?, exec)
+            <i32 as CastFrom>::cast_from_uninit(dest, &erased_view::<i32>(&src)?, exec)
         }
         #[cfg(feature = "dtype-i64")]
         KernelDType::I64 => {
-            <i64 as CastFrom>::cast_from_uninit(dest, &erased_view::<i64>(src)?, exec)
+            <i64 as CastFrom>::cast_from_uninit(dest, &erased_view::<i64>(&src)?, exec)
         }
         #[cfg(feature = "dtype-bool")]
         KernelDType::Bool => {
-            <bool as CastFrom>::cast_from_uninit(dest, &erased_view::<bool>(src)?, exec)
+            <bool as CastFrom>::cast_from_uninit(dest, &erased_view::<bool>(&src)?, exec)
         }
         #[cfg(feature = "dtype-c32")]
         KernelDType::C32 => {
-            <Complex32 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex32>(src)?, exec)
+            <Complex32 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex32>(&src)?, exec)
         }
         #[cfg(feature = "dtype-c64")]
         KernelDType::C64 => {
-            <Complex64 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex64>(src)?, exec)
+            <Complex64 as CastFrom>::cast_from_uninit(dest, &erased_view::<Complex64>(&src)?, exec)
         }
         _ => Err(StridedError::UnsupportedDType {
             dtype: src.dtype().label(),
