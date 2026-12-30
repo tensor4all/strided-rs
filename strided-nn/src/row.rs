@@ -28,7 +28,9 @@
 //! `sum' = max(sum_j exp(s), MIN_POSITIVE)` (NaN-propagating), then `y = exp(s) * (1 / sum')`
 //! (the reciprocal times each element, as PyTorch's CPU softmax: within one extra rounding of
 //! the true quotient, and a per-element divide costs more than the `exp` pass) or, with `log`,
-//! `y = s - log(sum')`. An all-masked or all-`-inf` row gives `y = 0` /
+//! `y = s - log(sum')`. The forward row sum `sum_j exp(s)` is accumulated in `f64` for `f32`
+//! and `f64` alike, then narrowed once to `T` before the clamp, the reciprocal / `log`, and the
+//! scaling. An all-masked or all-`-inf` row gives `y = 0` /
 //! `-inf`; a participating `NaN` or `+inf` makes the row `NaN` (a `NaN` reaches `sum'` through
 //! `exp(s)`, whether or not the maximum skipped it). `exp` and `log` are `elem-simd-math`'s.
 //!
@@ -46,11 +48,12 @@
 //!
 //! # Determinism, long rows and the thread split
 //!
-//! - A row's reduction order depends on the shape only. Contiguous rows sum in eight fixed
-//!   lane accumulators per chunk; a **long** row (more than [`ROW_CHUNK_BYTES`] of data) is
-//!   reduced chunk by chunk, each chunk in eight lanes, the chunk partials added in ascending
-//!   order, and its passes re-read `x` (exact multi-pass, no online recurrence). Tiled rows
-//!   sum per column in source order `j = 0, 1, ...`.
+//! - A row's reduction order depends on the shape only. Forward row sums accumulate in `f64`
+//!   for `f32` and `f64` alike: contiguous rows in eight fixed lane accumulators per chunk; a
+//!   **long** row (more than [`ROW_CHUNK_BYTES`] of data) chunk by chunk, each chunk in eight
+//!   lanes, the chunk partials added in ascending order, and its passes re-read `x` (exact
+//!   multi-pass, no online recurrence); tiled rows per column in source order `j = 0, 1, ...`.
+//!   The VJP sums follow the same order in `f64`.
 //! - **Thread split: rows are split across threads, never a row.** The unit of work is a
 //!   group of whole rows (contiguous) or an `(outer slab, column block)` pair (tiled). The
 //!   entry decides the task count on the calling thread from the shape, the scratch and

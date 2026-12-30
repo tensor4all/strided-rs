@@ -948,6 +948,82 @@ fn f32_vjp_widens_cancelling_sums_tiled() {
     }
 }
 
+/// The `f32` forward sums are accumulated in `f64`: a row with one `0` and the rest `-17`
+/// keeps the small terms. A short contiguous row (8192 entries is one chunk for `f32`) and
+/// tiled columns (`inner = 2`) of 16384 and 100001 entries; plain and log, unmasked and masked.
+#[test]
+fn softmax_row_short_f32_preserves_small_terms() {
+    let n = 8192;
+    let mut x = vec![-17.0f32; n];
+    x[0] = 0.0;
+    let s = shape(1, n, 1);
+    let all = vec![1u8; n];
+    let mask = MaskRef {
+        data: &all,
+        inner: Map::Linear(1),
+        axis_stride: 1,
+        outer: Map::Linear(0),
+    };
+    let sum = 1.0f64 + (n - 1) as f64 * (-17.0f64).exp();
+    let want_log = -sum.ln();
+    let want_plain = 1.0 / sum;
+    for mask in [None, Some(mask)] {
+        let y = fwd(PLAIN, s, &x, mask, Exec::serial(), 1);
+        assert!(
+            (f64::from(y[0]) - want_plain).abs() <= 5e-7,
+            "plain {} vs {want_plain}",
+            y[0]
+        );
+        let y = fwd(LOG, s, &x, mask, Exec::serial(), 1);
+        assert!(
+            (f64::from(y[0]) - want_log).abs() <= 5e-7,
+            "log {} vs {want_log}",
+            y[0]
+        );
+    }
+}
+
+/// The tiled `f32` forward sums are accumulated in `f64` per column, so the same small terms
+/// survive on `inner = 2` at 16384 and 100001 entries (the old `f32` sums rounded the first to
+/// `0` in log and the second to `1.0000000` in plain).
+#[test]
+fn softmax_row_long_tiled_f32_preserves_small_terms() {
+    for n in [16_384usize, 100_001] {
+        let s = shape(2, n, 1);
+        let mut x = vec![-17.0f32; 2 * n];
+        for i in 0..2 {
+            x[idx(s, i, 0, 0)] = 0.0;
+        }
+        let sum = 1.0f64 + (n - 1) as f64 * (-17.0f64).exp();
+        let want_log = -sum.ln();
+        let want_plain = 1.0 / sum;
+        let all = vec![1u8; 2 * n];
+        let mask = MaskRef {
+            data: &all,
+            inner: Map::Linear(1),
+            axis_stride: 2,
+            outer: Map::Linear(0),
+        };
+        for mask in [None, Some(mask)] {
+            let y = fwd(PLAIN, s, &x, mask, Exec::serial(), 1);
+            let yl = fwd(LOG, s, &x, mask, Exec::serial(), 1);
+            for i in 0..2 {
+                let at = idx(s, i, 0, 0);
+                assert!(
+                    (f64::from(y[at]) - want_plain).abs() <= 5e-7,
+                    "n={n} plain {} vs {want_plain}",
+                    y[at]
+                );
+                assert!(
+                    (f64::from(yl[at]) - want_log).abs() <= 5e-7,
+                    "n={n} log {} vs {want_log}",
+                    yl[at]
+                );
+            }
+        }
+    }
+}
+
 // ----------------------------------------------------------------------- threading
 
 /// Results are bitwise identical at one and four threads, on every schedule, and the scratch
