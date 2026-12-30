@@ -127,6 +127,7 @@
 //! - Contiguous arrays use fast paths bypassing the blocking machinery
 
 mod block;
+mod complex_analytic;
 mod complex_div;
 mod copy_plan;
 mod cost;
@@ -148,6 +149,9 @@ mod simd;
 mod slice_blas;
 mod threading;
 mod update_view;
+pub use complex_analytic::{
+    complex_expm1_f32, complex_expm1_f64, complex_log1p_f32, complex_log1p_f64,
+};
 pub use complex_div::{robust_complex_divide_f32, robust_complex_divide_f64};
 pub use copy_plan::{CopyPlan, UpdatePlan};
 pub use dense_update::{
