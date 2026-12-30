@@ -277,6 +277,103 @@ fn exact_vjps() {
     }
 }
 
+/// Large-offset LayerNorm rows whose rounded centered values do not sum to zero (strided-rs#641):
+/// `x = [2^52, 2^52 + 1]` rounds `mean` to `2^52`, leaving `c = [0, 1]` with `mean(c) = 0.5 != 0`.
+/// The input VJP must center the corrected cotangent `g_c = g - xhat * mean(g * xhat)`, matching
+/// the primitive backward pass `[-inv * eps / (1 + 2 * eps), +inv * eps / (1 + 2 * eps)]`
+/// (~`[-1.4141711370268597e-5, +1.4141711370268597e-5]`) on both contiguous and tiled schedules.
+#[test]
+fn large_offset_layer_norm_vjp_input() {
+    let base = (1_u64 << 52) as f64;
+    let eps = 1e-5_f64;
+    let inv = 1.0 / (0.5 + eps).sqrt();
+    let want = inv * eps / (1.0 + 2.0 * eps);
+    assert!((want - 1.4141711370268597e-5).abs() < 1e-18);
+
+    // Contiguous (`inner = 1`) and tiled (`inner = 2`, two identical columns) without affine.
+    for s in [shape(1, 2, 1), shape(2, 2, 1)] {
+        let mut x = vec![0.0; s.inner * s.axis_len * s.outer];
+        let mut dy = vec![0.0; x.len()];
+        for i in 0..s.inner {
+            x[idx(s, i, 0, 0)] = base;
+            x[idx(s, i, 1, 0)] = base + 1.0;
+            dy[idx(s, i, 0, 0)] = 0.0;
+            dy[idx(s, i, 1, 0)] = 1.0;
+        }
+        let f = fwd(LN, s, eps, &x, None, None, Exec::serial(), 1);
+        assert_eq!(f.mean, vec![base; s.inner]);
+        let dx = vjp_in(LN, s, &x, &f, None, &dy, Exec::serial(), 1);
+        for i in 0..s.inner {
+            let d0 = dx[idx(s, i, 0, 0)];
+            let d1 = dx[idx(s, i, 1, 0)];
+            assert_eq!(d0, -d1, "s={s:?} col={i}: dx = [{d0}, {d1}]");
+            assert!(d0 < 0.0 && d1 > 0.0, "s={s:?} col={i}: dx = [{d0}, {d1}]");
+            assert!(
+                (d0 - (-want)).abs() <= 1e-10 * want && (d1 - want).abs() <= 1e-10 * want,
+                "s={s:?} col={i}: got [{d0}, {d1}], want [{}, {want}]",
+                -want
+            );
+        }
+    }
+
+    // Non-power-of-two width with affine weight: `x = [base, base, base + 1]` rounds `mean` to
+    // `base`, leaving `c = [0, 0, 1]` and `var = 1/3`.
+    let w = [1.0, 1.5, 2.0];
+    let inv3 = 1.0 / (1.0 / 3.0 + eps).sqrt();
+    let dc2 = inv3 * w[2] * (3.0 * eps) / (1.0 + 3.0 * eps);
+    let want3 = [-dc2 / 3.0, -dc2 / 3.0, 2.0 * dc2 / 3.0];
+    for s in [shape(1, 3, 1), shape(2, 3, 1)] {
+        let mut x = vec![0.0; s.inner * s.axis_len * s.outer];
+        let mut dy = vec![0.0; x.len()];
+        for i in 0..s.inner {
+            x[idx(s, i, 0, 0)] = base;
+            x[idx(s, i, 1, 0)] = base;
+            x[idx(s, i, 2, 0)] = base + 1.0;
+            dy[idx(s, i, 2, 0)] = 1.0;
+        }
+        let f = fwd(LN, s, eps, &x, Some(&w), None, Exec::serial(), 1);
+        assert_eq!(f.mean, vec![base; s.inner]);
+        let dx = vjp_in(LN, s, &x, &f, Some(&w), &dy, Exec::serial(), 1);
+        for i in 0..s.inner {
+            for (j, &expected) in want3.iter().enumerate() {
+                let got = dx[idx(s, i, j, 0)];
+                assert!(
+                    (got - expected).abs() <= 1e-10 * expected.abs(),
+                    "s={s:?} col={i} j={j}: got {got}, want {expected}"
+                );
+            }
+        }
+    }
+
+    // f32 large-offset row (`2^23` base, where ULP = 1.0).
+    let base32 = (1_u32 << 23) as f32;
+    let eps32 = 1e-2_f32;
+    let inv32 = 1.0_f64 / (0.5 + f64::from(eps32)).sqrt();
+    let want32 = inv32 * f64::from(eps32) / (1.0 + 2.0 * f64::from(eps32));
+    for s in [shape(1, 2, 1), shape(2, 2, 1)] {
+        let mut x = vec![0.0_f32; s.inner * s.axis_len * s.outer];
+        let mut dy = vec![0.0_f32; x.len()];
+        for i in 0..s.inner {
+            x[idx(s, i, 0, 0)] = base32;
+            x[idx(s, i, 1, 0)] = base32 + 1.0;
+            dy[idx(s, i, 1, 0)] = 1.0;
+        }
+        let f = fwd(LN, s, eps32, &x, None, None, Exec::serial(), 1);
+        assert_eq!(f.mean, vec![base32; s.inner]);
+        let dx = vjp_in(LN, s, &x, &f, None, &dy, Exec::serial(), 1);
+        for i in 0..s.inner {
+            let d0 = f64::from(dx[idx(s, i, 0, 0)]);
+            let d1 = f64::from(dx[idx(s, i, 1, 0)]);
+            assert_eq!(d0, -d1, "f32 s={s:?} col={i}: dx = [{d0}, {d1}]");
+            assert!(
+                (d0 - (-want32)).abs() <= 1e-4 * want32 && (d1 - want32).abs() <= 1e-4 * want32,
+                "f32 s={s:?} col={i}: got [{d0}, {d1}], want [{}, {want32}]",
+                -want32
+            );
+        }
+    }
+}
+
 // ----------------------------------------------------------- general values (tolerance)
 
 /// Random data against the `f64` reference over contiguous, long and tiled rows, both norms,

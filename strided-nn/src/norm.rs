@@ -11,8 +11,8 @@
 //! biased (divide-by-`width`) variance; RMSNorm (Zhang, Sennrich 2019),
 //! `y = x * inv_rms * weight` with `inv_rms = 1 / sqrt(mean(x^2) + eps)`. With
 //! `xhat` the normalized row and `g = dy * weight` (`dy` without a weight), the input
-//! gradient is `inv_std * (g - mean(g) - xhat * mean(g * xhat))` for LayerNorm and
-//! `inv_rms * (g - xhat * mean(g * xhat))` for RMSNorm; `dweight = sum_rows dy * xhat`
+//! gradient is `inv_std * (g_c - mean(g_c))` with `g_c = g - xhat * mean(g * xhat)` for
+//! LayerNorm and `inv_rms * g_c` for RMSNorm; `dweight = sum_rows dy * xhat`
 //! and `dbias = sum_rows dy`.
 //!
 //! # Contract
@@ -196,13 +196,13 @@ fn row_vjp_input<T: Real>(
         Some(w) => dy[i] * w[i],
         None => dy[i],
     };
-    let mean_g = match center {
-        Some(_) => lane_sum(n, g) / count,
+    let mean_gx = lane_sum(n, |i| g(i) * ((x[i] - mu) * scale)) / count;
+    let mean_gc = match center {
+        Some(_) => lane_sum(n, |i| g(i) - (x[i] - mu) * scale * mean_gx) / count,
         None => T::ZERO,
     };
-    let mean_gx = lane_sum(n, |i| g(i) * ((x[i] - mu) * scale)) / count;
     for (i, (o, &v)) in dx.iter_mut().zip(x).enumerate() {
-        *o = scale * (g(i) - mean_g - (v - mu) * scale * mean_gx);
+        *o = scale * (g(i) - (v - mu) * scale * mean_gx - mean_gc);
     }
 }
 

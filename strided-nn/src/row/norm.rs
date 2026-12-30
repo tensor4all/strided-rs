@@ -316,8 +316,8 @@ fn check_stats<'a, T>(
 // ----------------------------------------------------------------------- VJP input
 
 /// Input VJP of [`norm_row_forward`] from the saved `x` and statistics:
-/// `dx = inv * (g - mean(g) - xhat * mean(g * xhat))` with `g = dy * weight` and
-/// `xhat = (x - mean) * inv`; RMSNorm drops `mean(g)` and uses `mean = 0`.
+/// `g_c = g - xhat * mean(g * xhat)`, `dx = inv * (g_c - mean(g_c))` with `g = dy * weight`
+/// and `xhat = (x - mean) * inv`; RMSNorm drops `mean(g_c)` and uses `mean = 0`.
 ///
 /// LayerNorm needs `stats.mean`. `dx` may be uninitialized and is fully written; `scratch` is
 /// sized by [`norm_row_scratch_len`] with [`NormEntry::VjpInput`].
@@ -376,16 +376,16 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                         let (xr, gr) = (&x[o * n..(o + 1) * n], &dy[o * n..(o + 1) * n]);
                         let (m, s) = (mu(o), inv[o]);
                         let g = |j: usize| weight.map_or(gr[j], |w| gr[j] * w[j]);
-                        let mean_g = if center {
-                            row_sum(n, c, g) / count
+                        let mean_gx = row_sum(n, c, |j| g(j) * ((xr[j] - m) * s)) / count;
+                        let mean_gc = if center {
+                            row_sum(n, c, |j| g(j) - (xr[j] - m) * s * mean_gx) / count
                         } else {
                             T::ZERO
                         };
-                        let mean_gx = row_sum(n, c, |j| g(j) * ((xr[j] - m) * s)) / count;
                         // SAFETY: as in the forward.
                         let dr = unsafe { slots(dx_ptr, o * n, n) };
                         for (j, (slot, &v)) in dr.iter_mut().zip(xr).enumerate() {
-                            slot.write(s * (g(j) - mean_g - (v - m) * s * mean_gx));
+                            slot.write(s * (g(j) - (v - m) * s * mean_gx - mean_gc));
                         }
                     }
                 } else {
@@ -396,7 +396,6 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                     let at = |j: usize| base + j * shape.inner;
                     let r0 = slab * shape.inner + col;
                     let (ag, agx) = region.split_at_mut(sched.block);
-                    let ag = fill(&mut ag[..w], T::ZERO);
                     let agx = fill(&mut agx[..w], T::ZERO);
                     // Per-column statistics of the block, sliced once. Without a weight
                     // `g = dy * 1` and without a mean `x - 0` are exact, so the loops below
@@ -411,7 +410,6 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                             Some(ms) => {
                                 for k in 0..w {
                                     let g = gr[k] * wj;
-                                    ag[k] += g;
                                     agx[k] += g * ((xr[k] - ms[k]) * invs[k]);
                                 }
                             }
@@ -422,29 +420,45 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                             }
                         }
                     }
-                    for (a, b) in ag.iter_mut().zip(agx.iter_mut()) {
-                        *a = *a / count;
+                    for b in agx.iter_mut() {
                         *b = *b / count;
                     }
+                    let ag = if let Some(ms) = means {
+                        let ag = fill(&mut ag[..w], T::ZERO);
+                        for j in 0..n {
+                            let wj = wt(j);
+                            let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                            for k in 0..w {
+                                let g = gr[k] * wj;
+                                ag[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                            }
+                        }
+                        for a in ag.iter_mut() {
+                            *a = *a / count;
+                        }
+                        Some(&*ag)
+                    } else {
+                        None
+                    };
                     for j in 0..n {
                         let wj = wt(j);
                         let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
                         // SAFETY: as in the forward.
                         let dr = unsafe { slots(dx_ptr, at(j), w) };
-                        match means {
-                            Some(ms) => {
+                        match (means, ag) {
+                            (Some(ms), Some(ag)) => {
                                 for (k, slot) in dr.iter_mut().enumerate() {
                                     let s = invs[k];
                                     let g = gr[k] * wj;
-                                    slot.write(s * (g - ag[k] - (xr[k] - ms[k]) * s * agx[k]));
+                                    slot.write(s * (g - (xr[k] - ms[k]) * s * agx[k] - ag[k]));
                                 }
                             }
-                            None => {
-                                // RMSNorm: `mean(g)` is not accumulated and reads as zero.
+                            _ => {
+                                // RMSNorm: `mean(g_c)` is not accumulated and reads as zero.
                                 for (k, slot) in dr.iter_mut().enumerate() {
                                     let s = invs[k];
                                     let g = gr[k] * wj;
-                                    slot.write(s * (g - T::ZERO - xr[k] * s * agx[k]));
+                                    slot.write(s * (g - xr[k] * s * agx[k]));
                                 }
                             }
                         }
