@@ -7,7 +7,8 @@
 //! cores and the warm-up is a single call, so absolute numbers are not comparable across
 //! machines; compare ratios measured in one run.
 //!
-//! `cargo bench -p strided-nn --bench row_families`  (env `SAMPLES`, `THREADS`, `LOG2N`)
+//! `cargo bench -p strided-nn --bench row_families`  (env `SAMPLES`, `THREADS`, `LOG2N`,
+//! and `ROW`, the row length: `LOG2N=8 ROW=16` is 16 x 16)
 
 use core::mem::MaybeUninit;
 use std::hint::black_box;
@@ -69,7 +70,7 @@ fn main() {
         .map(|i| ((i * 40503) % 997) as f64 / 500.0 - 1.0)
         .collect();
     let bits: Vec<u8> = (0..n).map(|k| u8::from(k % 7 != 3)).collect();
-    let row = 1024.min(n);
+    let row = env("ROW", 1024).min(n);
     for (label, s) in [
         (
             "contig ",

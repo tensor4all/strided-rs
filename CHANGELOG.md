@@ -4,6 +4,18 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-nn`: contiguous `SoftmaxRow` forward, short rows and `log` (strided-rs#636)
+
+- Contiguous log-softmax takes the logs of up to 64 row sums in one `elem-simd-math` call instead
+  of one padded single-element call per row.
+- The contiguous row maximum uses an ordered compare (one `max` instruction per vector) instead of
+  the `NaN`-propagating one. A kept `NaN` still makes its whole row `NaN`, through `exp` and the
+  row sum.
+- Maxima of rows below 32 elements and the tails of the lane sums keep their accumulators in
+  registers. The reduction order and the results are unchanged.
+
 ## 0.19.5
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.5
