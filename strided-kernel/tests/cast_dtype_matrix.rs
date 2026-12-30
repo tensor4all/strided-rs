@@ -314,6 +314,8 @@ fn integer_range_edges_accept_exact_boundaries_and_refuse_neighbours() {
 fn i64_to_i32_refusal_and_f32_overflow_keep_their_semantics() {
     for bad in [
         i64::MAX,
+        (1_i64 << 53) + 1,
+        i64::MIN + 1,
         i64::MIN,
         0x1_0000_0001,
         -0x1_0000_0001,
@@ -323,16 +325,21 @@ fn i64_to_i32_refusal_and_f32_overflow_keep_their_semantics() {
         let err = cast_typed_serial::<i64, i32>(&[bad]).unwrap_err();
         assert!(
             matches!(
-                err,
-                CastError::RefusedValue {
+                &err,
+                CastError::RefusedInt {
+                    value,
                     source: "i64",
                     target: "i32",
-                    ..
-                }
+                } if *value == bad
             ),
-            "{bad}"
+            "{bad}: {err:?}"
         );
     }
+    let max_err = cast_typed_serial::<i64, i32>(&[i64::MAX]).unwrap_err();
+    assert_eq!(
+        max_err.to_string(),
+        "value 9223372036854775807 of dtype i64 cannot be cast to i32"
+    );
     let in_range = cast_typed_serial::<i64, i32>(&[i32::MIN as i64, i32::MAX as i64, 0]).unwrap();
     assert_eq!(in_range, [i32::MIN, i32::MAX, 0]);
 
@@ -346,13 +353,68 @@ fn i64_to_i32_refusal_and_f32_overflow_keep_their_semantics() {
     .unwrap_err();
     assert!(matches!(
         err,
-        CastError::RefusedValue {
+        CastError::RefusedInt {
             value,
             source: "i64",
             target: "i32"
-        } if value == i64::MAX as f64
+        } if value == i64::MAX
     ));
     assert_eq!(untouched, [7_i32; 6]);
+
+    let mut uninit_backing = [MaybeUninit::new(7_i32); 6];
+    let err = cast_into_uninit(
+        &mut StridedViewMut::new(&mut uninit_backing, &[3], &[2], 1).unwrap(),
+        &StridedView::new(&bad_src, &[3], &[1], 0).unwrap(),
+        Exec::serial(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        err,
+        CastError::RefusedInt {
+            value,
+            source: "i64",
+            target: "i32"
+        } if value == i64::MAX
+    ));
+    for value in uninit_backing {
+        assert_eq!(unsafe { value.assume_init() }, 7);
+    }
+
+    let raw_source = ErasedRawStridedRef::from_slice(&bad_src, &[3], &[1], 0).unwrap();
+    let raw_ptr = ErasedRawStridedPtr::from_ref(&raw_source);
+    let mut raw_untouched = [7_i32; 6];
+    {
+        let mut dest =
+            ErasedRawStridedMut::from_slice_mut(&mut raw_untouched, &[3], &[2], 1).unwrap();
+        let err = erased_cast_into(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
+        assert!(matches!(
+            err,
+            CastError::RefusedInt {
+                value,
+                source: "i64",
+                target: "i32"
+            } if value == i64::MAX
+        ));
+    }
+    assert_eq!(raw_untouched, [7_i32; 6]);
+
+    let mut raw_uninit = [MaybeUninit::new(7_i32); 6];
+    {
+        let mut dest =
+            ErasedRawStridedUninitMut::from_uninit_slice(&mut raw_uninit, &[3], &[2], 1).unwrap();
+        let err = erased_cast_into_uninit(&mut dest, &raw_ptr, Exec::serial()).unwrap_err();
+        assert!(matches!(
+            err,
+            CastError::RefusedInt {
+                value,
+                source: "i64",
+                target: "i32"
+            } if value == i64::MAX
+        ));
+    }
+    for value in raw_uninit {
+        assert_eq!(unsafe { value.assume_init() }, 7);
+    }
 
     let f64_to_f32 = cast_typed_serial::<f64, f32>(&[
         f64::MAX,
@@ -835,6 +897,41 @@ mod parallel_identical {
                 target: "i32",
                 ..
             }
+        ));
+        assert!(out.iter().all(|&value| value == 7));
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "the strided cast validation never left the calling thread"
+        );
+    }
+
+    #[test]
+    fn parallel_i64_to_i32_refusal_writes_nothing_and_reports_exact_value() {
+        const ROWS: usize = 256;
+        const COLS: usize = 256;
+        let len = ROWS * COLS;
+        let dims = [ROWS, COLS];
+        let strides = [1isize, ROWS as isize];
+        let mut src = vec![1_i64; len];
+        src[(ROWS - 1) + (COLS - 1) * ROWS] = i64::MAX;
+        let source_view = StridedView::new(&src, &dims, &strides, 0).unwrap();
+        let mut out = vec![7_i32; len];
+        let pool = cheap_pool();
+        let exec = Exec::new(&pool, 4).unwrap();
+        let root = exec.ledger_root().unwrap();
+        let err = cast_into(
+            &mut StridedViewMut::new(&mut out, &dims, &strides, 0).unwrap(),
+            &source_view,
+            exec,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            CastError::RefusedInt {
+                value,
+                source: "i64",
+                target: "i32",
+            } if value == i64::MAX
         ));
         assert!(out.iter().all(|&value| value == 7));
         assert!(

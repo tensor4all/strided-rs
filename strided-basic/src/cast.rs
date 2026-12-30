@@ -31,8 +31,10 @@ use crate::{Exec, StridedError, StridedView, StridedViewMut};
 
 /// Error returned by the dtype cast entries.
 ///
-/// Refused source values carry the offending value and the source and target
-/// dtype labels; layout, shape and dtype errors wrap [`StridedError`].
+/// Refused source values carry the exact offending value and the source and
+/// target dtype labels: [`CastError::RefusedValue`] for float and complex
+/// sources, [`CastError::RefusedInt`] for integer sources; layout, shape and
+/// dtype errors wrap [`StridedError`].
 ///
 /// # Examples
 ///
@@ -51,11 +53,21 @@ use crate::{Exec, StridedError, StridedView, StridedViewMut};
 /// ```
 #[derive(Debug)]
 pub enum CastError {
-    /// A source value is non-finite or outside the destination range.
+    /// A float or complex source value is non-finite or outside the destination
+    /// range.
     RefusedValue {
-        /// The refused value: the real part for a complex source, widened to
-        /// `f64` for an integer source.
+        /// The refused value: the real part for a complex source.
         value: f64,
+        /// The source dtype label.
+        source: &'static str,
+        /// The destination dtype label.
+        target: &'static str,
+    },
+
+    /// An integer source value is outside the destination range.
+    RefusedInt {
+        /// The refused value, exact.
+        value: i64,
         /// The source dtype label.
         source: &'static str,
         /// The destination dtype label.
@@ -77,6 +89,14 @@ impl core::fmt::Display for CastError {
                 formatter,
                 "value {value} of dtype {source} cannot be cast to {target}"
             ),
+            Self::RefusedInt {
+                value,
+                source,
+                target,
+            } => write!(
+                formatter,
+                "value {value} of dtype {source} cannot be cast to {target}"
+            ),
             Self::Strided(error) => error.fmt(formatter),
         }
     }
@@ -85,7 +105,7 @@ impl core::fmt::Display for CastError {
 impl std::error::Error for CastError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::RefusedValue { .. } => None,
+            Self::RefusedValue { .. } | Self::RefusedInt { .. } => None,
             Self::Strided(error) => Some(error),
         }
     }
@@ -107,7 +127,8 @@ impl From<StridedError> for CastError {
 ///
 /// # Errors
 ///
-/// Returns [`CastError::RefusedValue`] when a source value cannot be
+/// Returns [`CastError::RefusedValue`] for a float or complex source value and
+/// [`CastError::RefusedInt`] for an integer source value that cannot be
 /// represented in the destination integer dtype, and [`CastError::Strided`]
 /// wrapping [`StridedError::UnsupportedDType`] when the destination dtype is
 /// not compiled in, [`StridedError::RankMismatch`] or
@@ -318,8 +339,8 @@ fn validate_i64_values_cast_to_i32(
     // Rescan in logical order only on failure to report the first offending value.
     for_each_logical_element(src, |value| {
         if invalid_i64_cast_to_i32(value) {
-            Err(CastError::RefusedValue {
-                value: value as f64,
+            Err(CastError::RefusedInt {
+                value,
                 source: "i64",
                 target: "i32",
             })
@@ -831,7 +852,8 @@ impl_cast_from!(
 ///
 /// # Errors
 ///
-/// Returns [`CastError::RefusedValue`] when a source value cannot be
+/// Returns [`CastError::RefusedValue`] for a float or complex source value and
+/// [`CastError::RefusedInt`] for an integer source value that cannot be
 /// represented in the destination integer dtype, and [`CastError::Strided`]
 /// wrapping [`StridedError::UnsupportedDType`] when the destination dtype is
 /// not compiled in, [`StridedError::RankMismatch`] or

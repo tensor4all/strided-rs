@@ -72,7 +72,8 @@ impl ErasedZipOp {
 ///
 /// # Errors
 ///
-/// Returns [`CastError::RefusedValue`] when a source value cannot be
+/// Returns [`CastError::RefusedValue`] for a float or complex source value and
+/// [`CastError::RefusedInt`] for an integer source value that cannot be
 /// represented in the destination integer dtype, and [`CastError::Strided`]
 /// wrapping [`StridedError::UnsupportedDType`] when either dtype is not
 /// compiled in, [`StridedError::InvalidBoolByte`] when a `bool` source holds
