@@ -9,6 +9,7 @@ use num_complex::{Complex, Complex32, Complex64};
 use num_traits::Float;
 use std::hint::black_box;
 use strided_basic::{
+    complex_expm1_f32, complex_expm1_f64, complex_log1p_f32, complex_log1p_f64,
     robust_complex_divide_f32, robust_complex_divide_f64, ErasedRawStridedMut, ErasedRawStridedPtr,
     ErasedRawStridedRef, ErasedRawStridedUninitMut, Exec, KernelDType, StridedView, StridedViewMut,
 };
@@ -658,4 +659,108 @@ fn complex_chunked_replay_parallel_pool_matches_reference() {
         assert_eq!(got_pass.bits(), a[0].bits(), "pass-through {index}");
         assert_eq!(got_out.bits(), want_out.bits(), "output {index}");
     }
+}
+
+/// Fused `Expm1`/`Log1p` (single-op specialization and chunked replay) must
+/// equal the shared `strided-basic` helpers and an unfused `map_into` pass bit
+/// for bit, including tiny, near `-1`, large, signed-zero, NaN, and infinite
+/// inputs.
+fn check_expm1_log1p_fused_vs_unfused<T>(
+    values: &[T],
+    expm1: fn(T) -> T,
+    log1p: fn(T) -> T,
+    tag: &str,
+) where
+    T: FusedScalar + ComplexBits,
+{
+    let len = values.len();
+    let gapped_values = gapped(values);
+    let dims = [len];
+    let unit = [1isize];
+    for (op, apply) in [
+        (FusedOp::Expm1, expm1 as fn(T) -> T),
+        (FusedOp::Log1p, log1p as fn(T) -> T),
+    ] {
+        let unfused: Vec<T> = values.iter().map(|&x| apply(x)).collect();
+
+        let mut mapped = vec![values[0]; len];
+        {
+            let src: StridedView<'_, T> = StridedView::new(values, &dims, &unit, 0).unwrap();
+            let mut dest: StridedViewMut<'_, T> =
+                StridedViewMut::new(&mut mapped, &dims, &unit, 0).unwrap();
+            strided_basic::map_into(&mut dest, &src, |x: T| apply(x), Exec::serial()).unwrap();
+        }
+        assert_complex_bits_eq(&mapped, &unfused, &format!("{tag} unfused map_into {op:?}"));
+
+        let single = FusedPlan::new(1, vec![1], vec![FusedInst::new(op, [0])]);
+        let fused_single = replay(&single, len, &[(values, 1)]);
+        assert_complex_bits_eq(
+            &fused_single,
+            &unfused,
+            &format!("{tag} fused single {op:?}"),
+        );
+
+        let chunked_plan = unspecialized_complex(op, 1);
+        let fused_chunked = replay(&chunked_plan, len, &[(values, 1)]);
+        let fused_scalar = replay(&chunked_plan, len, &[(&gapped_values, 2)]);
+        assert_complex_bits_eq(
+            &fused_chunked,
+            &unfused,
+            &format!("{tag} fused chunked {op:?}"),
+        );
+        assert_complex_bits_eq(
+            &fused_scalar,
+            &unfused,
+            &format!("{tag} fused scalar {op:?}"),
+        );
+    }
+}
+
+#[test]
+fn fused_complex_expm1_log1p_matches_unfused_helpers_c64() {
+    let near_one = 2.0_f64.powi(-20);
+    let base = [
+        Complex64::new(1.0e-20, 0.0),
+        Complex64::new(0.0, 1.0e-20),
+        Complex64::new(1.0e-20, 1.0e-20),
+        Complex64::new(-1.0, 1.0e-8),
+        Complex64::new(-1.0 + near_one, near_one),
+        Complex64::new(-1.0, 1.0e-300),
+        Complex64::new(1.5, 2.5),
+        Complex64::new(100.0, 0.75),
+        Complex64::new(0.0, 0.0),
+        Complex64::new(0.0, -0.0),
+        Complex64::new(-0.0, 0.0),
+        Complex64::new(-0.0, -0.0),
+        Complex64::new(-1.0, 0.0),
+        Complex64::new(-1.0, -0.0),
+        Complex64::new(f64::INFINITY, 0.0),
+        Complex64::new(f64::NEG_INFINITY, 1.0),
+        Complex64::new(0.0, f64::INFINITY),
+        Complex64::new(1.0, f64::NAN),
+        Complex64::new(f64::NAN, 0.0),
+    ];
+    let values: Vec<Complex64> = base.iter().copied().cycle().take(530).collect();
+    check_expm1_log1p_fused_vs_unfused(&values, complex_expm1_f64, complex_log1p_f64, "c64");
+}
+
+#[test]
+fn fused_complex_expm1_log1p_matches_unfused_helpers_c32() {
+    let near_one = 2.0_f32.powi(-10);
+    let base = [
+        Complex32::new(1.0e-10, 0.0),
+        Complex32::new(0.0, 1.0e-10),
+        Complex32::new(-1.0, 1.0e-4),
+        Complex32::new(-1.0 + near_one, near_one),
+        Complex32::new(-1.0, 1.0e-30),
+        Complex32::new(1.5, 2.5),
+        Complex32::new(0.0, 0.0),
+        Complex32::new(-0.0, -0.0),
+        Complex32::new(-1.0, -0.0),
+        Complex32::new(f32::INFINITY, 0.0),
+        Complex32::new(f32::NEG_INFINITY, 1.0),
+        Complex32::new(1.0, f32::NAN),
+    ];
+    let values: Vec<Complex32> = base.iter().copied().cycle().take(530).collect();
+    check_expm1_log1p_fused_vs_unfused(&values, complex_expm1_f32, complex_log1p_f32, "c32");
 }
