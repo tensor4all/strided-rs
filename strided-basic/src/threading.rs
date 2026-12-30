@@ -91,7 +91,7 @@ fn scheduler_blocks(dims: &[usize], blocks: &[usize]) -> SVec<usize> {
 /// Runs `left` and `right` as the two halves of `exec` and returns both results.
 ///
 /// Each half receives a child token carrying its share of the budget.
-fn fork2<R: Send>(
+pub(crate) fn fork2<R: Send>(
     exec: Exec<'_>,
     left: impl Fn(Exec<'_>) -> R + Sync,
     right: impl Fn(Exec<'_>) -> R + Sync,

@@ -6,6 +6,15 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
+### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
+
+- Add `norm`, `norm_squared`, `abs_sum` and their `_into` forms over any subset
+  of axes for `f32`/`f64`/`Complex32`/`Complex64` with real output. `f32` and
+  `Complex32` accumulate in `f64`, `norm` uses a scaled three-bucket
+  accumulator, and full reductions split at fixed boundaries so results are
+  bit-identical across thread counts. Metadata and traversal allocate nothing
+  up to the inline rank.
+
 ### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
 
 - Add `cast_into` / `cast_into_uninit` and the dtype-erased one-shot

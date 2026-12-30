@@ -1,0 +1,601 @@
+//! Norm, squared norm and absolute-sum reductions over strided views.
+
+mod common;
+
+use std::sync::OnceLock;
+
+use common::Budget;
+use num_complex::{Complex32, Complex64, ComplexFloat};
+use num_traits::{Float, Zero};
+use strided_basic::{
+    abs_sum, abs_sum_into, norm, norm_into, norm_squared, norm_squared_into, ElementOp, Exec, Pool,
+    StridedArray, StridedError, StridedView,
+};
+
+fn for_each_index(dims: &[usize], mut f: impl FnMut(&[usize])) {
+    if dims.contains(&0) {
+        return;
+    }
+    let mut coords = vec![0usize; dims.len()];
+    loop {
+        f(&coords);
+        let mut axis = 0;
+        while axis < dims.len() {
+            coords[axis] += 1;
+            if coords[axis] < dims[axis] {
+                break;
+            }
+            coords[axis] = 0;
+            axis += 1;
+        }
+        if axis == dims.len() {
+            return;
+        }
+    }
+}
+
+fn kept_dims(dims: &[usize], axes: &[usize]) -> Vec<usize> {
+    dims.iter()
+        .enumerate()
+        .filter(|(axis, _)| !axes.contains(axis))
+        .map(|(_, &dim)| dim)
+        .collect()
+}
+
+fn naive_reduce<T, R, Op>(
+    view: &StridedView<'_, T, Op>,
+    axes: &[usize],
+    init: R,
+    map: impl Fn(T) -> R + Copy,
+    add: impl Fn(R, R) -> R + Copy,
+) -> Vec<R>
+where
+    T: Copy,
+    R: Copy,
+    Op: ElementOp<T>,
+{
+    let dims = view.dims();
+    let out_dims = kept_dims(dims, axes);
+    let mut out = Vec::new();
+    for_each_index(&out_dims, |kept| {
+        let mut acc = init;
+        let mut reduced_coords = vec![0usize; axes.len()];
+        loop {
+            let mut coords = vec![0usize; dims.len()];
+            let mut kept_pos = 0;
+            for (axis, coord) in coords.iter_mut().enumerate() {
+                if axes.contains(&axis) {
+                    let rpos = axes.iter().position(|&a| a == axis).unwrap();
+                    *coord = reduced_coords[rpos];
+                } else {
+                    *coord = kept[kept_pos];
+                    kept_pos += 1;
+                }
+            }
+            acc = add(acc, map(view.get(&coords)));
+            if axes.is_empty() {
+                break;
+            }
+            let mut axis = 0;
+            while axis < axes.len() {
+                reduced_coords[axis] += 1;
+                if reduced_coords[axis] < dims[axes[axis]] {
+                    break;
+                }
+                reduced_coords[axis] = 0;
+                axis += 1;
+            }
+            if axis == axes.len() {
+                break;
+            }
+        }
+        out.push(acc);
+    });
+    out
+}
+
+fn close(a: f64, b: f64, tol: f64) -> bool {
+    if a.is_nan() && b.is_nan() {
+        return true;
+    }
+    if a == b {
+        return true;
+    }
+    (a - b).abs() <= tol * b.abs().max(1.0)
+}
+
+fn check_layout_f64(dims: &[usize], strides: &[isize], offset: isize, data: &[f64]) {
+    let view = StridedView::<f64>::new(data, dims, strides, offset).unwrap();
+    for axes in [vec![], vec![0], (0..dims.len()).collect::<Vec<_>>()] {
+        let want_abs = naive_reduce(&view, &axes, 0.0, |x| x.abs(), |a, b| a + b);
+        let want_sq = naive_reduce(&view, &axes, 0.0, |x| x * x, |a, b| a + b);
+        let want_norm = want_sq.iter().map(|x| x.sqrt()).collect::<Vec<_>>();
+
+        let got_abs = abs_sum(&view, &axes, Exec::serial()).unwrap();
+        let got_sq = norm_squared(&view, &axes, Exec::serial()).unwrap();
+        let got_norm = norm(&view, &axes, Exec::serial()).unwrap();
+        assert_eq!(got_abs.dims(), kept_dims(dims, &axes));
+        assert_eq!(got_sq.dims(), kept_dims(dims, &axes));
+        assert_eq!(got_norm.dims(), kept_dims(dims, &axes));
+        for (i, &want) in want_abs.iter().enumerate() {
+            assert!(close(got_abs.data()[i], want, 1e-13), "abs {i}");
+        }
+        for (i, &want) in want_sq.iter().enumerate() {
+            assert!(close(got_sq.data()[i], want, 1e-13), "sq {i}");
+        }
+        for (i, &want) in want_norm.iter().enumerate() {
+            assert!(close(got_norm.data()[i], want, 1e-13), "norm {i}");
+        }
+    }
+}
+
+fn check_layout_complex(dims: &[usize], strides: &[isize], offset: isize, data: &[Complex64]) {
+    let view = StridedView::<Complex64>::new(data, dims, strides, offset).unwrap();
+    for axes in [vec![], vec![0], (0..dims.len()).collect::<Vec<_>>()] {
+        let want_abs = naive_reduce(&view, &axes, 0.0, |z| z.re.hypot(z.im), |a, b| a + b);
+        let want_sq = naive_reduce(
+            &view,
+            &axes,
+            0.0,
+            |z| z.re * z.re + z.im * z.im,
+            |a, b| a + b,
+        );
+        let want_norm = want_sq.iter().map(|x| x.sqrt()).collect::<Vec<_>>();
+
+        let got_abs = abs_sum(&view, &axes, Exec::serial()).unwrap();
+        let got_sq = norm_squared(&view, &axes, Exec::serial()).unwrap();
+        let got_norm = norm(&view, &axes, Exec::serial()).unwrap();
+        for (i, &want) in want_abs.iter().enumerate() {
+            assert!(close(got_abs.data()[i], want, 1e-13), "c abs {i}");
+        }
+        for (i, &want) in want_sq.iter().enumerate() {
+            assert!(close(got_sq.data()[i], want, 1e-13), "c sq {i}");
+        }
+        for (i, &want) in want_norm.iter().enumerate() {
+            assert!(close(got_norm.data()[i], want, 1e-13), "c norm {i}");
+        }
+    }
+}
+
+#[test]
+fn norm_reductions_match_naive_on_layouts_and_axes() {
+    let dims = [3usize, 4, 2];
+    let strides = [1isize, 3, 12];
+    let data: Vec<f64> = (0..24).map(|i| (i as f64 - 11.0) * 0.25).collect();
+    check_layout_f64(&dims, &strides, 0, &data);
+
+    // Padded, offset view.
+    let padded_strides = [1isize, 5];
+    let padded_data: Vec<f64> = (0..30).map(|i| (i as f64 * 0.37).sin()).collect();
+    check_layout_f64(&[3, 5], &padded_strides, 2, &padded_data);
+
+    // Negative strides on both axes.
+    let neg_strides = [-1isize, -3];
+    let neg_offset = 2 + 3 * 3;
+    check_layout_f64(&[3, 4], &neg_strides, neg_offset, &padded_data);
+
+    // Broadcast axis.
+    check_layout_f64(&[3, 5], &[1, 0], 0, &padded_data[..3]);
+
+    let complex_data: Vec<Complex64> = (0..30)
+        .map(|i| Complex64::new((i as f64 * 0.21).sin(), (i as f64 * 0.33).cos()))
+        .collect();
+    check_layout_complex(&dims, &strides, 0, &complex_data[..24]);
+    check_layout_complex(&[3, 5], &[1, 5], 2, &complex_data);
+    check_layout_complex(&[3, 4], &[-1, -3], 11, &complex_data[..12]);
+}
+
+fn cheap_dispatch_costs() -> threadteam::DispatchCosts {
+    use threadteam::{DispatchKind, WidthCosts};
+    let cheap = WidthCosts::flat(std::time::Duration::from_nanos(100));
+    threadteam::DispatchCosts::for_class(threadteam::HostClass::Generic)
+        .with(DispatchKind::Team, cheap)
+        .with(DispatchKind::InPool, cheap)
+        .with(DispatchKind::Outside, cheap)
+}
+
+fn pool16() -> &'static Pool {
+    static POOL: OnceLock<Pool> = OnceLock::new();
+    POOL.get_or_init(|| {
+        Pool::builder()
+            .dispatch_costs(cheap_dispatch_costs())
+            .threads(16)
+            .build()
+            .unwrap()
+    })
+}
+
+fn bits<R: Float>(data: &[R]) -> Vec<u64> {
+    data.iter()
+        .map(|&x| x.to_f64().unwrap().to_bits())
+        .collect()
+}
+
+fn check_thread_counts<T>(view: &StridedView<'_, T>, axes: &[usize], label: &str)
+where
+    T: ComplexFloat + Send + Sync + 'static,
+    T::Real: Float + Default + Zero + Send + Sync + 'static,
+{
+    let serial_norm = bits(norm(view, axes, Exec::serial()).unwrap().data());
+    let serial_sq = bits(norm_squared(view, axes, Exec::serial()).unwrap().data());
+    let serial_abs = bits(abs_sum(view, axes, Exec::serial()).unwrap().data());
+    for threads in [1usize, 2, 4, 8, 16] {
+        let exec = || Exec::new(pool16(), threads).unwrap();
+        assert_eq!(
+            bits(norm(view, axes, exec()).unwrap().data()),
+            serial_norm,
+            "{label} norm threads={threads}"
+        );
+        assert_eq!(
+            bits(norm_squared(view, axes, exec()).unwrap().data()),
+            serial_sq,
+            "{label} squared threads={threads}"
+        );
+        assert_eq!(
+            bits(abs_sum(view, axes, exec()).unwrap().data()),
+            serial_abs,
+            "{label} abs threads={threads}"
+        );
+    }
+}
+
+#[test]
+fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
+    let dims = [512usize, 512];
+    let data_f64: Vec<f64> = (0..dims[0] * dims[1])
+        .map(|i| 1.0 / (1.0 + (i % 977) as f64) + 0.25)
+        .collect();
+    let data_f32: Vec<f32> = data_f64.iter().map(|&x| x as f32).collect();
+    let data_c64: Vec<Complex64> = (0..dims[0] * dims[1])
+        .map(|i| Complex64::new(data_f64[i], data_f64[(i * 7 + 3) % data_f64.len()]))
+        .collect();
+    let data_c32: Vec<Complex32> = data_c64
+        .iter()
+        .map(|&z| Complex32::new(z.re as f32, z.im as f32))
+        .collect();
+
+    let padded_len = 1 + (512 - 1) + (512 - 1) * 520;
+    let mut padded_f64 = vec![0.0_f64; padded_len];
+    for j in 0..512 {
+        for i in 0..512 {
+            padded_f64[i + j * 520] = data_f64[i + j * 512];
+        }
+    }
+    let mut padded_f32 = vec![0.0_f32; padded_len];
+    for j in 0..512 {
+        for i in 0..512 {
+            padded_f32[i + j * 520] = data_f32[i + j * 512];
+        }
+    }
+    let mut padded_c64 = vec![Complex64::new(0.0, 0.0); padded_len];
+    for j in 0..512 {
+        for i in 0..512 {
+            padded_c64[i + j * 520] = data_c64[i + j * 512];
+        }
+    }
+    let mut padded_c32 = vec![Complex32::new(0.0, 0.0); padded_len];
+    for j in 0..512 {
+        for i in 0..512 {
+            padded_c32[i + j * 520] = data_c32[i + j * 512];
+        }
+    }
+
+    for axes in [vec![0, 1], vec![0], vec![1], vec![]] {
+        let view = StridedView::<f64>::new(&data_f64, &dims, &[1, 512], 0).unwrap();
+        check_thread_counts(&view, &axes, "f64 contiguous");
+        let view = StridedView::<f64>::new(&padded_f64, &dims, &[1, 520], 0).unwrap();
+        check_thread_counts(&view, &axes, "f64 padded");
+
+        let view = StridedView::<f32>::new(&data_f32, &dims, &[1, 512], 0).unwrap();
+        check_thread_counts(&view, &axes, "f32 contiguous");
+        let view = StridedView::<f32>::new(&padded_f32, &dims, &[1, 520], 0).unwrap();
+        check_thread_counts(&view, &axes, "f32 padded");
+
+        let view = StridedView::<Complex64>::new(&data_c64, &dims, &[1, 512], 0).unwrap();
+        check_thread_counts(&view, &axes, "c64 contiguous");
+        let view = StridedView::<Complex64>::new(&padded_c64, &dims, &[1, 520], 0).unwrap();
+        check_thread_counts(&view, &axes, "c64 padded");
+
+        let view = StridedView::<Complex32>::new(&data_c32, &dims, &[1, 512], 0).unwrap();
+        check_thread_counts(&view, &axes, "c32 contiguous");
+        let view = StridedView::<Complex32>::new(&padded_c32, &dims, &[1, 520], 0).unwrap();
+        check_thread_counts(&view, &axes, "c32 padded");
+    }
+}
+
+fn norm_f64(data: &[f64]) -> f64 {
+    let view = StridedView::<f64>::new(data, &[data.len()], &[1], 0).unwrap();
+    norm(&view, &[0], Exec::serial()).unwrap().data()[0]
+}
+
+fn norm_f32(data: &[f32]) -> f32 {
+    let view = StridedView::<f32>::new(data, &[data.len()], &[1], 0).unwrap();
+    norm(&view, &[0], Exec::serial()).unwrap().data()[0]
+}
+
+fn norm_c64(data: &[Complex64]) -> f64 {
+    let view = StridedView::<Complex64>::new(data, &[data.len()], &[1], 0).unwrap();
+    norm(&view, &[0], Exec::serial()).unwrap().data()[0]
+}
+
+fn norm_c32(data: &[Complex32]) -> f32 {
+    let view = StridedView::<Complex32>::new(data, &[data.len()], &[1], 0).unwrap();
+    norm(&view, &[0], Exec::serial()).unwrap().data()[0]
+}
+
+#[test]
+fn norm_scaled_avoids_overflow_and_underflow_across_dtypes() {
+    let assert_f64 = |data: Vec<f64>, expected: f64| {
+        let got = norm_f64(&data);
+        assert!(
+            got.is_finite() && (got - expected).abs() <= 1e-14 * expected,
+            "f64: got {got:e}, expected {expected:e}"
+        );
+    };
+    assert_f64(vec![1e200], 1e200);
+    assert_f64(vec![1e200, 1e200], std::f64::consts::SQRT_2 * 1e200);
+    assert_f64(vec![1e-200], 1e-200);
+    assert_f64(vec![1e-200, 1e-200], std::f64::consts::SQRT_2 * 1e-200);
+    assert_f64(vec![1e308, 1e308], std::f64::consts::SQRT_2 * 1e308);
+    assert_f64(vec![5e-324, 5e-324], std::f64::consts::SQRT_2 * 5e-324);
+    assert_f64(vec![3e146, 4e146], 5e146);
+    assert_f64(vec![1e140, 1e-200], 1e140);
+    assert_f64(vec![3e-155, 4e-155], 5e-155);
+    assert_f64(vec![3e-154, 4e-154], 5e-154);
+
+    let storage = [0.0_f64, 3e200, 0.0, 4e200];
+    let view = StridedView::<f64>::new(&storage, &[2], &[2], 1).unwrap();
+    let got = norm(&view, &[0], Exec::serial()).unwrap().data()[0];
+    assert!((got - 5e200).abs() <= 1e-14 * 5e200);
+
+    for (data, expected) in [
+        (vec![1e30_f32], 1e30_f32),
+        (
+            vec![1e30_f32, 1e30_f32],
+            std::f32::consts::SQRT_2 * 1e30_f32,
+        ),
+        (vec![1e-30_f32], 1e-30_f32),
+        (
+            vec![1e-30_f32, 1e-30_f32],
+            std::f32::consts::SQRT_2 * 1e-30_f32,
+        ),
+        (vec![1.4e-45_f32], 1.4e-45_f32),
+    ] {
+        let got = norm_f32(&data);
+        assert!(
+            got.is_finite() && (got - expected).abs() <= 1e-6 * expected,
+            "f32: got {got:e}, expected {expected:e}"
+        );
+    }
+
+    let c64_big = [Complex64::new(1e200, 1e200)];
+    let got = norm_c64(&c64_big);
+    assert!((got - std::f64::consts::SQRT_2 * 1e200).abs() <= 1e-14 * 1e200);
+
+    let c64_small = [Complex64::new(3e-200, 0.0), Complex64::new(0.0, 4e-200)];
+    let got = norm_c64(&c64_small);
+    assert!((got - 5e-200).abs() <= 1e-14 * 5e-200);
+
+    let c64_storage = [
+        Complex64::new(0.0, 0.0),
+        Complex64::new(3e-200, 4e-200),
+        Complex64::new(0.0, 0.0),
+    ];
+    let view = StridedView::<Complex64>::new(&c64_storage, &[1], &[1], 1).unwrap();
+    let got = norm(&view, &[0], Exec::serial()).unwrap().data()[0];
+    assert!((got - 5e-200).abs() <= 1e-14 * 5e-200);
+
+    let c32_big = [Complex32::new(1e30, 1e30)];
+    let got = norm_c32(&c32_big);
+    assert!((got - std::f32::consts::SQRT_2 * 1e30).abs() <= 1e-6 * 1e30);
+
+    let c32_storage = [
+        Complex32::new(0.0, 0.0),
+        Complex32::new(3e-30, 4e-30),
+        Complex32::new(0.0, 0.0),
+    ];
+    let view = StridedView::<Complex32>::new(&c32_storage, &[1], &[1], 1).unwrap();
+    let got = norm(&view, &[0], Exec::serial()).unwrap().data()[0];
+    assert!((got - 5e-30_f32).abs() <= 1e-6 * 5e-30_f32);
+}
+
+#[test]
+fn norm_handles_rank0_empty_and_special_values() {
+    let scalar = StridedView::<f64>::new(&[-3.5], &[], &[], 0).unwrap();
+    assert_eq!(norm(&scalar, &[], Exec::serial()).unwrap().data(), &[3.5]);
+
+    let empty_f32: [f32; 0] = [];
+    let view = StridedView::<f32>::new(&empty_f32, &[0], &[1], 0).unwrap();
+    assert_eq!(norm(&view, &[0], Exec::serial()).unwrap().data(), &[0.0]);
+    let empty_c64: [Complex64; 0] = [];
+    let view = StridedView::<Complex64>::new(&empty_c64, &[0, 2], &[2, 1], 0).unwrap();
+    assert_eq!(norm(&view, &[0, 1], Exec::serial()).unwrap().data(), &[0.0]);
+
+    let got = norm_f64(&[1.5e308, 1.5e308]);
+    assert!(got.is_infinite() && got.is_sign_positive());
+
+    for data in [
+        vec![1.0_f64, f64::INFINITY],
+        vec![1e200_f64, f64::INFINITY],
+        vec![f64::NEG_INFINITY, 3.0],
+    ] {
+        let got = norm_f64(&data);
+        assert!(got.is_infinite() && got.is_sign_positive());
+    }
+    let c64_inf = [Complex64::new(f64::NEG_INFINITY, 1.0)];
+    let got = norm_c64(&c64_inf);
+    assert!(got.is_infinite() && got.is_sign_positive());
+
+    for data in [vec![1e200_f64, f64::NAN], vec![f64::INFINITY, f64::NAN]] {
+        assert!(norm_f64(&data).is_nan());
+    }
+    let c64_nan = [Complex64::new(1e200, f64::NAN)];
+    assert!(norm_c64(&c64_nan).is_nan());
+    assert!(norm_f32(&[f32::INFINITY, f32::NAN]).is_nan());
+
+    // Squared norm and absolute sum follow the same non-finite propagation.
+    let view = StridedView::<f64>::new(&[f64::INFINITY, f64::NAN], &[2], &[1], 0).unwrap();
+    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    let view = StridedView::<f64>::new(&[f64::INFINITY, 1.0], &[2], &[1], 0).unwrap();
+    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+}
+
+#[test]
+fn f32_and_c32_norm_reductions_accumulate_in_f64() {
+    let f32_view = StridedView::<f32>::new(&[4096.0, 1.0, 1.0, 1.0, 1.0], &[5], &[1], 0).unwrap();
+    assert_eq!(
+        norm_squared(&f32_view, &[0], Exec::serial())
+            .unwrap()
+            .data(),
+        &[16_777_220.0_f32]
+    );
+
+    let c32_data = [
+        Complex32::new(4096.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+    ];
+    let c32_view = StridedView::<Complex32>::new(&c32_data, &[5], &[1], 0).unwrap();
+    assert_eq!(
+        norm_squared(&c32_view, &[0], Exec::serial())
+            .unwrap()
+            .data(),
+        &[16_777_220.0_f32]
+    );
+
+    let f32_view =
+        StridedView::<f32>::new(&[16_777_216.0, 1.0, 1.0, 1.0, 1.0], &[5], &[1], 0).unwrap();
+    assert_eq!(
+        abs_sum(&f32_view, &[0], Exec::serial()).unwrap().data(),
+        &[16_777_220.0_f32]
+    );
+    let c32_data = [
+        Complex32::new(16_777_216.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+        Complex32::new(1.0, 0.0),
+    ];
+    let c32_view = StridedView::<Complex32>::new(&c32_data, &[5], &[1], 0).unwrap();
+    assert_eq!(
+        abs_sum(&c32_view, &[0], Exec::serial()).unwrap().data(),
+        &[16_777_220.0_f32]
+    );
+
+    let f32_view = StridedView::<f32>::new(&[1e20, 1e20], &[2], &[1], 0).unwrap();
+    let got = norm(&f32_view, &[0], Exec::serial()).unwrap().data()[0];
+    let expected = std::f32::consts::SQRT_2 * 1e20;
+    assert!((got - expected).abs() <= 1e-6 * expected, "{got:e}");
+}
+
+#[test]
+fn norm_into_validates_shapes_axes_and_empty_axes() {
+    let src =
+        StridedArray::<f64>::from_parts(vec![1.0, -2.0, 3.0, -4.0, 5.0, -6.0], &[2, 3], &[1, 2], 0)
+            .unwrap();
+    let mut dest = StridedArray::<f64>::col_major(&[2]);
+    abs_sum_into(&mut dest.view_mut(), &src.view(), &[1], Exec::serial()).unwrap();
+    assert_eq!(dest.data(), &[9.0, 12.0]);
+
+    let mut full = StridedArray::<f64>::col_major(&[]);
+    norm_into(&mut full.view_mut(), &src.view(), &[0, 1], Exec::serial()).unwrap();
+    assert_eq!(
+        full.data()[0],
+        (1.0f64 + 4.0 + 9.0 + 16.0 + 25.0 + 36.0).sqrt()
+    );
+
+    let mut elementwise = StridedArray::<f64>::col_major(&[2, 3]);
+    norm_squared_into(
+        &mut elementwise.view_mut(),
+        &src.view(),
+        &[],
+        Exec::serial(),
+    )
+    .unwrap();
+    assert_eq!(elementwise.data(), &[1.0, 4.0, 9.0, 16.0, 25.0, 36.0]);
+
+    // A zero-length reduced axis is the empty sum, zero everywhere.
+    let empty = StridedArray::<f64>::from_parts(vec![], &[0, 2], &[2, 1], 0).unwrap();
+    let mut zeros = StridedArray::<f64>::col_major(&[2]);
+    norm_into(&mut zeros.view_mut(), &empty.view(), &[0], Exec::serial()).unwrap();
+    assert_eq!(zeros.data(), &[0.0, 0.0]);
+
+    // Wrong destination shape.
+    let mut wrong = StridedArray::<f64>::col_major(&[3]);
+    assert!(matches!(
+        abs_sum_into(&mut wrong.view_mut(), &src.view(), &[1], Exec::serial()),
+        Err(StridedError::ShapeMismatch(..))
+    ));
+
+    // Duplicate and out-of-range axes.
+    assert!(matches!(
+        abs_sum(&src.view(), &[0, 0], Exec::serial()),
+        Err(StridedError::InvalidAxis { .. })
+    ));
+    assert!(matches!(
+        abs_sum(&src.view(), &[2], Exec::serial()),
+        Err(StridedError::InvalidAxis { .. })
+    ));
+
+    // Non-injective destination.
+    let mut overlapping = StridedArray::<f64>::from_parts(vec![0.0; 3], &[3], &[0], 0).unwrap();
+    assert!(matches!(
+        abs_sum_into(
+            &mut overlapping.view_mut(),
+            &src.view(),
+            &[0],
+            Exec::serial()
+        ),
+        Err(StridedError::NonInjectiveOutputLayout)
+    ));
+}
+
+#[test]
+fn norm_reductions_use_configured_budget_and_stay_serial_for_small_work() {
+    let dims = [32usize, 32];
+    let data: Vec<f64> = (0..dims[0] * dims[1]).map(|i| i as f64 + 1.0).collect();
+    let view = StridedView::<f64>::new(&data, &dims, &[1, 32], 0).unwrap();
+    for budget in [Budget::Serial, Budget::Pooled(2), Budget::Pooled(4)] {
+        let got = norm_squared(&view, &[0], budget.exec()).unwrap();
+        let serial = norm_squared(&view, &[0], Exec::serial()).unwrap();
+        assert_eq!(got.data(), serial.data());
+    }
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn large_norm_reductions_install_on_the_target_pool() {
+    let dims = [512usize, 512];
+    let data: Vec<f64> = (0..dims[0] * dims[1])
+        .map(|i| 1.0 / (1.0 + (i % 977) as f64) + 0.25)
+        .collect();
+    let view = StridedView::<f64>::new(&data, &dims, &[1, 512], 0).unwrap();
+
+    for (label, axes) in [
+        ("full norm", vec![0, 1]),
+        ("partial squared", vec![0]),
+        ("partial abs", vec![1]),
+    ] {
+        let exec = Exec::new(pool16(), 16).unwrap();
+        let root = exec.ledger_root().unwrap();
+        match label {
+            "full norm" => {
+                norm(&view, &axes, exec).unwrap();
+            }
+            "partial squared" => {
+                norm_squared(&view, &axes, exec).unwrap();
+            }
+            _ => {
+                abs_sum(&view, &axes, exec).unwrap();
+            }
+        }
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "{label} did not fan out onto the target pool"
+        );
+    }
+}
