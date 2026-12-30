@@ -174,9 +174,9 @@ pub(crate) fn row_sum<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> T) -> T 
 /// [`lane_sum`] of the terms `f(keep, a[j], b[j])`, `j in 0..a.len()`, in the same order. It
 /// walks the slices in fixed chunks of eight, so the lane loop has no bounds check and
 /// vectorizes, and it indexes the lanes by constants only (the tail too), so they stay in
-/// registers on a short row. `a` and `b` have equal lengths. The chunked shape follows the lane reductions of
-/// tenferro-rs `crates/tenferro-cpu/src/softmax.rs` (same authors, `d92ff4834`), with this
-/// crate's order.
+/// registers on a short row. `a` and `b` have equal lengths. The chunked shape follows the lane
+/// reductions of tenferro-rs `crates/tenferro-cpu/src/softmax.rs` (same authors, `d92ff4834`),
+/// with this crate's order.
 #[inline(always)]
 fn zip_sum<'m, T: Copy, W: Real>(
     a: &[T],
@@ -283,7 +283,7 @@ fn row_max<'m, T: Real>(x: &[T], keep: impl MaskRun<'m>) -> T {
     m
 }
 
-/// [`row_max`] of whole chunks of `L` lanes (a power of two); `keep` covers exactly `chunks`.
+/// [`row_max`] of whole chunks of `L` lanes; `keep` covers exactly `chunks`.
 #[inline(always)]
 fn chunks_max<'m, T: Real, const L: usize>(chunks: &[[T; L]], keep: impl MaskRun<'m>) -> T {
     let mut acc = [T::NEG_INFINITY; L];
@@ -305,14 +305,9 @@ fn chunks_max<'m, T: Real, const L: usize>(chunks: &[[T; L]], keep: impl MaskRun
             }
         }
     }
-    let mut width = L;
-    while width > 1 {
-        width /= 2;
-        for k in 0..width {
-            acc[k] = ordered_max(acc[k], acc[k + width]);
-        }
-    }
-    acc[0]
+    // One lane after the other: a pairwise tree here makes LLVM group the lanes in twos and carry
+    // that width back into the loop above (128-bit vectors inside the AVX-512 dispatch).
+    acc.iter().fold(T::NEG_INFINITY, |m, &v| ordered_max(m, v))
 }
 
 /// `out[j] = x'[j] - m`, `x'` the masked run.
