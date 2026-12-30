@@ -50,18 +50,20 @@
 //!
 //! - A row's reduction order depends on the shape only. Forward row sums accumulate in `f64`
 //!   for `f32` and `f64` alike: contiguous rows in eight fixed lane accumulators per chunk; a
-//!   **long** row (more than [`ROW_CHUNK_BYTES`] of data) chunk by chunk, each chunk in eight
-//!   lanes, the chunk partials added in ascending order, and its passes re-read `x` (exact
-//!   multi-pass, no online recurrence); tiled rows per column in source order `j = 0, 1, ...`.
-//!   The VJP sums follow the same order in `f64`.
-//! - **Thread split: rows are split across threads, never a row.** The unit of work is a
-//!   group of whole rows (contiguous) or an `(outer slab, column block)` pair (tiled). The
-//!   entry decides the task count on the calling thread from the shape, the scratch and
-//!   `exec` (`tree_width`), and fans out once through `exec`; a task runs its units serially
-//!   and never fans out again (no nested parallelism). A single long row therefore runs on
-//!   one thread. The budget changes how many units run at once, never what a unit sums, so
-//!   results are bitwise identical at every thread count, and the reductions do not depend
-//!   on the SIMD level either.
+//!   **long** row (more than [`ROW_CHUNK_BYTES`] of data, i.e., `axis_len > chunk_elems::<T>()`)
+//!   is reduced chunk by chunk of [`ROW_CHUNK_BYTES`], each chunk in eight lanes (contiguous) or
+//!   source order per column (tiled), the chunk partials merged in ascending order, and its
+//!   passes re-read `x` (exact multi-pass, no online recurrence). Short tiled rows sum per
+//!   column in source order `j = 0, 1, ...`. The VJP sums follow the same order in `f64`.
+//! - **Thread split.** Short rows are split across threads as groups of whole rows (contiguous)
+//!   or `(outer slab, column block)` pairs (tiled). Long rows split whole units across threads
+//!   when there are at least as many units as workers; when fewer units than workers exist
+//!   (including a single long row or a narrow-`inner` tiled long row), `(unit, chunk)` pairs
+//!   fan out across threads at the fixed [`ROW_CHUNK_BYTES`] chunk boundaries and the partials
+//!   are merged in ascending chunk order. The entry decides the task count on the calling thread
+//!   from the shape, the scratch and `exec`, and never nests parallelism. The budget changes how
+//!   many units or chunks run at once, never what each chunk sums or the ascending merge order,
+//!   so results are bitwise identical at every thread count and every SIMD level.
 //! - **SIMD level.** The `SoftmaxRow` loops of a task (`f32` and `f64`) run inside one `pulp`
 //!   dispatch, so a baseline build uses AVX2 or AVX-512 where the host has them. The level
 //!   changes the speed only: the loops are auto-vectorized, which keeps the order of every
@@ -385,6 +387,83 @@ pub(crate) fn run_units<F: Fn(usize, usize, usize) + Sync>(
         }
     });
     Ok(())
+}
+
+/// Width of a multi-pass flat entry (`sections` flat `for_ranges` passes) whose serial work
+/// takes `estimate`.
+pub(crate) fn split_width(exec: &Exec<'_>, estimate: core::time::Duration, sections: u32) -> usize {
+    if exec.is_serial() {
+        return 1;
+    }
+    exec.width_for(estimate, sections).get()
+}
+
+/// Run `units` work units across at most `width` tasks in one flat section (`Exec::for_ranges`),
+/// optionally inside one runtime SIMD dispatch per task. `body(task, first_unit, end_unit)` is
+/// called once per task `task in 0..tasks` (`tasks <= width`).
+pub(crate) fn run_flat_units<F: Fn(usize, usize, usize) + Sync>(
+    units: usize,
+    width: usize,
+    exec: Exec<'_>,
+    dispatch: bool,
+    body: F,
+) {
+    if units == 0 {
+        return;
+    }
+    let width = width.min(units).max(1);
+    let per = units.div_ceil(width);
+    let tasks = units.div_ceil(per);
+    let limit = NonZeroUsize::new(width).unwrap_or(NonZeroUsize::MIN);
+    exec.limit(limit)
+        .for_ranges(tasks, NonZeroUsize::MIN, |range| {
+            for task in range {
+                let first = task * per;
+                let end = (first + per).min(units);
+                if dispatch {
+                    pulp::Arch::new().dispatch(RowTask {
+                        body: &body,
+                        task,
+                        first,
+                        end,
+                    });
+                } else {
+                    body(task, first, end);
+                }
+            }
+        });
+}
+
+/// `len` uninitialized `T::Wide` slots inside `region` (`region.len() >= wide_len::<T>(len)`).
+#[inline(always)]
+pub(crate) fn wide_slots<T: crate::real::Real>(
+    region: &mut [MaybeUninit<T>],
+    len: usize,
+) -> &mut [MaybeUninit<T::Wide>] {
+    if len == 0 {
+        return &mut [];
+    }
+    let align = core::mem::align_of::<T::Wide>();
+    let skip = (region.as_ptr() as usize).wrapping_neg() % align / core::mem::size_of::<T>();
+    let region = &mut region[skip..];
+    assert!(region.len() * core::mem::size_of::<T>() >= len * core::mem::size_of::<T::Wide>());
+    // SAFETY: the start is aligned for `T::Wide`, the length was just checked, and
+    // `MaybeUninit` imposes no validity requirement; the borrow of `region` is carried over.
+    unsafe {
+        core::slice::from_raw_parts_mut(region.as_mut_ptr().cast::<MaybeUninit<T::Wide>>(), len)
+    }
+}
+
+/// `len` zeroed `T::Wide` values inside `region` (`region.len() >= wide_len::<T>(len)`).
+#[inline(always)]
+pub(crate) fn wide_zeros<T: crate::real::Real>(
+    region: &mut [MaybeUninit<T>],
+    len: usize,
+) -> &mut [T::Wide] {
+    fill(
+        wide_slots::<T>(region, len),
+        <T::Wide as crate::real::Real>::ZERO,
+    )
 }
 
 /// One task of [`run_units`] at the dispatched SIMD level.

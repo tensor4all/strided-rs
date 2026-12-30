@@ -555,6 +555,175 @@ fn thread_invariance_f64() {
     thread_invariance::<f64>();
 }
 
+/// Bitwise (exact `to_bits()`) thread-count invariance across 1, 2, 4 and 8 threads for single
+/// long contiguous rows, few long contiguous rows, and narrow-inner tiled long rows, for both
+/// LayerNorm and RMSNorm forward and input VJP.
+fn long_row_bitwise_thread_invariance<T: F>() {
+    let c = chunk_elems::<T>();
+    let pool = zero_cost_pool(8);
+    let shapes = [
+        shape(1, c * 2 + 13, 1),
+        shape(1, c + 7, 3),
+        shape(4, c * 2 + 11, 1),
+    ];
+    for s in shapes {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, (n as u64) ^ 0x2468, 2.5));
+        let dy = conv::<T>(&rand(n, (n as u64) ^ 0x1357, 1.0));
+        let w = conv::<T>(&rand(s.axis_len, 17, 1.2));
+        let b = conv::<T>(&rand(s.axis_len, 18, 0.8));
+        let eps = T::f(1e-5);
+        for spec in [LN, RMS] {
+            for (wo, bo) in [(None, None), (Some(&w[..]), Some(&b[..]))] {
+                let f1 = fwd(spec, s, eps, &x, wo, bo, Exec::serial(), 1);
+                let dx1 = vjp_in(spec, s, &x, &f1, wo, &dy, Exec::serial(), 1);
+                for nt in [2usize, 4, 8] {
+                    let mut exec = Exec::new(&pool, nt).unwrap();
+                    let root = exec.ledger_root().unwrap();
+                    let fn_ = fwd(spec, s, eps, &x, wo, bo, exec.reborrow(), nt);
+                    let tag = format!("{s:?} {spec:?} affine={} nt={nt}", wo.is_some());
+                    let after_fwd = threadteam::ledger::installs(root);
+                    assert!(after_fwd > 0, "norm fwd {tag} must fan out");
+                    assert_bits_eq(&fn_.y, &f1.y, &format!("fwd y {tag}"));
+                    assert_bits_eq(&fn_.inv, &f1.inv, &format!("fwd inv {tag}"));
+                    if spec.center {
+                        assert_bits_eq(&fn_.mean, &f1.mean, &format!("fwd mean {tag}"));
+                    }
+                    let dxn = vjp_in(spec, s, &x, &f1, wo, &dy, exec, nt);
+                    assert!(
+                        threadteam::ledger::installs(root) > after_fwd,
+                        "norm vjp_in {tag} must fan out"
+                    );
+                    assert_bits_eq(&dxn, &dx1, &format!("vjp_in {tag}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn long_row_bitwise_thread_invariance_f32() {
+    long_row_bitwise_thread_invariance::<f32>();
+}
+
+#[test]
+fn long_row_bitwise_thread_invariance_f64() {
+    long_row_bitwise_thread_invariance::<f64>();
+}
+
+/// Confirm that a single long row and a narrow-inner tiled long row actually fan out across
+/// threads in `norm_row_forward` and `norm_row_vjp_input`, with bit-identical results.
+#[test]
+fn single_long_row_fans_out_and_matches_serial_bits() {
+    let pool = zero_cost_pool(4);
+    for s in [shape(1, 262_144, 1), shape(4, 65_536, 1)] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = rand(n, 52, 2.0);
+        let dy = rand(n, 53, 1.0);
+        for spec in [LN, RMS] {
+            let f1 = fwd(spec, s, 1e-5, &x, None, None, Exec::serial(), 1);
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let f4 = fwd(spec, s, 1e-5, &x, None, None, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "norm fwd {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&f4.y, &f1.y, &format!("fanout norm fwd y {s:?} {spec:?}"));
+            assert_bits_eq(
+                &f4.inv,
+                &f1.inv,
+                &format!("fanout norm fwd inv {s:?} {spec:?}"),
+            );
+            if spec.center {
+                assert_bits_eq(
+                    &f4.mean,
+                    &f1.mean,
+                    &format!("fanout norm fwd mean {s:?} {spec:?}"),
+                );
+            }
+
+            let dx1 = vjp_in(spec, s, &x, &f1, None, &dy, Exec::serial(), 1);
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let dx4 = vjp_in(spec, s, &x, &f1, None, &dy, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "norm vjp_in {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&dx4, &dx1, &format!("fanout norm vjp_in {s:?} {spec:?}"));
+        }
+    }
+}
+
+/// A 1-thread pool (`width == 1`) stays on the whole-unit long-row path (zero pool installs)
+/// and produces bit-identical results to `Exec::serial()` and a 4-thread split across all four
+/// `(weight, bias)` combinations, for both `f32` and `f64`, LayerNorm and RMSNorm, contiguous
+/// and tiled long rows.
+fn long_row_width1_stays_whole_unit_and_matches_bits<T: F>() {
+    let c = chunk_elems::<T>();
+    let pool1 = zero_cost_pool(1);
+    let pool4 = zero_cost_pool(4);
+    let shapes = [shape(1, c * 2 + 13, 1), shape(4, c * 2 + 11, 1)];
+    for s in shapes {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, (n as u64) ^ 0x7711, 2.5));
+        let dy = conv::<T>(&rand(n, (n as u64) ^ 0x8822, 1.0));
+        let w = conv::<T>(&rand(s.axis_len, 27, 1.2));
+        let b = conv::<T>(&rand(s.axis_len, 28, 0.8));
+        let eps = T::f(1e-5);
+        for spec in [LN, RMS] {
+            for (wo, bo) in [
+                (None, None),
+                (Some(&w[..]), None),
+                (None, Some(&b[..])),
+                (Some(&w[..]), Some(&b[..])),
+            ] {
+                let f_ser = fwd(spec, s, eps, &x, wo, bo, Exec::serial(), 1);
+                let dx_ser = vjp_in(spec, s, &x, &f_ser, wo, &dy, Exec::serial(), 1);
+
+                let mut e1 = Exec::new(&pool1, 1).unwrap();
+                let root1 = e1.ledger_root().unwrap();
+                // Even with oversized scratch, width == 1 must not enter split flat passes.
+                let f1 = fwd(spec, s, eps, &x, wo, bo, e1.reborrow(), 4);
+                let dx1 = vjp_in(spec, s, &x, &f_ser, wo, &dy, e1, 4);
+                assert_eq!(
+                    threadteam::ledger::installs(root1),
+                    0,
+                    "width==1 must not fan out for {s:?} {spec:?}"
+                );
+                let tag = format!("{s:?} {spec:?} w={} b={}", wo.is_some(), bo.is_some());
+                assert_bits_eq(&f1.y, &f_ser.y, &format!("w1 fwd y {tag}"));
+                assert_bits_eq(&f1.inv, &f_ser.inv, &format!("w1 fwd inv {tag}"));
+                if spec.center {
+                    assert_bits_eq(&f1.mean, &f_ser.mean, &format!("w1 fwd mean {tag}"));
+                }
+                assert_bits_eq(&dx1, &dx_ser, &format!("w1 vjp {tag}"));
+
+                let mut e4 = Exec::new(&pool4, 4).unwrap();
+                let f4 = fwd(spec, s, eps, &x, wo, bo, e4.reborrow(), 4);
+                let dx4 = vjp_in(spec, s, &x, &f_ser, wo, &dy, e4, 4);
+                assert_bits_eq(&f4.y, &f_ser.y, &format!("w4 fwd y {tag}"));
+                assert_bits_eq(&f4.inv, &f_ser.inv, &format!("w4 fwd inv {tag}"));
+                if spec.center {
+                    assert_bits_eq(&f4.mean, &f_ser.mean, &format!("w4 fwd mean {tag}"));
+                }
+                assert_bits_eq(&dx4, &dx_ser, &format!("w4 vjp {tag}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn long_row_width1_stays_whole_unit_and_matches_bits_f32() {
+    long_row_width1_stays_whole_unit_and_matches_bits::<f32>();
+}
+
+#[test]
+fn long_row_width1_stays_whole_unit_and_matches_bits_f64() {
+    long_row_width1_stays_whole_unit_and_matches_bits::<f64>();
+}
+
 // -------------------------------------------------------------------------- errors
 
 #[test]
