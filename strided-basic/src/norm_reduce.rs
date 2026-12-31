@@ -1152,7 +1152,7 @@ where
     );
 
     let work = dest_total.saturating_mul(reduce_total);
-    let exec = for_len_tree(exec, KernelClass::Reduce, work)
+    let exec = for_len(exec, KernelClass::Reduce, work)
         .limit(NonZeroUsize::new(dest_total).unwrap_or(NonZeroUsize::MIN));
     let src_send = SendPtr(src.ptr() as *mut T);
     let dest_send = SendPtr(dest.as_mut_ptr());

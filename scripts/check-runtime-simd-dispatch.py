@@ -126,6 +126,8 @@ CHECKS = [
     ("strided_multilinear::simd::RowF32<", "vmulps"),
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
     ("strided_basic::reduce_view::SweepBlock<f64", "vcmpunordpd"),
+    ("strided_basic::norm_reduce::FoldSlice", "vaddpd"),
+    ("strided_basic::norm_reduce::SweepRun", "vaddpd"),
     (
         "strided_basic::erased::reduce_kernel::LanesContiguous<f64, strided_basic::erased::reduce_kernel::MaxKernel>",
         "vcmpunordpd",

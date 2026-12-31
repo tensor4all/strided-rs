@@ -321,6 +321,15 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
         let view = StridedView::<Complex32>::new(&padded_c32, &dims, &[1, 520], 0).unwrap();
         check_thread_counts(&view, &axes, "c32 padded");
     }
+
+    // More outputs than SWEEP_BLOCK (2048): the sweep path crosses block
+    // boundaries and the per-thread output ranges differ from 512x512.
+    let wide_dims = [5000usize, 64];
+    let wide_data: Vec<f64> = (0..wide_dims[0] * wide_dims[1])
+        .map(|i| 1.0 / (1.0 + (i % 977) as f64) + 0.25)
+        .collect();
+    let wide = StridedView::<f64>::new(&wide_data, &wide_dims, &[1, 5000], 0).unwrap();
+    check_thread_counts(&wide, &[1], "f64 wide sweep");
 }
 
 fn norm_f64(data: &[f64]) -> f64 {
