@@ -98,7 +98,11 @@ The short contiguous block kernel batches four outputs, so the first gate
 (`kept[0].extent >= 2`) took the block path for 2- and 3-wide leading kept
 extents where it never batched, and for extents with leftover outputs where the
 scalar tail lost time. The gate now requires `A::BLOCK_PATH`,
-`kept[0].extent >= 8`, and `kept[0].extent.is_multiple_of(4)`. Each accumulator
+`kept[0].extent >= 8`, and
+`kept[0].extent.is_multiple_of(4) || kept[0].extent >= 32`. The multiple-of-four
+rule holds only for small extents (9..31), where a leftover scalar tail is a
+large fraction of the work; large extents use the block path regardless of
+whether they are a multiple of four. Each accumulator
 advertises `NormAcc::BLOCK_PATH`: `SquaredAcc` and `SqrtSquaredAcc` disable it
 for 32-bit complex scalars (`Complex32` `squared_norm_into` and `norm`), while
 `AbsAcc` keeps it for `Complex32` `abs_sum`. The sweep test is checked before
@@ -135,10 +139,38 @@ median noted where it differed), new / `57da104e`, column-major axis 0:
 | `abs_sum` c32 | 16x4000 | 0.51 |
 
 The tiny leading-extent shapes `squared_norm_into` f64 16x8..16x12 (128-192
-elements) measure 1.02-1.04x, where fixed overhead dominates; 9, 10 and 11 skip
-the block path and 8 and 12 pass the multiple-of-four gate. On all-tiny data
+elements) measure 1.02-1.04x, where fixed overhead dominates; small extents
+9, 10, 11, 13..31 skip the block path, while 8 and 12 and every extent >= 32
+pass the gate. On all-tiny data
 (about `1e-200`) `norm` f64 is 1.37x slower than `57da104e` because
 `BlueAcc::block_run` sums the fast moderate-range path first and then folds
 each output a second time when the range check fails; this is left as a known
 trade-off for the moderate-range fast path. The evo2 rows will be re-measured
 at this head.
+
+
+## Sweep path and the evo2 row-major target cells
+
+The evo2 probe harness constructs every input with `StridedArray::row_major`
+and names cells by those row-major dimensions. Its `16x4000 axis0` cell reduces
+the outer length-16 axis with stride 4000 and contiguous kept output columns, so
+it takes the `sweep` path, not `short_block`; the gate change did not switch it
+off. The `short_block` layout is the opposite orientation: column-major
+`16x4000 axis0`, which is row-major `4000x16 axis1` (contiguous length-16
+reduced runs), and that cell was already repaired at `233d780`.
+
+The sweep path had two avoidable costs on many-output short reductions:
+`reduce_into` initialized the whole accumulator block to the identity before
+sweeping, and `BlueAcc` evaluated its three-bucket range branch per element.
+`sweep_run_init` now initializes each accumulator from the first reduced rows
+without a separate identity pass, and `BlueAcc::sweep_run_init` has a
+moderate-range fast path that accumulates squares directly into `smed` and
+recomputes only the outputs that contain a value outside `[TSML, TBIG]` or
+nonzero below `TSML` through `add_value`, preserving the fixed element order and
+thread independence. A crate unit test asserts the selected path for the target
+layouts, the gate boundaries, the small-extent exclusions, the complex32
+block-path exclusions, and the row-major `16x4000 axis0` sweep cells.
+The committed `Complex64` short-block thread-count case now keeps even outputs
+in the moderate range so the fast path is covered alongside the mixed-magnitude
+fallback, and `short_block_norm_handles_extreme_and_zero_values` uses
+`cols = 8` so it still reaches the block path.

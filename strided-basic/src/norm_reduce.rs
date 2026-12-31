@@ -34,6 +34,28 @@ const FULL_REDUCE_LEAF: usize = 65536;
 /// Outputs accumulated together by the outer-axis sweep of partial reductions.
 const SWEEP_BLOCK: usize = 2048;
 
+/// Reduction path selected for a partial reduction layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReductionPath {
+    Sweep,
+    ShortBlock,
+    Outputs,
+}
+
+#[cfg(test)]
+thread_local! {
+    static LAST_PATH: core::cell::Cell<Option<ReductionPath>> =
+        const { core::cell::Cell::new(None) };
+}
+
+#[inline]
+fn record_path(path: ReductionPath) {
+    #[cfg(test)]
+    LAST_PATH.with(|slot| slot.set(Some(path)));
+    #[cfg(not(test))]
+    let _ = path;
+}
+
 /// Conversion of a real component to the `f64` accumulator.
 #[inline(always)]
 fn to_f64<R: Float>(value: R) -> f64 {
@@ -75,6 +97,18 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
         stride: isize,
         len: usize,
         accs: &mut [Self],
+    );
+    /// Sweeps a block of adjacent outputs, initializing each accumulator from
+    /// the reduced elements instead of adding to an existing identity.
+    ///
+    /// # Safety
+    /// `ptr.offset(k * stride + i)` must be readable for `k < len` and every
+    /// `i < accs.len()`.
+    unsafe fn sweep_run_init<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [core::mem::MaybeUninit<Self>],
     );
     /// Folds a block of outputs whose reduced runs are contiguous and whose
     /// starts are `out_stride` elements apart, updating each output in the
@@ -141,6 +175,108 @@ macro_rules! sweep_run_body {
             k += 1;
             if k < len {
                 row = row.wrapping_offset(stride);
+            }
+        }
+    }};
+}
+
+/// Shared body of [`NormAcc::sweep_run_init`].
+macro_rules! sweep_run_init_body {
+    ($ptr:expr, $stride:expr, $len:expr, $accs:expr) => {{
+        let ptr = $ptr;
+        let stride = $stride;
+        let len = $len;
+        let accs = $accs;
+        let width = accs.len();
+        if len == 0 {
+            for slot in accs.iter_mut() {
+                slot.write(<Self as NormAcc<T>>::identity());
+            }
+        } else {
+            let mut row = ptr;
+            let mut k;
+            if len >= 4 {
+                let r0 = row;
+                let r1 = r0.wrapping_offset(stride);
+                let r2 = r1.wrapping_offset(stride);
+                let r3 = r2.wrapping_offset(stride);
+                // SAFETY: the caller proves every row's `width` contiguous
+                // elements are readable, and `len >= 4` covers all four rows.
+                let (v0, v1, v2, v3) = unsafe {
+                    (
+                        core::slice::from_raw_parts(r0, width),
+                        core::slice::from_raw_parts(r1, width),
+                        core::slice::from_raw_parts(r2, width),
+                        core::slice::from_raw_parts(r3, width),
+                    )
+                };
+                for (index, slot) in accs.iter_mut().enumerate() {
+                    let mut acc = <Self as NormAcc<T>>::identity();
+                    acc.add_value(Op::apply(v0[index]));
+                    acc.add_value(Op::apply(v1[index]));
+                    acc.add_value(Op::apply(v2[index]));
+                    acc.add_value(Op::apply(v3[index]));
+                    slot.write(acc);
+                }
+                k = 4;
+                if k < len {
+                    row = r3.wrapping_offset(stride);
+                }
+            } else {
+                // SAFETY: the caller proves the `width` contiguous elements
+                // from `row` are readable.
+                let values = unsafe { core::slice::from_raw_parts(row, width) };
+                for (slot, &value) in accs.iter_mut().zip(values) {
+                    let mut acc = <Self as NormAcc<T>>::identity();
+                    acc.add_value(Op::apply(value));
+                    slot.write(acc);
+                }
+                k = 1;
+                if k < len {
+                    row = row.wrapping_offset(stride);
+                }
+            }
+            while k + 4 <= len {
+                let r0 = row;
+                let r1 = r0.wrapping_offset(stride);
+                let r2 = r1.wrapping_offset(stride);
+                let r3 = r2.wrapping_offset(stride);
+                // SAFETY: as for the first group above.
+                let (v0, v1, v2, v3) = unsafe {
+                    (
+                        core::slice::from_raw_parts(r0, width),
+                        core::slice::from_raw_parts(r1, width),
+                        core::slice::from_raw_parts(r2, width),
+                        core::slice::from_raw_parts(r3, width),
+                    )
+                };
+                for (index, slot) in accs.iter_mut().enumerate() {
+                    // SAFETY: every slot was initialized in the first group.
+                    let mut acc = unsafe { slot.assume_init() };
+                    acc.add_value(Op::apply(v0[index]));
+                    acc.add_value(Op::apply(v1[index]));
+                    acc.add_value(Op::apply(v2[index]));
+                    acc.add_value(Op::apply(v3[index]));
+                    slot.write(acc);
+                }
+                k += 4;
+                if k < len {
+                    row = r3.wrapping_offset(stride);
+                }
+            }
+            while k < len {
+                // SAFETY: as for the first group above.
+                let values = unsafe { core::slice::from_raw_parts(row, width) };
+                for (slot, &value) in accs.iter_mut().zip(values) {
+                    // SAFETY: every slot was initialized in the first group.
+                    let mut acc = unsafe { slot.assume_init() };
+                    acc.add_value(Op::apply(value));
+                    slot.write(acc);
+                }
+                k += 1;
+                if k < len {
+                    row = row.wrapping_offset(stride);
+                }
             }
         }
     }};
@@ -290,6 +426,20 @@ impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
             }
         }
     }
+    #[inline(always)]
+    fn sweep_term<T: ComplexFloat>(value: T, bad: &mut u8) -> f64 {
+        let re = to_f64(value.re());
+        let ax = re.abs();
+        *bad |= ((ax > Self::TBIG) | ((ax < Self::TSML) & (ax != 0.0))) as u8;
+        let mut term = re * re;
+        if COMPLEX {
+            let im = to_f64(value.im());
+            let ay = im.abs();
+            *bad |= ((ay > Self::TBIG) | ((ay < Self::TSML) & (ay != 0.0))) as u8;
+            term += im * im;
+        }
+        term
+    }
 }
 
 impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
@@ -323,6 +473,85 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
         accs: &mut [Self],
     ) {
         sweep_run_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
+    unsafe fn sweep_run_init<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [core::mem::MaybeUninit<Self>],
+    ) {
+        let width = accs.len();
+        let mut bad = [0u8; SWEEP_BLOCK];
+        for (index, slot) in accs.iter_mut().enumerate() {
+            slot.write(Self {
+                sbig: 0.0,
+                smed: 0.0,
+                ssml: 0.0,
+            });
+            bad[index] = 0;
+        }
+        let mut row = ptr;
+        let mut k = 0usize;
+        while k + 4 <= len {
+            let r0 = row;
+            let r1 = r0.wrapping_offset(stride);
+            let r2 = r1.wrapping_offset(stride);
+            let r3 = r2.wrapping_offset(stride);
+            // SAFETY: the caller proves every row's `width` contiguous
+            // elements are readable, and `k + 4 <= len` covers all four rows.
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    core::slice::from_raw_parts(r0, width),
+                    core::slice::from_raw_parts(r1, width),
+                    core::slice::from_raw_parts(r2, width),
+                    core::slice::from_raw_parts(r3, width),
+                )
+            };
+            for index in 0..width {
+                // SAFETY: every slot was initialized above.
+                let acc = unsafe { accs[index].assume_init_mut() };
+                let mut flag = bad[index];
+                acc.smed += Self::sweep_term(Op::apply(v0[index]), &mut flag);
+                acc.smed += Self::sweep_term(Op::apply(v1[index]), &mut flag);
+                acc.smed += Self::sweep_term(Op::apply(v2[index]), &mut flag);
+                acc.smed += Self::sweep_term(Op::apply(v3[index]), &mut flag);
+                bad[index] = flag;
+            }
+            k += 4;
+            if k < len {
+                row = r3.wrapping_offset(stride);
+            }
+        }
+        while k < len {
+            // SAFETY: the caller proves the `width` contiguous elements from
+            // `row` are readable.
+            let values = unsafe { core::slice::from_raw_parts(row, width) };
+            for (index, &value) in values.iter().enumerate() {
+                // SAFETY: every slot was initialized above.
+                let acc = unsafe { accs[index].assume_init_mut() };
+                let mut flag = bad[index];
+                acc.smed += Self::sweep_term(Op::apply(value), &mut flag);
+                bad[index] = flag;
+            }
+            k += 1;
+            if k < len {
+                row = row.wrapping_offset(stride);
+            }
+        }
+        for index in 0..width {
+            if bad[index] != 0 {
+                let mut acc = <Self as NormAcc<T>>::identity();
+                let mut q = ptr.wrapping_add(index);
+                for _ in 0..len {
+                    // SAFETY: as in the fast path above.
+                    acc.add_value(Op::apply(unsafe { *q }));
+                    q = q.wrapping_offset(stride);
+                }
+                accs[index].write(acc);
+            }
+        }
     }
 
     #[inline(always)]
@@ -498,6 +727,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SquaredAcc<COMPLEX> {
     }
 
     #[inline(always)]
+    unsafe fn sweep_run_init<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [core::mem::MaybeUninit<Self>],
+    ) {
+        sweep_run_init_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
     unsafe fn block_run<Op: ElementOp<T>>(
         ptr: *const T,
         out_stride: isize,
@@ -562,6 +801,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc<COMPLEX
     }
 
     #[inline(always)]
+    unsafe fn sweep_run_init<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [core::mem::MaybeUninit<Self>],
+    ) {
+        sweep_run_init_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
     unsafe fn block_run<Op: ElementOp<T>>(
         ptr: *const T,
         out_stride: isize,
@@ -623,6 +872,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for AbsAcc<COMPLEX> {
         accs: &mut [Self],
     ) {
         sweep_run_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
+    unsafe fn sweep_run_init<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [core::mem::MaybeUninit<Self>],
+    ) {
+        sweep_run_init_body!(ptr, stride, len, accs);
     }
 
     #[inline(always)]
@@ -826,6 +1085,26 @@ where
     A::sweep_run::<Op>(ptr, stride, len, accs);
 }
 
+/// Initializes a block of adjacent outputs from a sweep of reduced runs.
+///
+/// # Safety
+/// `ptr.offset(k * stride + i)` must be readable for `k < len` and every
+/// `i < accs.len()`.
+#[inline(always)]
+unsafe fn push_sweep_run_init<A, T, Op>(
+    ptr: *const T,
+    stride: isize,
+    len: usize,
+    accs: &mut [core::mem::MaybeUninit<A>],
+) where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    // SAFETY: forwarded from the caller.
+    A::sweep_run_init::<Op>(ptr, stride, len, accs);
+}
+
 /// Dispatched sweep body for [`push_sweep_run`].
 ///
 /// Using `pulp::WithSimd` with `#[inline(always)]` inlines the inner output
@@ -894,6 +1173,71 @@ where
     }
     // SAFETY: forwarded caller contract.
     unsafe { push_sweep_run::<A, T, Op>(ptr, stride, len, accs) };
+}
+
+/// Dispatched initializing sweep body for [`push_sweep_run_init`].
+#[cfg(all(feature = "simd", not(target_feature = "avx512f")))]
+struct SweepRunInit<'a, A, T, Op> {
+    ptr: *const T,
+    stride: isize,
+    len: usize,
+    accs: &'a mut [core::mem::MaybeUninit<A>],
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(all(feature = "simd", not(target_feature = "avx512f")))]
+impl<A, T, Op> pulp::WithSimd for SweepRunInit<'_, A, T, Op>
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        // SAFETY: forwarded from `dispatch_sweep_run_init`'s caller.
+        unsafe { push_sweep_run_init::<A, T, Op>(self.ptr, self.stride, self.len, self.accs) }
+    }
+}
+
+/// Runs [`push_sweep_run_init`] under runtime SIMD dispatch when the block work
+/// is large enough to amortize it.
+///
+/// # Safety
+/// Same safety contract as [`push_sweep_run_init`].
+#[inline(always)]
+unsafe fn dispatch_sweep_run_init<A, T, Op>(
+    ptr: *const T,
+    stride: isize,
+    len: usize,
+    accs: &mut [core::mem::MaybeUninit<A>],
+) where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    #[cfg(feature = "simd")]
+    if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
+        #[cfg(target_feature = "avx512f")]
+        {
+            // SAFETY: forwarded caller contract.
+            unsafe { push_sweep_run_init::<A, T, Op>(ptr, stride, len, accs) };
+        }
+        #[cfg(not(target_feature = "avx512f"))]
+        {
+            pulp::Arch::new().dispatch(SweepRunInit {
+                ptr,
+                stride,
+                len,
+                accs,
+                _op: core::marker::PhantomData::<Op>,
+            });
+        }
+        return;
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { push_sweep_run_init::<A, T, Op>(ptr, stride, len, accs) };
 }
 
 /// Deterministic full-reduction tree over fused dims and strides.
@@ -1218,18 +1562,16 @@ fn sweep_outputs_range<A, T, Op>(
             .min(range.end - output)
             .min(SWEEP_BLOCK);
         let mut accs = [const { core::mem::MaybeUninit::<A>::uninit() }; SWEEP_BLOCK];
-        for slot in &mut accs[..len] {
-            slot.write(A::identity());
-        }
-        // SAFETY: the first `len` slots were just initialized and `A` is `Copy`
-        // with no drop glue.
-        let acc_slice: &mut [A] =
-            unsafe { core::slice::from_raw_parts_mut(accs.as_mut_ptr().cast::<A>(), len) };
         if red_dims.is_empty() {
             // SAFETY: the rank-0 reduced plan visits the single source element
             // of each output in the block, contiguous along `kept[0]`.
             unsafe {
-                dispatch_sweep_run::<A, T, Op>(src.as_const().offset(src_off), 1, 1, acc_slice);
+                dispatch_sweep_run_init::<A, T, Op>(
+                    src.as_const().offset(src_off),
+                    1,
+                    1,
+                    &mut accs[..len],
+                );
             }
         } else if red_dims.len() == 1 {
             let stride = red_strides
@@ -1239,14 +1581,21 @@ fn sweep_outputs_range<A, T, Op>(
             // SAFETY: the single fused reduced axis visits the validated source
             // elements of this output block, contiguous along `kept[0]`.
             unsafe {
-                dispatch_sweep_run::<A, T, Op>(
+                dispatch_sweep_run_init::<A, T, Op>(
                     src.as_const().offset(src_off),
                     stride,
                     red_dims[0],
-                    acc_slice,
+                    &mut accs[..len],
                 );
             }
         } else {
+            for slot in &mut accs[..len] {
+                slot.write(A::identity());
+            }
+            // SAFETY: the first `len` slots were just initialized and `A` is
+            // `Copy` with no drop glue.
+            let acc_slice: &mut [A] =
+                unsafe { core::slice::from_raw_parts_mut(accs.as_mut_ptr().cast::<A>(), len) };
             let initial = [src_off];
             // INVARIANT: the callback is infallible; every source offset is
             // within the validated source view.
@@ -1272,6 +1621,10 @@ fn sweep_outputs_range<A, T, Op>(
                 },
             );
         }
+        // SAFETY: every slot in the first `len` entries was initialized above
+        // and `A` is `Copy` with no drop glue.
+        let acc_slice: &[A] =
+            unsafe { core::slice::from_raw_parts(accs.as_ptr().cast::<A>(), len) };
         for (index, acc) in acc_slice.iter().enumerate() {
             // SAFETY: the destination is injective, these are outputs in
             // `range`, and `kept[0]` has unit destination stride.
@@ -1447,6 +1800,39 @@ fn fill_zero_range<R: Float + Zero>(dest: SendPtr<R>, range: Range<usize>, kept:
     }
 }
 
+/// Chooses the partial-reduction path for the fused reduced axes and kept
+/// leading axis.
+fn select_path<A, T>(
+    kept: &[KeptAxis],
+    fused_dims: &[usize],
+    red_lead_stride: isize,
+) -> ReductionPath
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+{
+    let sweep = kept[0].src_stride == 1
+        && kept[0].dest_stride == 1
+        && kept[0].extent >= 2
+        && !fused_dims.is_empty()
+        && red_lead_stride != 1;
+    let short_block = A::BLOCK_PATH
+        && kept[0].dest_stride == 1
+        && kept[0].extent >= 8
+        && (kept[0].extent.is_multiple_of(4) || kept[0].extent >= 32)
+        && fused_dims.len() == 1
+        && red_lead_stride == 1
+        && kept[0].src_stride == fused_dims[0] as isize
+        && fused_dims[0] < 2 * LANES;
+    if sweep {
+        ReductionPath::Sweep
+    } else if short_block {
+        ReductionPath::ShortBlock
+    } else {
+        ReductionPath::Outputs
+    }
+}
+
 /// Shared implementation of the three `_into` norm reductions.
 fn reduce_into<A, T, Op>(
     dest: &mut StridedViewMut<T::Real>,
@@ -1613,79 +1999,64 @@ where
         .first()
         .and_then(|strides| strides.first().copied())
         .unwrap_or(1);
-    let sweep = kept[0].src_stride == 1
-        && kept[0].dest_stride == 1
-        && kept[0].extent >= 2
-        && !fused_dims.is_empty()
-        && red_lead_stride != 1;
-    let short_block = A::BLOCK_PATH
-        && kept[0].dest_stride == 1
-        && kept[0].extent >= 8
-        && kept[0].extent.is_multiple_of(4)
-        && fused_dims.len() == 1
-        && red_lead_stride == 1
-        && kept[0].src_stride == fused_dims[0] as isize
-        && fused_dims[0] < 2 * LANES;
+    let path = select_path::<A, T>(kept_slice, &fused_dims, red_lead_stride);
+    record_path(path);
     if !exec.is_serial() {
-        parallel_for_each(0..dest_total, exec, &|range| {
-            if sweep {
-                sweep_outputs_range::<A, T, Op>(
-                    src_send,
-                    dest_send,
-                    range,
-                    kept_slice,
-                    &fused_dims,
-                    &plan.block,
-                    red_strides_ref,
-                );
-            } else if short_block {
-                block_outputs_range::<A, T, Op>(
-                    src_send,
-                    dest_send,
-                    range,
-                    kept_slice,
-                    fused_dims[0],
-                );
-            } else {
-                reduce_outputs_range::<A, T, Op>(
-                    src_send,
-                    dest_send,
-                    range,
-                    kept_slice,
-                    &fused_dims,
-                    &plan.block,
-                    red_strides_ref,
-                );
-            }
+        parallel_for_each(0..dest_total, exec, &|range| match path {
+            ReductionPath::Sweep => sweep_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                range,
+                kept_slice,
+                &fused_dims,
+                &plan.block,
+                red_strides_ref,
+            ),
+            ReductionPath::ShortBlock => block_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                range,
+                kept_slice,
+                fused_dims[0],
+            ),
+            ReductionPath::Outputs => reduce_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                range,
+                kept_slice,
+                &fused_dims,
+                &plan.block,
+                red_strides_ref,
+            ),
         });
-    } else if sweep {
-        sweep_outputs_range::<A, T, Op>(
-            src_send,
-            dest_send,
-            0..dest_total,
-            kept_slice,
-            &fused_dims,
-            &plan.block,
-            red_strides_ref,
-        );
-    } else if short_block {
-        block_outputs_range::<A, T, Op>(
-            src_send,
-            dest_send,
-            0..dest_total,
-            kept_slice,
-            fused_dims[0],
-        );
     } else {
-        reduce_outputs_range::<A, T, Op>(
-            src_send,
-            dest_send,
-            0..dest_total,
-            kept_slice,
-            &fused_dims,
-            &plan.block,
-            red_strides_ref,
-        );
+        match path {
+            ReductionPath::Sweep => sweep_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                0..dest_total,
+                kept_slice,
+                &fused_dims,
+                &plan.block,
+                red_strides_ref,
+            ),
+            ReductionPath::ShortBlock => block_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                0..dest_total,
+                kept_slice,
+                fused_dims[0],
+            ),
+            ReductionPath::Outputs => reduce_outputs_range::<A, T, Op>(
+                src_send,
+                dest_send,
+                0..dest_total,
+                kept_slice,
+                &fused_dims,
+                &plan.block,
+                red_strides_ref,
+            ),
+        }
     }
     Ok(())
 }
@@ -1932,4 +2303,173 @@ where
     let mut out = StridedArray::<T::Real>::try_col_major(&dims)?;
     abs_sum_into(&mut out.view_mut(), src, axes, exec)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod path_tests {
+    use super::*;
+    use num_complex::Complex32;
+
+    fn span(dims: &[usize], strides: &[isize]) -> usize {
+        dims.iter()
+            .zip(strides)
+            .map(|(&dim, &stride)| (dim - 1) * stride as usize)
+            .sum::<usize>()
+            + 1
+    }
+
+    fn take_path() -> ReductionPath {
+        LAST_PATH
+            .with(|slot| slot.replace(None))
+            .expect("reduction path recorded")
+    }
+
+    fn kept_dims(dims: &[usize], axes: &[usize]) -> Vec<usize> {
+        dims.iter()
+            .enumerate()
+            .filter(|(axis, _)| !axes.contains(axis))
+            .map(|(_, &dim)| dim)
+            .collect()
+    }
+
+    fn norm_path_f64(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![0.0f64; span(dims, strides)];
+        let view = StridedView::<f64>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view {dims:?} {strides:?}: {e:?}"));
+        norm(&view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("norm {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn squared_path_f64(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![0.0f64; span(dims, strides)];
+        let view = StridedView::<f64>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view {dims:?} {strides:?}: {e:?}"));
+        let mut dest = StridedArray::<f64>::col_major(&kept_dims(dims, axes));
+        squared_norm_into(&mut dest.view_mut(), &view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("sq {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn abs_path_f64(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![0.0f64; span(dims, strides)];
+        let view = StridedView::<f64>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view {dims:?} {strides:?}: {e:?}"));
+        abs_sum(&view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("abs {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn norm_path_c32(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![Complex32::new(0.0, 0.0); span(dims, strides)];
+        let view = StridedView::<Complex32>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view c32 {dims:?} {strides:?}: {e:?}"));
+        norm(&view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("norm {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn squared_path_c32(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![Complex32::new(0.0, 0.0); span(dims, strides)];
+        let view = StridedView::<Complex32>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view c32 {dims:?} {strides:?}: {e:?}"));
+        let mut dest = StridedArray::<f32>::col_major(&kept_dims(dims, axes));
+        squared_norm_into(&mut dest.view_mut(), &view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("sq {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn abs_path_c32(dims: &[usize], strides: &[isize], axes: &[usize]) -> ReductionPath {
+        let data = vec![Complex32::new(0.0, 0.0); span(dims, strides)];
+        let view = StridedView::<Complex32>::new(&data, dims, strides, 0)
+            .unwrap_or_else(|e| panic!("view c32 {dims:?} {strides:?}: {e:?}"));
+        abs_sum(&view, axes, Exec::serial())
+            .unwrap_or_else(|e| panic!("abs {dims:?} {strides:?} {axes:?}: {e:?}"));
+        take_path()
+    }
+
+    fn assert_f64_paths(
+        dims: &[usize],
+        strides: &[isize],
+        axes: &[usize],
+        expected: ReductionPath,
+    ) {
+        assert_eq!(
+            norm_path_f64(dims, strides, axes),
+            expected,
+            "norm {dims:?}"
+        );
+        assert_eq!(
+            squared_path_f64(dims, strides, axes),
+            expected,
+            "squared_norm_into {dims:?}"
+        );
+        assert_eq!(
+            abs_path_f64(dims, strides, axes),
+            expected,
+            "abs_sum {dims:?}"
+        );
+    }
+
+    #[test]
+    fn partial_reduction_paths_match_layouts() {
+        use ReductionPath::{Outputs, ShortBlock, Sweep};
+
+        // Column-major 16x4000 axis 0: contiguous 16-element reduced runs.
+        assert_f64_paths(&[16, 4000], &[1, 16], &[0], ShortBlock);
+        // Row-major 4000x16 axis 1 is the same physical layout.
+        assert_f64_paths(&[4000, 16], &[16, 1], &[1], ShortBlock);
+        // Other short contiguous run lengths that reach the block path.
+        assert_f64_paths(&[8, 8000], &[1, 8], &[0], ShortBlock);
+        assert_f64_paths(&[4, 16000], &[1, 4], &[0], ShortBlock);
+        assert_f64_paths(&[31, 2064], &[1, 31], &[0], ShortBlock);
+
+        // Width gate: below 32 the leading kept extent must be a multiple of 4.
+        assert_f64_paths(&[16, 12], &[1, 16], &[0], ShortBlock);
+        assert_f64_paths(&[16, 9], &[1, 16], &[0], Outputs);
+        assert_f64_paths(&[16, 31], &[1, 16], &[0], Outputs);
+        assert_f64_paths(&[16, 33], &[1, 16], &[0], ShortBlock);
+
+        // Small leading kept extents stay off the block path.
+        assert_f64_paths(&[16, 2, 2000], &[1, 16, 32], &[0], Outputs);
+        assert_f64_paths(&[2, 2, 16000], &[1, 2, 4], &[0], Outputs);
+
+        // The evo2 probe builds row-major arrays: 16x4000 axis 0 reduces the
+        // outer length-16 axis with stride 4000 and takes the sweep path.
+        assert_f64_paths(&[16, 4000], &[4000, 1], &[0], Sweep);
+
+        // Complex32 excludes norm and squared_norm_into from the block path but
+        // keeps abs_sum on it.
+        assert_eq!(
+            norm_path_c32(&[16, 4000], &[1, 16], &[0]),
+            Outputs,
+            "c32 norm"
+        );
+        assert_eq!(
+            squared_path_c32(&[16, 4000], &[1, 16], &[0]),
+            Outputs,
+            "c32 squared_norm_into"
+        );
+        assert_eq!(
+            abs_path_c32(&[16, 4000], &[1, 16], &[0]),
+            ShortBlock,
+            "c32 abs_sum"
+        );
+        // The sweep path is independent of the accumulator's block flag.
+        assert_eq!(
+            norm_path_c32(&[16, 4000], &[4000, 1], &[0]),
+            Sweep,
+            "c32 norm sweep"
+        );
+        assert_eq!(
+            squared_path_c32(&[16, 4000], &[4000, 1], &[0]),
+            Sweep,
+            "c32 squared sweep"
+        );
+        assert_eq!(
+            abs_path_c32(&[16, 4000], &[4000, 1], &[0]),
+            Sweep,
+            "c32 abs_sum sweep"
+        );
+    }
 }

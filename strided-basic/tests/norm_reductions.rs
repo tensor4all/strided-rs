@@ -343,11 +343,18 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
     // across block boundaries.
     let short_c64: Vec<Complex64> = (0..short_dims[0] * short_dims[1])
         .map(|i| {
-            let magnitude = match i % 4 {
-                0 => 1e-200,
-                1 => 1e200,
-                2 => 1.0,
-                _ => 3.0,
+            // Even outputs stay in the moderate range so the BlueAcc block
+            // fast path is exercised; odd outputs mix extreme magnitudes.
+            let col = i / short_dims[0];
+            let magnitude = if col.is_multiple_of(2) {
+                1.0 + (i % 5) as f64 * 0.1
+            } else {
+                match i % 4 {
+                    0 => 1e-200,
+                    1 => 1e200,
+                    2 => 1.0,
+                    _ => 3.0,
+                }
             };
             Complex64::new(
                 magnitude * (1.0 + (i % 5) as f64 * 0.1),
@@ -532,7 +539,7 @@ fn norm_handles_rank0_empty_and_special_values() {
 #[test]
 fn short_block_norm_handles_extreme_and_zero_values() {
     let rows = 16usize;
-    let cols = 5usize;
+    let cols = 8usize;
     let mut data = vec![0.0_f64; rows * cols];
     for i in 0..rows {
         data[i] = 0.0;
@@ -562,6 +569,12 @@ fn short_block_norm_handles_extreme_and_zero_values() {
     assert!((got_abs.data()[2] - 16e200).abs() <= 1e-14 * 16e200);
     assert!((got_abs.data()[3] - 16e-200).abs() <= 1e-14 * 16e-200);
     assert!(got_abs.data()[4].is_nan());
+    // The three extra zero columns exercise the 8-wide block path tail.
+    for index in 5..cols {
+        assert_eq!(got_norm.data()[index], 0.0);
+        assert_eq!(got_sq.data()[index], 0.0);
+        assert_eq!(got_abs.data()[index], 0.0);
+    }
 }
 
 #[test]
