@@ -164,13 +164,43 @@ The sweep path had two avoidable costs on many-output short reductions:
 sweeping, and `BlueAcc` evaluated its three-bucket range branch per element.
 `sweep_run_init` now initializes each accumulator from the first reduced rows
 without a separate identity pass, and `BlueAcc::sweep_run_init` has a
-moderate-range fast path that accumulates squares directly into `smed` and
-recomputes only the outputs that contain a value outside `[TSML, TBIG]` or
-nonzero below `TSML` through `add_value`, preserving the fixed element order and
-thread independence. A crate unit test asserts the selected path for the target
-layouts, the gate boundaries, the small-extent exclusions, the complex32
-block-path exclusions, and the row-major `16x4000 axis0` sweep cells.
-The committed `Complex64` short-block thread-count case now keeps even outputs
-in the moderate range so the fast path is covered alongside the mixed-magnitude
-fallback, and `short_block_norm_handles_extreme_and_zero_values` uses
-`cols = 8` so it still reaches the block path.
+moderate-range fast path that accumulates squares directly into `smed`. If any
+output in the block contains a value outside `[TSML, TBIG]` or nonzero below
+`TSML`, the block is redone row by row with the existing scaled-bucket
+`sweep_run_init_body` in the same per-output element order, instead of
+recomputing each flagged output alone down its strided column. A flagged block
+therefore costs the fast pass plus one old-style pass (about 1.1-2.1x the
+`02961f85` sweep on the out-of-range cells, depending on the block); moderate
+blocks keep the fast path and stay faster than `02961f85`. That remaining extra
+pass is the documented trade-off of the moderate fast path. The fixed element
+order keeps the result independent of thread count and block partitioning.
+
+A crate unit test asserts the selected path for the target layouts, the gate
+boundaries, the small-extent exclusions, the complex32 block-path exclusions,
+and the row-major `16x4000 axis0` sweep cells. The committed sweep-layout test
+`sweep_norm_handles_extreme_and_zero_values` covers row-major `16x8 axis0`
+columns with zero, moderate, `1e200`, `1e-200`, single-outlier, and NaN values
+for `f64` and `Complex64`; it fails when the `sweep_term` flags are removed.
+The thread-count test now also has mixed-magnitude `f64` and `Complex64` sweep
+cases across `SWEEP_BLOCK` boundaries, the `Complex64` short-block case keeps
+even outputs in the moderate range so the fast path is covered alongside the
+mixed-magnitude fallback, and `short_block_norm_handles_extreme_and_zero_values`
+uses `cols = 8` so it still reaches the block path. `SweepRunInit` is now a
+separate entry in `scripts/check-runtime-simd-dispatch.py` (60 dispatched
+bodies) so a loss of SIMD there is caught independently of `SweepRun`.
+
+Local baseline-build 1T ratio probe on this host (shared evo slot, pinned CPU 0,
+minimum of two interleaved runs, proportions only) for `norm` row-major axis 0,
+new / `94cb1795`:
+
+| dtype / shape | moderate | all tiny | one `1e200` per column |
+| --- | ---: | ---: | ---: |
+| `f64` 16x4000 | 1.01 | 0.81 | 0.88 |
+| `f64` 300x300 | 1.01 | 0.83 | 0.78 |
+| `f64` 2048x2048 | 0.99 | 0.23 | 0.18 |
+| `Complex64` 16x4000 | 1.02 | 1.16 | 0.97 |
+
+Relative to `02961f85`, the same out-of-range cells are about 1.1-2.1x slower
+because the fast pass is discarded and the block is swept again, while moderate
+cells are faster than `02961f85`; the `Complex64` all-tiny cell stays at the
+same about 1.7x of `02961f85` as at `94cb1795`.

@@ -339,6 +339,48 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
     let short = StridedView::<f64>::new(&short_data, &short_dims, &[1, 16], 0).unwrap();
     check_thread_counts(&short, &[0], "f64 wide short block");
 
+    // Mixed-magnitude sweep outputs exercise the BlueAcc sweep fallback across
+    // block boundaries.
+    let sweep_dims = [5000usize, 64];
+    let sweep_f64: Vec<f64> = (0..sweep_dims[0] * sweep_dims[1])
+        .map(|i| {
+            let row = i / sweep_dims[1];
+            let moderate = 1.0 / (1.0 + (i % 977) as f64) + 0.25;
+            match row % 4 {
+                0 => 1e-200,
+                1 => 1e200,
+                2 => moderate,
+                _ => 1.0,
+            }
+        })
+        .collect();
+    let sweep_f64_view = StridedView::<f64>::new(&sweep_f64, &sweep_dims, &[1, 5000], 0).unwrap();
+    check_thread_counts(&sweep_f64_view, &[1], "f64 wide sweep mixed magnitude");
+
+    let sweep_c64: Vec<Complex64> = (0..sweep_dims[0] * sweep_dims[1])
+        .map(|i| {
+            let row = i / sweep_dims[1];
+            let moderate = 1.0 + (i % 5) as f64 * 0.1;
+            let magnitude = match row % 5 {
+                0 => 1e-200,
+                1 => 1e200,
+                2 => moderate,
+                3 => {
+                    if i % sweep_dims[1] == 0 {
+                        1e200
+                    } else {
+                        moderate
+                    }
+                }
+                _ => 1.0,
+            };
+            Complex64::new(magnitude, -0.5 * magnitude)
+        })
+        .collect();
+    let sweep_c64_view =
+        StridedView::<Complex64>::new(&sweep_c64, &sweep_dims, &[1, 5000], 0).unwrap();
+    check_thread_counts(&sweep_c64_view, &[1], "c64 wide sweep mixed magnitude");
+
     // Complex64 mixed-magnitude short runs exercise the BlueAcc block fallback
     // across block boundaries.
     let short_c64: Vec<Complex64> = (0..short_dims[0] * short_dims[1])
@@ -569,12 +611,117 @@ fn short_block_norm_handles_extreme_and_zero_values() {
     assert!((got_abs.data()[2] - 16e200).abs() <= 1e-14 * 16e200);
     assert!((got_abs.data()[3] - 16e-200).abs() <= 1e-14 * 16e-200);
     assert!(got_abs.data()[4].is_nan());
-    // The three extra zero columns exercise the 8-wide block path tail.
+    // The three extra zero columns fill the second group of four in the
+    // 8-wide block path.
     for index in 5..cols {
         assert_eq!(got_norm.data()[index], 0.0);
         assert_eq!(got_sq.data()[index], 0.0);
         assert_eq!(got_abs.data()[index], 0.0);
     }
+}
+
+#[test]
+fn sweep_norm_handles_extreme_and_zero_values() {
+    let rows = 16usize;
+    let cols = 8usize;
+    let mut data = vec![0.0_f64; rows * cols];
+    for i in 0..rows {
+        let row = i * cols;
+        data[row] = 0.0;
+        data[row + 1] = 1.0;
+        data[row + 2] = 1e200;
+        data[row + 3] = if i == 0 { 1e200 } else { 1.0 };
+        data[row + 4] = 1e-200;
+        data[row + 5] = if i == 0 { 1e-200 } else { 1.0 };
+        data[row + 6] = if i == 3 { f64::NAN } else { 1.0 };
+        data[row + 7] = 3.0;
+    }
+    let view = StridedView::<f64>::new(&data, &[rows, cols], &[cols as isize, 1], 0).unwrap();
+    let got_norm = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_norm.data()[0], 0.0);
+    assert_eq!(got_norm.data()[1], 4.0);
+    assert!((got_norm.data()[2] - 4e200).abs() <= 1e-14 * 4e200);
+    assert!((got_norm.data()[3] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!((got_norm.data()[4] - 4e-200).abs() <= 1e-14 * 4e-200);
+    assert!((got_norm.data()[5] - 15.0_f64.sqrt()).abs() <= 1e-14 * 15.0_f64.sqrt());
+    assert!(got_norm.data()[6].is_nan());
+    assert_eq!(got_norm.data()[7], 12.0);
+
+    let got_sq = squared_norm_values(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_sq.data()[0], 0.0);
+    assert_eq!(got_sq.data()[1], 16.0);
+    assert!(got_sq.data()[2].is_infinite());
+    assert!(got_sq.data()[3].is_infinite());
+    assert_eq!(got_sq.data()[4], 0.0);
+    assert_eq!(got_sq.data()[5], 15.0);
+    assert!(got_sq.data()[6].is_nan());
+    assert_eq!(got_sq.data()[7], 144.0);
+
+    let got_abs = abs_sum(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_abs.data()[0], 0.0);
+    assert_eq!(got_abs.data()[1], 16.0);
+    assert!((got_abs.data()[2] - 16e200).abs() <= 1e-14 * 16e200);
+    assert!((got_abs.data()[3] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!((got_abs.data()[4] - 16e-200).abs() <= 1e-14 * 16e-200);
+    assert!((got_abs.data()[5] - 15.0).abs() <= 1e-14 * 15.0);
+    assert!(got_abs.data()[6].is_nan());
+    assert_eq!(got_abs.data()[7], 48.0);
+
+    let mut complex = vec![Complex64::new(0.0, 0.0); rows * cols];
+    for i in 0..rows {
+        let row = i * cols;
+        complex[row] = Complex64::new(0.0, 0.0);
+        complex[row + 1] = Complex64::new(1.0, 1.0);
+        complex[row + 2] = Complex64::new(1e200, 0.0);
+        complex[row + 3] = if i == 0 {
+            Complex64::new(1e200, 0.0)
+        } else {
+            Complex64::new(1.0, 1.0)
+        };
+        complex[row + 4] = Complex64::new(1e-200, 0.0);
+        complex[row + 5] = if i == 0 {
+            Complex64::new(0.0, 1e-200)
+        } else {
+            Complex64::new(1.0, 1.0)
+        };
+        complex[row + 6] = if i == 3 {
+            Complex64::new(1.0, f64::NAN)
+        } else {
+            Complex64::new(1.0, 1.0)
+        };
+        complex[row + 7] = Complex64::new(3.0, -1.0);
+    }
+    let view =
+        StridedView::<Complex64>::new(&complex, &[rows, cols], &[cols as isize, 1], 0).unwrap();
+    let got_norm = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_norm.data()[0], 0.0);
+    assert!((got_norm.data()[1] - 32.0_f64.sqrt()).abs() <= 1e-14 * 32.0_f64.sqrt());
+    assert!((got_norm.data()[2] - 4e200).abs() <= 1e-14 * 4e200);
+    assert!((got_norm.data()[3] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!((got_norm.data()[4] - 4e-200).abs() <= 1e-14 * 4e-200);
+    assert!((got_norm.data()[5] - 30.0_f64.sqrt()).abs() <= 1e-14 * 30.0_f64.sqrt());
+    assert!(got_norm.data()[6].is_nan());
+    assert!((got_norm.data()[7] - 160.0_f64.sqrt()).abs() <= 1e-14 * 160.0_f64.sqrt());
+
+    let got_sq = squared_norm_values(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_sq.data()[0], 0.0);
+    assert_eq!(got_sq.data()[1], 32.0);
+    assert!(got_sq.data()[2].is_infinite());
+    assert!(got_sq.data()[3].is_infinite());
+    assert_eq!(got_sq.data()[4], 0.0);
+    assert_eq!(got_sq.data()[5], 30.0);
+    assert!(got_sq.data()[6].is_nan());
+    assert_eq!(got_sq.data()[7], 160.0);
+
+    let got_abs = abs_sum(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_abs.data()[0], 0.0);
+    assert!((got_abs.data()[1] - 16.0 * 2.0_f64.sqrt()).abs() <= 1e-13 * 16.0);
+    assert!((got_abs.data()[2] - 16e200).abs() <= 1e-14 * 16e200);
+    assert!((got_abs.data()[3] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!((got_abs.data()[4] - 16e-200).abs() <= 1e-14 * 16e-200);
+    assert!((got_abs.data()[5] - 15.0 * 2.0_f64.sqrt()).abs() <= 1e-13 * 15.0);
+    assert!(got_abs.data()[6].is_nan());
+    assert!((got_abs.data()[7] - 16.0 * 10.0_f64.sqrt()).abs() <= 1e-13 * 16.0);
 }
 
 #[test]

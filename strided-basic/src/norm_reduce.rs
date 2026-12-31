@@ -540,17 +540,13 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
                 row = row.wrapping_offset(stride);
             }
         }
-        for index in 0..width {
-            if bad[index] != 0 {
-                let mut acc = <Self as NormAcc<T>>::identity();
-                let mut q = ptr.wrapping_add(index);
-                for _ in 0..len {
-                    // SAFETY: as in the fast path above.
-                    acc.add_value(Op::apply(unsafe { *q }));
-                    q = q.wrapping_offset(stride);
-                }
-                accs[index].write(acc);
-            }
+        if bad[..width].iter().any(|&flag| flag != 0) {
+            // Redo the whole block with the scaled-bucket body so the outputs
+            // stay vectorized across the leading kept axis; recomputing only
+            // the flagged outputs one strided column at a time loses SIMD and
+            // cache locality. The body overwrites every slot, so the fast-path
+            // results need no reset.
+            sweep_run_init_body!(ptr, stride, len, accs);
         }
     }
 
@@ -2437,6 +2433,7 @@ mod path_tests {
         // The evo2 probe builds row-major arrays: 16x4000 axis 0 reduces the
         // outer length-16 axis with stride 4000 and takes the sweep path.
         assert_f64_paths(&[16, 4000], &[4000, 1], &[0], Sweep);
+        assert_f64_paths(&[16, 8], &[8, 1], &[0], Sweep);
 
         // Complex32 excludes norm and squared_norm_into from the block path but
         // keeps abs_sum on it.
