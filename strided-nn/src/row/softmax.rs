@@ -6,9 +6,9 @@ use strided_basic::execution::{KernelClass, SendPtr};
 use strided_basic::Exec;
 
 use super::{
-    chunk_elems, elements, fill, init, nan_max, run_flat_units, run_units, slots, split_width,
-    wide_slots, wide_zeros, with_keep, AxisShape, KeepAll, Map, MaskRef, MaskRun, RowFloat,
-    Schedule, Seg, SoftmaxEntry, SoftmaxRow,
+    chunk_elems, elements, fill, init, nan_max, run_flat_units, run_units, slots, split_min_elems,
+    split_width, wide_slots, wide_zeros, with_keep, AxisShape, KeepAll, Map, MaskRef, MaskRun,
+    RowFloat, Schedule, Seg, SoftmaxEntry, SoftmaxRow,
 };
 use crate::error::SoftmaxError;
 use crate::real::{lane_sum, wide_len, Real};
@@ -65,7 +65,7 @@ fn per_task<T: Real>(
 }
 
 /// Fixed overhead (partials + per-row scalars) and per-task staging size of split-row mode for a
-/// long row (`shape.axis_len > chunk_elems::<T>()`).
+/// long row above `split_min_elems::<T>()`.
 fn split_scratch_parts<T: Real>(
     spec: SoftmaxRow,
     shape: AxisShape,
@@ -105,10 +105,11 @@ fn split_scratch_parts<T: Real>(
 /// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) stage one group of whole rows
 /// per task for the forward and `log` VJP, and need none for the plain VJP. Long rows
 /// (`axis_len > chunk_elems`, contiguous or tiled) need per-task staging plus, when `budget`
-/// exceeds the whole-unit count, the widened chunk partials and per-row scalars for cross-thread
-/// chunk splitting. Short tiled rows need two block-width rows of `T` (the running max and the
-/// temporary row) plus one `f64` running-sum row per task for the forward, and one `f64` sum per
-/// column (plus one row with `log`) for the VJP. A zero-element shape needs none.
+/// exceeds the whole-unit count and `axis_len > split_min_elems`, the widened chunk partials and
+/// per-row scalars for cross-thread chunk splitting. Short tiled rows need two block-width rows
+/// of `T` (the running max and the temporary row) plus one `f64` running-sum row per task for the
+/// forward, and one `f64` sum per column (plus one row with `log`) for the VJP. A zero-element
+/// shape needs none.
 ///
 /// # Examples
 ///
@@ -133,7 +134,7 @@ pub fn softmax_row_scratch_len<T: RowFloat>(
     let s = Schedule::of::<T>(shape, b);
     let whole = s.scratch_len(per_task::<T>(spec, shape, entry, &s), b);
     let c = chunk_elems::<T>();
-    if shape.axis_len > c && s.units < b {
+    if shape.axis_len > split_min_elems::<T>() && s.units < b {
         let chunks = shape.axis_len.div_ceil(c);
         let tasks = s.units.saturating_mul(chunks).min(b);
         let (fixed, stage) = split_scratch_parts::<T>(spec, shape, entry, &s);
@@ -424,7 +425,7 @@ pub fn softmax_row_forward<T: RowFloat>(
     let c = chunk_elems::<T>();
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
-    if !exec.is_serial() && n > c {
+    if !exec.is_serial() && n > c && n > split_min_elems::<T>() {
         let width = split_width(&exec, FORWARD_CLASS.estimate(len), 3);
         if sched.units < width {
             let (fixed, stage) =
@@ -1419,7 +1420,7 @@ pub fn softmax_row_vjp<T: RowFloat>(
     } else {
         KernelClass::Reduce
     };
-    if !exec.is_serial() && n > c {
+    if !exec.is_serial() && n > c && n > split_min_elems::<T>() {
         // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
         // log VJP is dominated by its `exp` pass (`Transcendental`).
         let est = if spec.log {

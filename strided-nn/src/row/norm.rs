@@ -7,8 +7,9 @@ use strided_basic::Exec;
 
 use super::softmax::row_sum;
 use super::{
-    chunk_elems, elements, fill, init, run_flat_units, run_units, slots, split_width, AxisShape,
-    NormEntry, NormRow, NormStats, NormStatsRef, RowFloat, Schedule, PARAM_CHUNK,
+    chunk_elems, elements, fill, init, run_flat_units, run_units, slots, split_min_elems,
+    split_width, AxisShape, NormEntry, NormRow, NormStats, NormStatsRef, RowFloat, Schedule,
+    PARAM_CHUNK,
 };
 use crate::error::NormError;
 use crate::real::{lane_sum, Real};
@@ -31,7 +32,7 @@ fn per_task<T: Real>(shape: AxisShape, entry: NormEntry, s: &Schedule) -> usize 
     }
 }
 
-/// Scratch elements for split-row mode on a long row (`shape.axis_len > chunk_elems::<T>()`).
+/// Scratch elements for split-row mode on a long row above `split_min_elems::<T>()`.
 fn split_scratch_len<T: Real>(spec: NormRow, shape: AxisShape, entry: NormEntry) -> usize {
     let chunks = shape.axis_len.div_ceil(chunk_elems::<T>());
     let rows = shape.inner.saturating_mul(shape.outer);
@@ -61,7 +62,8 @@ fn params_len(shape: AxisShape, planes: usize) -> Option<usize> {
 /// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) need none for the forward and
 /// the input VJP; short tiled rows need two block-width rows of column statistics per task. Long
 /// rows (`axis_len > chunk_elems`) need extra scratch for chunk partials when `budget` exceeds
-/// the whole-unit count (or for per-task chunk accumulators on tiled rows). The parameter VJP
+/// the whole-unit count and `axis_len > split_min_elems` (or for per-task chunk accumulators on
+/// tiled rows). The parameter VJP
 /// needs `ceil(outer / PARAM_CHUNK) * axis_len` per output, reported here for both `dweight` and
 /// `dbias` (half is enough when only one is requested).
 ///
@@ -90,7 +92,7 @@ pub fn norm_row_scratch_len<T: RowFloat>(
             let b = budget.max(1);
             let s = Schedule::of::<T>(shape, b);
             let whole = s.scratch_len(per_task::<T>(shape, entry, &s), b);
-            if shape.axis_len > chunk_elems::<T>() && s.units < b {
+            if shape.axis_len > split_min_elems::<T>() && s.units < b {
                 whole.max(split_scratch_len::<T>(spec, shape, entry))
             } else {
                 whole
@@ -419,7 +421,7 @@ pub fn norm_row_forward<T: RowFloat>(
     let inv_ptr = inv.map(|s| SendPtr(s.as_mut_ptr()));
     let center = spec.center;
     if n > c {
-        if !exec.is_serial() {
+        if !exec.is_serial() && n > split_min_elems::<T>() {
             let sections = if center { 3 } else { 2 };
             let red_passes = if center { 2 } else { 1 };
             // One or two reduction passes (`Reduce`) plus the affine output pass (`Map`).
@@ -1066,7 +1068,7 @@ pub fn norm_row_vjp_input<T: RowFloat>(
     let sched = Schedule::of::<T>(shape, exec.budget().get());
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     if n > c {
-        if !exec.is_serial() {
+        if !exec.is_serial() && n > split_min_elems::<T>() {
             let sections = if spec.center { 3 } else { 2 };
             let red_passes = if spec.center { 2 } else { 1 };
             // One or two reduction passes (`Reduce`) plus one elementwise output pass (`Map`).

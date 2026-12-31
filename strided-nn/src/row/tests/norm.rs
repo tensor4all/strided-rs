@@ -559,12 +559,12 @@ fn thread_invariance_f64() {
 /// long contiguous rows, few long contiguous rows, and narrow-inner tiled long rows, for both
 /// LayerNorm and RMSNorm forward and input VJP.
 fn long_row_bitwise_thread_invariance<T: F>() {
-    let c = chunk_elems::<T>();
+    let split = split_min_elems::<T>();
     let pool = zero_cost_pool(8);
     let shapes = [
-        shape(1, c * 2 + 13, 1),
-        shape(1, c + 7, 3),
-        shape(4, c * 2 + 11, 1),
+        shape(1, split + 13, 1),
+        shape(1, split + 7, 3),
+        shape(4, split + 11, 1),
     ];
     for s in shapes {
         let n = s.inner * s.axis_len * s.outer;
@@ -661,10 +661,10 @@ fn single_long_row_fans_out_and_matches_serial_bits() {
 /// `(weight, bias)` combinations, for both `f32` and `f64`, LayerNorm and RMSNorm, contiguous
 /// and tiled long rows.
 fn long_row_width1_stays_whole_unit_and_matches_bits<T: F>() {
-    let c = chunk_elems::<T>();
+    let split = split_min_elems::<T>();
     let pool1 = zero_cost_pool(1);
     let pool4 = zero_cost_pool(4);
-    let shapes = [shape(1, c * 2 + 13, 1), shape(4, c * 2 + 11, 1)];
+    let shapes = [shape(1, split + 13, 1), shape(4, split + 11, 1)];
     for s in shapes {
         let n = s.inner * s.axis_len * s.outer;
         let x = conv::<T>(&rand(n, (n as u64) ^ 0x7711, 2.5));
@@ -722,6 +722,69 @@ fn long_row_width1_stays_whole_unit_and_matches_bits_f32() {
 #[test]
 fn long_row_width1_stays_whole_unit_and_matches_bits_f64() {
     long_row_width1_stays_whole_unit_and_matches_bits::<f64>();
+}
+
+/// The long-row thread split starts only above `ROW_SPLIT_MIN_BYTES`: at the
+/// threshold the call stays on the whole-unit path (zero pool installs), one
+/// element above it fans out, and both match `Exec::serial()` bit for bit.
+fn long_row_split_threshold_boundary<T: F>() {
+    let split = split_min_elems::<T>();
+    let pool = zero_cost_pool(4);
+    for (n, splits) in [(split, false), (split + 1, true)] {
+        let s = shape(1, n, 1);
+        let x = conv::<T>(&rand(n, 0x661, 2.0));
+        let dy = conv::<T>(&rand(n, 0x662, 1.0));
+        let eps = T::f(1e-5);
+        for spec in [LN, RMS] {
+            let f_ser = fwd(spec, s, eps, &x, None, None, Exec::serial(), 1);
+            let dx_ser = vjp_in(spec, s, &x, &f_ser, None, &dy, Exec::serial(), 1);
+            let mut exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let f4 = fwd(spec, s, eps, &x, None, None, exec.reborrow(), 4);
+            let after_fwd = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_fwd > 0,
+                    "fwd {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_fwd, 0,
+                    "fwd {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&f4.y, &f_ser.y, &format!("threshold fwd y n={n} {spec:?}"));
+            assert_bits_eq(
+                &f4.inv,
+                &f_ser.inv,
+                &format!("threshold fwd inv n={n} {spec:?}"),
+            );
+            let dx4 = vjp_in(spec, s, &x, &f_ser, None, &dy, exec, 4);
+            let after_vjp = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_vjp > after_fwd,
+                    "vjp {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_vjp, after_fwd,
+                    "vjp {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&dx4, &dx_ser, &format!("threshold vjp n={n} {spec:?}"));
+        }
+    }
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f32() {
+    long_row_split_threshold_boundary::<f32>();
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f64() {
+    long_row_split_threshold_boundary::<f64>();
 }
 
 // -------------------------------------------------------------------------- errors
