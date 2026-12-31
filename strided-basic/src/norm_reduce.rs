@@ -692,8 +692,8 @@ where
     if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
         // An AVX-512 build already carries the vector features, and calling
         // the body directly keeps its target-tuned auto-vectorization (pulp's
-        // `#[target_feature]` wrapper loses it on Zen 5 only, measured on
-        // Zen 5: 42 us vs 53 us for the 300x300 f64 sweep). An AVX2-only
+        // `#[target_feature]` wrapper loses it (measured on Zen 5: 42 us vs
+        // 53 us for the 300x300 f64 sweep). An AVX2-only
         // build (x86-64-v3) must still dispatch at run time, or it stays on
         // AVX2 even on an AVX-512 machine; baseline builds dispatch too.
         #[cfg(target_feature = "avx512f")]

@@ -22,14 +22,16 @@ without an owner decision.
 
 The sweep loop already batched four rows and called the generic
 `NormAcc::push` method inside its hot loop. `BlueAcc::push` mutated the three
-bucket fields through `push_real` and checked `is_complex::<T>()` at run time,
-so LLVM could not keep the accumulators in vector registers across the four-row
-update. The repair gives each accumulator a const generic `COMPLEX` flag and a
-concrete inherent `add_value`, moves the sweep body into a per-accumulator
-`NormAcc::sweep_run` using that concrete method, replaces `BlueAcc::push_real`
-with a select-style `unit_real` that returns a fresh `Self` added to the
-accumulator, and hoists the single-axis fold mode out of the per-output loop in
-`reduce_outputs_range`. Builds targeting AVX-512 skip the pulp wrapper for the
+bucket fields through `push_real`, and the `is_complex::<T>()` dispatch is a
+compile-time `size_of` comparison, not a run-time check; LLVM still could not
+keep the accumulators in vector registers across the four-row update. The
+repair gives each accumulator a const generic `COMPLEX` flag and a concrete
+inherent `add_value`, moves the sweep body into a per-accumulator
+`NormAcc::sweep_run` using that concrete method, and hoists the single-axis
+fold mode out of the per-output loop in `reduce_outputs_range`. The sweep uses
+a select-style `unit_real` that returns a fresh `Self` added to the
+accumulator; `BlueAcc::push_real` remains in use by the contiguous and strided
+per-output paths through `BlueAcc::push`. Builds targeting AVX-512 skip the pulp wrapper for the
 sweep body, keeping the target-tuned codegen; baseline and AVX2-only builds
 still dispatch at run time (verified with `scripts/check-runtime-simd-dispatch.py`).
 
@@ -50,7 +52,8 @@ thread-count independent.
 
 `Complex32` `abs_sum` now evaluates the magnitude as `sqrt(re^2 + im^2)` in
 `f64` instead of `f64::hypot` (the `f32` squares cannot overflow or underflow in
-`f64`; at most one `f64` epsilon difference, never after rounding to `f32`).
+`f64`; at most one `f64` epsilon difference, and after rounding to `f32` the
+results differ rarely, by one `f32` ulp).
 `Complex64` keeps `hypot`. For `(inf, NaN)`, `Complex32` now yields NaN (the
 square sum is NaN) while `Complex64` still yields `+inf`; the docs and tests say
 so. Local baseline-build 1T ratios (new / `reduce_axis`, column-major table

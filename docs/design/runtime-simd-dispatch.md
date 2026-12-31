@@ -19,8 +19,8 @@ comparison below.
 
 One exception to runtime dispatch: the norm-reduction sweep body
 (`strided_basic::norm_reduce::dispatch_sweep_run`) calls its body directly when the build targets
-`avx512f`, because pulp's `#[target_feature]` wrapper loses target-tuned auto-vectorization on
-Zen 5 only (42 us vs 53 us for the 300x300 f64 sweep). Baseline and AVX2-only (`x86-64-v3`)
+`avx512f`, because pulp's `#[target_feature]` wrapper loses target-tuned auto-vectorization
+(measured on Zen 5: 42 us vs 53 us for the 300x300 f64 sweep). Baseline and AVX2-only (`x86-64-v3`)
 builds still dispatch at run time, so a v3 build reaches AVX-512 on an AVX-512 host; only the
 `avx512f` build skips the wrapper.
 

@@ -498,6 +498,13 @@ fn norm_handles_rank0_empty_and_special_values() {
 }
 
 #[test]
+fn c32_abs_sum_uses_nonzero_imaginary_part() {
+    let data = [Complex32::new(3.0, -4.0)];
+    let view = StridedView::<Complex32>::new(&data, &[1], &[1], 0).unwrap();
+    assert_eq!(abs_sum(&view, &[0], Exec::serial()).unwrap().data(), &[5.0]);
+}
+
+#[test]
 fn f32_and_c32_norm_reductions_accumulate_in_f64() {
     let f32_view = StridedView::<f32>::new(&[4096.0, 1.0, 1.0, 1.0, 1.0], &[5], &[1], 0).unwrap();
     assert_eq!(
