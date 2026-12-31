@@ -73,6 +73,20 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
         len: usize,
         accs: &mut [Self],
     );
+    /// Folds a block of outputs whose reduced runs are contiguous and whose
+    /// starts are `out_stride` elements apart, updating each output in the
+    /// fixed element order.
+    ///
+    /// # Safety
+    /// `ptr.offset(i * out_stride + k)` must be readable for every
+    /// `i < accs.len()` and `k < len`, and every element of `accs` must be
+    /// `A::identity()` on entry.
+    unsafe fn block_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        out_stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    );
 }
 
 /// Shared body of [`NormAcc::sweep_run`].
@@ -128,6 +142,59 @@ macro_rules! sweep_run_body {
     }};
 }
 
+/// Shared body of [`NormAcc::block_run`].
+macro_rules! block_run_body {
+    ($ptr:expr, $out_stride:expr, $len:expr, $accs:expr) => {{
+        let ptr = $ptr;
+        let out_stride = $out_stride;
+        let len = $len;
+        let accs = $accs;
+        let width = accs.len();
+        let mut index = 0usize;
+        while index + 4 <= width {
+            let mut a0 = accs[index];
+            let mut a1 = accs[index + 1];
+            let mut a2 = accs[index + 2];
+            let mut a3 = accs[index + 3];
+            let mut p0 = ptr.wrapping_offset(index as isize * out_stride);
+            let mut p1 = p0.wrapping_offset(out_stride);
+            let mut p2 = p1.wrapping_offset(out_stride);
+            let mut p3 = p2.wrapping_offset(out_stride);
+            for _ in 0..len {
+                // SAFETY: the caller proves every output run is readable.
+                unsafe {
+                    a0.add_value(Op::apply(*p0));
+                    a1.add_value(Op::apply(*p1));
+                    a2.add_value(Op::apply(*p2));
+                    a3.add_value(Op::apply(*p3));
+                    p0 = p0.wrapping_offset(1);
+                    p1 = p1.wrapping_offset(1);
+                    p2 = p2.wrapping_offset(1);
+                    p3 = p3.wrapping_offset(1);
+                }
+            }
+            accs[index] = a0;
+            accs[index + 1] = a1;
+            accs[index + 2] = a2;
+            accs[index + 3] = a3;
+            index += 4;
+        }
+        while index < width {
+            let mut acc = accs[index];
+            let mut p = ptr.wrapping_offset(index as isize * out_stride);
+            for _ in 0..len {
+                // SAFETY: the caller proves every output run is readable.
+                unsafe {
+                    acc.add_value(Op::apply(*p));
+                    p = p.wrapping_offset(1);
+                }
+            }
+            accs[index] = acc;
+            index += 1;
+        }
+    }};
+}
+
 /// Blue's three-bucket scaled Euclidean norm accumulator.
 ///
 /// Adapted nearly line for line from tenferro's `BlueNormAcc`. The three-bucket
@@ -157,15 +224,15 @@ impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
     #[inline(always)]
     fn push_real(&mut self, x: f64) {
         let ax = x.abs();
-        if ax.is_nan() {
-            self.smed += ax;
-        } else if ax > Self::TBIG {
+        if ax > Self::TBIG {
             let v = ax * Self::SBIG;
             self.sbig += v * v;
         } else if ax < Self::TSML {
             let v = ax * Self::SSML;
             self.ssml += v * v;
         } else {
+            // NaN falls through here and lands in `smed`, which `finish`
+            // reports as NaN like any other bucket.
             self.smed += ax * ax;
         }
     }
@@ -196,13 +263,7 @@ impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
     #[inline(always)]
     fn unit_real(x: f64) -> Self {
         let ax = x.abs();
-        if ax.is_nan() {
-            Self {
-                sbig: 0.0,
-                smed: ax,
-                ssml: 0.0,
-            }
-        } else if ax > Self::TBIG {
+        if ax > Self::TBIG {
             let v = ax * Self::SBIG;
             Self {
                 sbig: v * v,
@@ -217,6 +278,7 @@ impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
                 ssml: v * v,
             }
         } else {
+            // NaN falls through here and lands in `smed`.
             Self {
                 sbig: 0.0,
                 smed: ax * ax,
@@ -257,6 +319,85 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
         accs: &mut [Self],
     ) {
         sweep_run_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
+    unsafe fn block_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        out_stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        let width = accs.len();
+        let mut index = 0usize;
+        while index + 4 <= width {
+            let mut sums = [0.0f64; 4];
+            let mut bad = [0u8; 4];
+            let mut ptrs = [
+                ptr.wrapping_offset(index as isize * out_stride),
+                ptr.wrapping_offset((index + 1) as isize * out_stride),
+                ptr.wrapping_offset((index + 2) as isize * out_stride),
+                ptr.wrapping_offset((index + 3) as isize * out_stride),
+            ];
+            for _ in 0..len {
+                for j in 0..4 {
+                    // SAFETY: the caller proves every output run is readable.
+                    let value = Op::apply(unsafe { *ptrs[j] });
+                    let re = to_f64(value.re());
+                    let ax = re.abs();
+                    bad[j] |= ((ax > Self::TBIG) | ((ax < Self::TSML) & (ax != 0.0))) as u8;
+                    let mut term = re * re;
+                    if COMPLEX {
+                        let im = to_f64(value.im());
+                        let ay = im.abs();
+                        bad[j] |= ((ay > Self::TBIG) | ((ay < Self::TSML) & (ay != 0.0))) as u8;
+                        term += im * im;
+                    }
+                    sums[j] += term;
+                    ptrs[j] = ptrs[j].wrapping_offset(1);
+                }
+            }
+            for j in 0..4 {
+                if bad[j] == 0 {
+                    accs[index + j] = Self {
+                        sbig: 0.0,
+                        smed: sums[j],
+                        ssml: 0.0,
+                    };
+                } else {
+                    let mut acc = Self {
+                        sbig: 0.0,
+                        smed: 0.0,
+                        ssml: 0.0,
+                    };
+                    let mut q = ptr.wrapping_offset((index + j) as isize * out_stride);
+                    for _ in 0..len {
+                        // SAFETY: as in the fast path above.
+                        let value = Op::apply(unsafe { *q });
+                        acc.add_value(value);
+                        q = q.wrapping_offset(1);
+                    }
+                    accs[index + j] = acc;
+                }
+            }
+            index += 4;
+        }
+        while index < width {
+            let mut acc = Self {
+                sbig: 0.0,
+                smed: 0.0,
+                ssml: 0.0,
+            };
+            let mut q = ptr.wrapping_offset(index as isize * out_stride);
+            for _ in 0..len {
+                // SAFETY: as in the fast path above.
+                let value = Op::apply(unsafe { *q });
+                acc.add_value(value);
+                q = q.wrapping_offset(1);
+            }
+            accs[index] = acc;
+            index += 1;
+        }
     }
 
     fn finish(self) -> f64 {
@@ -349,6 +490,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SquaredAcc<COMPLEX> {
     ) {
         sweep_run_body!(ptr, stride, len, accs);
     }
+
+    #[inline(always)]
+    unsafe fn block_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        out_stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        block_run_body!(ptr, out_stride, len, accs);
+    }
 }
 
 /// Sum of squared magnitudes accumulated in `f64`, finished with a square root.
@@ -400,6 +551,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc<COMPLEX
         accs: &mut [Self],
     ) {
         sweep_run_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
+    unsafe fn block_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        out_stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        block_run_body!(ptr, out_stride, len, accs);
     }
 }
 
@@ -454,6 +615,16 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for AbsAcc<COMPLEX> {
         accs: &mut [Self],
     ) {
         sweep_run_body!(ptr, stride, len, accs);
+    }
+
+    #[inline(always)]
+    unsafe fn block_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        out_stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        block_run_body!(ptr, out_stride, len, accs);
     }
 }
 
@@ -1130,6 +1301,102 @@ fn sweep_outputs_range<A, T, Op>(
     }
 }
 
+/// Reduces a block of adjacent outputs whose reduced runs are short,
+/// contiguous, and laid out one after another in the source.
+///
+/// Requires `kept[0].dest_stride == 1`, `kept[0].src_stride == len` and a
+/// single fused reduced axis of unit stride `len`. Each output still sees its
+/// elements in increasing order, so the result is independent of how the
+/// output range is partitioned.
+fn block_outputs_range<A, T, Op>(
+    src: SendPtr<T>,
+    dest: SendPtr<T::Real>,
+    range: Range<usize>,
+    kept: &[KeptAxis],
+    len: usize,
+) where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    T::Real: Float + Zero,
+    Op: ElementOp<T>,
+{
+    let rank = kept.len();
+    let mut coords_inline = [0usize; strided_view::INLINE_RANK];
+    let mut coords_heap: Vec<usize> = Vec::new();
+    let coords: &mut [usize] = if rank <= strided_view::INLINE_RANK {
+        &mut coords_inline[..rank]
+    } else {
+        coords_heap.resize(rank, 0);
+        &mut coords_heap[..]
+    };
+    let mut rest = range.start;
+    let mut src_off = 0isize;
+    let mut dest_off = 0isize;
+    for (coord, axis) in coords.iter_mut().zip(kept) {
+        *coord = rest % axis.extent;
+        rest /= axis.extent;
+        src_off += *coord as isize * axis.src_stride;
+        dest_off += *coord as isize * axis.dest_stride;
+    }
+
+    let out_stride = kept[0].src_stride;
+    let mut output = range.start;
+    let dest_ptr = dest.as_ptr();
+    while output < range.end {
+        let width = (kept[0].extent - coords[0])
+            .min(range.end - output)
+            .min(SWEEP_BLOCK);
+        let mut accs = [const { core::mem::MaybeUninit::<A>::uninit() }; SWEEP_BLOCK];
+        for slot in &mut accs[..width] {
+            slot.write(A::identity());
+        }
+        // SAFETY: the first `width` slots were just initialized and `A` is
+        // `Copy` with no drop glue.
+        let acc_slice: &mut [A] =
+            unsafe { core::slice::from_raw_parts_mut(accs.as_mut_ptr().cast::<A>(), width) };
+        // SAFETY: the single fused reduced axis covers the validated source
+        // elements of this output block, and `kept[0].src_stride == len` makes
+        // the block contiguous.
+        unsafe {
+            A::block_run::<Op>(src.as_const().offset(src_off), out_stride, len, acc_slice);
+        }
+        for (index, acc) in acc_slice.iter().enumerate() {
+            // SAFETY: the destination is injective, these are outputs in
+            // `range`, and `kept[0]` has unit destination stride.
+            unsafe {
+                dest_ptr
+                    .offset(dest_off + index as isize)
+                    .write(from_f64::<T::Real>(acc.finish()));
+            }
+        }
+        output += width;
+        coords[0] += width;
+        src_off += width as isize * out_stride;
+        dest_off += width as isize;
+        if output >= range.end {
+            break;
+        }
+        if coords[0] == kept[0].extent {
+            src_off -= kept[0].extent as isize * out_stride;
+            dest_off -= kept[0].extent as isize;
+            coords[0] = 0;
+            let mut axis = 1;
+            loop {
+                coords[axis] += 1;
+                if coords[axis] < kept[axis].extent {
+                    src_off += kept[axis].src_stride;
+                    dest_off += kept[axis].dest_stride;
+                    break;
+                }
+                coords[axis] = 0;
+                src_off -= (kept[axis].extent - 1) as isize * kept[axis].src_stride;
+                dest_off -= (kept[axis].extent - 1) as isize * kept[axis].dest_stride;
+                axis += 1;
+            }
+        }
+    }
+}
+
 /// Writes the identity into every destination element of the outputs in `range`.
 fn fill_zero_range<R: Float + Zero>(dest: SendPtr<R>, range: Range<usize>, kept: &[KeptAxis]) {
     let rank = kept.len();
@@ -1343,9 +1610,23 @@ where
         && kept[0].extent >= 2
         && !fused_dims.is_empty()
         && red_lead_stride != 1;
+    let short_block = kept[0].dest_stride == 1
+        && kept[0].extent >= 2
+        && fused_dims.len() == 1
+        && red_lead_stride == 1
+        && kept[0].src_stride == fused_dims[0] as isize
+        && fused_dims[0] < 2 * LANES;
     if !exec.is_serial() {
         parallel_for_each(0..dest_total, exec, &|range| {
-            if sweep {
+            if short_block {
+                block_outputs_range::<A, T, Op>(
+                    src_send,
+                    dest_send,
+                    range,
+                    kept_slice,
+                    fused_dims[0],
+                );
+            } else if sweep {
                 sweep_outputs_range::<A, T, Op>(
                     src_send,
                     dest_send,
@@ -1367,6 +1648,14 @@ where
                 );
             }
         });
+    } else if short_block {
+        block_outputs_range::<A, T, Op>(
+            src_send,
+            dest_send,
+            0..dest_total,
+            kept_slice,
+            fused_dims[0],
+        );
     } else if sweep {
         sweep_outputs_range::<A, T, Op>(
             src_send,

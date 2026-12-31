@@ -40,13 +40,44 @@ build, not a baseline build, proportions only):
 `norm` f64 300x300 axis0 0.85, 16x4000 axis0 0.86, 4000x16 axis1 0.74;
 `squared_norm_into` f64 16x4000 axis0 1.02 (1T), 4000x16 axis1 0.62.
 
+## Repair of the short contiguous reduced runs (16x4000 axis 0)
+
+For the 16x4000 axis-0 shapes the reduction takes the single-axis unit-stride
+path inside `reduce_outputs_range`, which folds each output's 16-element
+contiguous run one output at a time. At length 16 the run is below both
+`2 * LANES` and `DISPATCH_MIN_LEN`, so each output pays the odometer and
+closure setup plus a scalar 16-element fold; for `norm` the f64 `BlueAcc`
+`push_real` also branches per element. The reference loops batch the many
+outputs, so the per-row overhead showed up as +5.6 % (`norm`) and +11.0 %
+(`squared_norm_into`) on evo2 at 57da104e.
+
+The repair adds `block_outputs_range` and a `NormAcc::block_run` kernel for the
+layout where the single fused reduced axis has unit stride, a length below
+`2 * LANES`, and the leading kept axis is contiguous in both source and
+destination (`kept[0].src_stride == len`, `kept[0].dest_stride == 1`). The
+kernel initializes each block of outputs to the identity and folds four
+outputs at once in the same per-output element order, so results stay
+bit-identical for every thread count and across `SWEEP_BLOCK` boundaries.
+`BlueAcc` has a moderate-range fast path in `block_run` (sum squares directly
+when every component of the output is in `[TSML, TBIG]` or zero) and falls back
+to the scaled buckets otherwise; the redundant NaN branch was removed from
+`push_real`/`unit_real` because NaN already falls through to `smed`.
+
+Local baseline-build 1T numbers on evo (AMD Ryzen AI 9 HX 470, boost off,
+performance governor, pinned to core 0, median of 15 interleaved rounds of 2000
+calls, column-major 16x4000 axis 0, moderate finite data; proportions only):
+`squared_norm_into` f64 new 8.20 us vs `reduce_axis_into` reference 11.91 us
+(was 10.91 us at 57da104e); `norm` f64 new 31.21 us vs `reduce_axis_into` sum of
+squares 11.85 us and a simple sqrt loop 7.53 us (was 44.82 us at 57da104e). The
+evo2 rows will be re-measured at the new head.
+
 ## c64 norm rounding
 
-The `Complex64` norm sweep now adds `s + (re^2 + im^2)` per element instead of
-`(s + re^2) + im^2` as at 5e8ecc22, because `BlueAcc::add_value` forms the
-per-element bucket sum first and adds it to the accumulator. Results on sweep
-layouts can differ in the last bits from 5e8ecc22; this is harmless and remains
-thread-count independent.
+The `Complex64` norm sweep and short contiguous block layouts now add
+`s + (re^2 + im^2)` per element instead of `(s + re^2) + im^2` as at
+5e8ecc22, because `BlueAcc::add_value` forms the per-element bucket sum first
+and adds it to the accumulator. Results on those layouts can differ in the
+last bits from 5e8ecc22; this is harmless and remains thread-count independent.
 
 ## c32 abs_sum magnitude
 

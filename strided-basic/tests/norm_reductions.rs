@@ -330,6 +330,14 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
         .collect();
     let wide = StridedView::<f64>::new(&wide_data, &wide_dims, &[1, 5000], 0).unwrap();
     check_thread_counts(&wide, &[1], "f64 wide sweep");
+
+    // Short contiguous reduced runs across more than SWEEP_BLOCK outputs.
+    let short_dims = [16usize, 5000];
+    let short_data: Vec<f64> = (0..short_dims[0] * short_dims[1])
+        .map(|i| 1.0 / (1.0 + (i % 977) as f64) + 0.25)
+        .collect();
+    let short = StridedView::<f64>::new(&short_data, &short_dims, &[1, 16], 0).unwrap();
+    check_thread_counts(&short, &[0], "f64 wide short block");
 }
 
 fn norm_f64(data: &[f64]) -> f64 {
@@ -495,6 +503,41 @@ fn norm_handles_rank0_empty_and_special_values() {
         .data()[0]
         .is_nan());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+}
+
+#[test]
+fn short_block_norm_handles_extreme_and_zero_values() {
+    let rows = 16usize;
+    let cols = 5usize;
+    let mut data = vec![0.0_f64; rows * cols];
+    for i in 0..rows {
+        data[i] = 0.0;
+        data[rows + i] = 1.0;
+        data[2 * rows + i] = 1e200;
+        data[3 * rows + i] = 1e-200;
+        data[4 * rows + i] = if i == 3 { f64::NAN } else { 2.0 };
+    }
+    let view = StridedView::<f64>::new(&data, &[rows, cols], &[1, rows as isize], 0).unwrap();
+    let got_norm = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_norm.data()[0], 0.0);
+    assert_eq!(got_norm.data()[1], 4.0);
+    assert!((got_norm.data()[2] - 4e200).abs() <= 1e-14 * 4e200);
+    assert!((got_norm.data()[3] - 4e-200).abs() <= 1e-14 * 4e-200);
+    assert!(got_norm.data()[4].is_nan());
+
+    let got_sq = squared_norm_values(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_sq.data()[0], 0.0);
+    assert_eq!(got_sq.data()[1], 16.0);
+    assert!(got_sq.data()[2].is_infinite());
+    assert_eq!(got_sq.data()[3], 0.0);
+    assert!(got_sq.data()[4].is_nan());
+
+    let got_abs = abs_sum(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_abs.data()[0], 0.0);
+    assert_eq!(got_abs.data()[1], 16.0);
+    assert!((got_abs.data()[2] - 16e200).abs() <= 1e-14 * 16e200);
+    assert!((got_abs.data()[3] - 16e-200).abs() <= 1e-14 * 16e-200);
+    assert!(got_abs.data()[4].is_nan());
 }
 
 #[test]
