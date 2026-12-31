@@ -412,7 +412,12 @@ impl<const COMPLEX: bool> AbsAcc<COMPLEX> {
     fn add_value<T: ComplexFloat>(&mut self, value: T) {
         let re = to_f64(value.re());
         let magnitude = if COMPLEX {
-            re.hypot(to_f64(value.im()))
+            let im = to_f64(value.im());
+            if core::mem::size_of::<T::Real>() == 4 {
+                (re * re + im * im).sqrt()
+            } else {
+                re.hypot(im)
+            }
         } else {
             re.abs()
         };
@@ -646,10 +651,7 @@ where
 ///
 /// Using `pulp::WithSimd` with `#[inline(always)]` inlines the inner output
 /// loop into pulp's `V3`/`V4` target-feature functions on baseline builds.
-#[cfg(all(
-    feature = "simd",
-    not(any(target_feature = "avx512f", target_feature = "avx2"))
-))]
+#[cfg(all(feature = "simd", not(target_feature = "avx512f")))]
 struct SweepRun<'a, A, T, Op> {
     ptr: *const T,
     stride: isize,
@@ -658,10 +660,7 @@ struct SweepRun<'a, A, T, Op> {
     _op: core::marker::PhantomData<Op>,
 }
 
-#[cfg(all(
-    feature = "simd",
-    not(any(target_feature = "avx512f", target_feature = "avx2"))
-))]
+#[cfg(all(feature = "simd", not(target_feature = "avx512f")))]
 impl<A, T, Op> pulp::WithSimd for SweepRun<'_, A, T, Op>
 where
     A: NormAcc<T>,
@@ -691,17 +690,18 @@ where
 {
     #[cfg(feature = "simd")]
     if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
-        // A build above the x86-64 baseline already carries the vector
-        // features, and calling the body directly keeps its target-tuned
-        // auto-vectorization (pulp's `#[target_feature]` wrapper loses it on
-        // Zen 5: 42 us vs 53 us for the 300x300 f64 sweep). Baseline builds
-        // still dispatch at run time.
-        #[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
+        // An AVX-512 build already carries the vector features, and calling
+        // the body directly keeps its target-tuned auto-vectorization (pulp's
+        // `#[target_feature]` wrapper loses it on Zen 5 only: 42 us vs 53 us
+        // for the 300x300 f64 sweep). An AVX2-only build (x86-64-v3) must
+        // still dispatch at run time, or it stays on AVX2 even on an AVX-512
+        // machine; baseline builds dispatch too.
+        #[cfg(target_feature = "avx512f")]
         {
             // SAFETY: forwarded caller contract.
             unsafe { push_sweep_run::<A, T, Op>(ptr, stride, len, accs) };
         }
-        #[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+        #[cfg(not(target_feature = "avx512f"))]
         {
             pulp::Arch::new().dispatch(SweepRun {
                 ptr,
@@ -1515,10 +1515,11 @@ where
 /// produces the identity `0`.
 ///
 /// The result is bit-identical for every thread count. `f32` and `Complex32`
-/// accumulate in `f64`; complex magnitudes are evaluated in `f64` with
-/// `hypot`. Consequently a complex value with one infinite and one NaN
-/// component contributes `+inf` here, while [`norm_into`] and
-/// [`squared_norm_into`] yield NaN.
+/// accumulate in `f64`; complex magnitudes are evaluated in `f64`.
+/// `Complex64` uses `hypot`, so a value with one infinite and one NaN
+/// component contributes `+inf`; `Complex32` uses `sqrt(re^2 + im^2)`, which
+/// gives NaN for that case. [`norm_into`] and [`squared_norm_into`] yield NaN
+/// for both.
 ///
 /// # Errors
 ///

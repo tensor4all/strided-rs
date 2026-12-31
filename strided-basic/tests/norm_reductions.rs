@@ -476,8 +476,9 @@ fn norm_handles_rank0_empty_and_special_values() {
         .is_infinite());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
 
-    // Complex magnitude uses hypot: (inf, NaN) gives +inf for abs_sum, while
-    // norm and squared_norm_into propagate NaN.
+    // Complex magnitude: Complex64 uses hypot, so (inf, NaN) gives +inf for
+    // abs_sum; Complex32 uses sqrt(re^2 + im^2), so it gives NaN there, as do
+    // norm and squared_norm_into for both.
     let c64_inf_nan = [Complex64::new(f64::INFINITY, f64::NAN)];
     let view = StridedView::<Complex64>::new(&c64_inf_nan, &[1], &[1], 0).unwrap();
     assert!(norm(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
@@ -493,7 +494,7 @@ fn norm_handles_rank0_empty_and_special_values() {
         .unwrap()
         .data()[0]
         .is_nan());
-    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
 }
 
 #[test]
