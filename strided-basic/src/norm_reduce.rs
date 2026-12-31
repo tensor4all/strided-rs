@@ -7,9 +7,11 @@
 //! boundaries so the result is bit-identical for every thread count.
 //!
 //! `f32` and `Complex32` accumulate in `f64` and convert the final result back
-//! to `f32`; `f64` and `Complex64` accumulate in `f64`. The Euclidean norm uses
-//! a scaled three-bucket accumulator so large and tiny finite values neither
-//! overflow nor underflow their intermediate squares.
+//! to `f32`; `f64` and `Complex64` accumulate in `f64`. The Euclidean norm for
+//! `f32` / `Complex32` sums squares in `f64` and takes a square root at the end
+//! (the whole `f32` range squares in `f64`); `f64` / `Complex64` use a scaled
+//! three-bucket accumulator so large and tiny finite values neither overflow
+//! nor underflow their intermediate squares.
 
 use crate::cost::{for_len, for_len_tree, is_parallel, KernelClass};
 use crate::inline::InlineVec;
@@ -24,10 +26,13 @@ use num_traits::{Float, Zero};
 use strided_view::ElementOp;
 
 /// Independent accumulators of the contiguous leaf kernel.
-const LANES: usize = 8;
+const LANES: usize = 16;
 
 /// Fixed element budget of one leaf of the deterministic full-reduction tree.
-const FULL_REDUCE_LEAF: usize = 4096;
+const FULL_REDUCE_LEAF: usize = 65536;
+
+/// Outputs accumulated together by the outer-axis sweep of partial reductions.
+const SWEEP_BLOCK: usize = 2048;
 
 /// Conversion of a real component to the `f64` accumulator.
 #[inline(always)]
@@ -56,6 +61,11 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
 }
 
 /// Blue's three-bucket scaled Euclidean norm accumulator.
+///
+/// Adapted nearly line for line from tenferro's `BlueNormAcc`. The three-bucket
+/// algorithm is J. L. Blue, "A Portable Fortran Program to Find the Euclidean
+/// Norm of a Vector", ACM Transactions on Mathematical Software 4(1), 15-23
+/// (1978).
 #[derive(Clone, Copy)]
 struct BlueAcc {
     sbig: f64,
@@ -163,6 +173,18 @@ impl<T: ComplexFloat> NormAcc<T> for BlueAcc {
     }
 }
 
+/// Adds `|value|^2` to a `f64` sum of squares.
+#[inline(always)]
+fn push_square<T: ComplexFloat>(sum: &mut f64, value: T) {
+    let re = to_f64(value.re());
+    let mut term = re * re;
+    if is_complex::<T>() {
+        let im = to_f64(value.im());
+        term += im * im;
+    }
+    *sum += term;
+}
+
 /// Sum of squared magnitudes accumulated in `f64`.
 #[derive(Clone, Copy)]
 struct SquaredAcc(f64);
@@ -175,13 +197,7 @@ impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
 
     #[inline(always)]
     fn push(&mut self, value: T) {
-        let re = to_f64(value.re());
-        let mut sum = re * re;
-        if is_complex::<T>() {
-            let im = to_f64(value.im());
-            sum += im * im;
-        }
-        self.0 += sum;
+        push_square(&mut self.0, value);
     }
 
     #[inline(always)]
@@ -192,6 +208,35 @@ impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
     #[inline(always)]
     fn finish(self) -> f64 {
         self.0
+    }
+}
+
+/// Sum of squared magnitudes accumulated in `f64`, finished with a square root.
+///
+/// Used by `norm` for 32-bit real types (`f32` / `Complex32`), whose whole
+/// range squares without overflow or underflow in `f64`.
+#[derive(Clone, Copy)]
+struct SqrtSquaredAcc(f64);
+
+impl<T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc {
+    #[inline(always)]
+    fn identity() -> Self {
+        Self(0.0)
+    }
+
+    #[inline(always)]
+    fn push(&mut self, value: T) {
+        push_square(&mut self.0, value);
+    }
+
+    #[inline(always)]
+    fn combine(self, rhs: Self) -> Self {
+        Self(self.0 + rhs.0)
+    }
+
+    #[inline(always)]
+    fn finish(self) -> f64 {
+        self.0.sqrt()
     }
 }
 
@@ -268,6 +313,24 @@ fn output_dims(src_dims: &[usize], axes: &[usize]) -> Result<InlineVec<usize>> {
     Ok(dims)
 }
 
+/// Combines the lanes of [`fold_slice`] left to right.
+///
+/// Not inlined on purpose: the lane array crosses the call by memory, which
+/// keeps the lanes of the surrounding loop in vector registers instead of
+/// making the loop extract and re-insert every lane on each chunk.
+#[inline(never)]
+fn combine_lanes<A, T>(lanes: [A; LANES]) -> A
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+{
+    let mut acc = lanes[0];
+    for &lane in &lanes[1..] {
+        acc = A::combine(acc, lane);
+    }
+    acc
+}
+
 /// Folds one contiguous slice with independent lane accumulators.
 #[inline(always)]
 fn fold_slice<A, T, Op>(slice: &[T]) -> A
@@ -283,8 +346,13 @@ where
         }
         return acc;
     }
-    let mut lanes = [A::identity(); LANES];
-    let (chunks, remainder) = slice.as_chunks::<LANES>();
+    let (head, rest) = slice.split_at(LANES);
+    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
+        let mut acc = A::identity();
+        acc.push(Op::apply(head[lane]));
+        acc
+    });
+    let (chunks, remainder) = rest.as_chunks::<LANES>();
     for chunk in chunks {
         for (lane, &value) in lanes.iter_mut().zip(chunk) {
             lane.push(Op::apply(value));
@@ -293,11 +361,54 @@ where
     for (lane, &value) in lanes.iter_mut().zip(remainder) {
         lane.push(Op::apply(value));
     }
-    let mut acc = lanes[0];
-    for &lane in &lanes[1..] {
-        acc = A::combine(acc, lane);
+    combine_lanes(lanes)
+}
+
+/// Dispatched contiguous leaf body for [`push_run`].
+///
+/// Using `pulp::WithSimd` with `#[inline(always)]` inlines [`fold_slice`] into
+/// pulp's `V3`/`V4` target-feature functions on baseline builds, unlike a
+/// closure passed to `simd::dispatch_if_large`.
+#[cfg(feature = "simd")]
+struct FoldSlice<'a, A, T, Op> {
+    slice: &'a [T],
+    _acc: core::marker::PhantomData<A>,
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(feature = "simd")]
+impl<A, T, Op> pulp::WithSimd for FoldSlice<'_, A, T, Op>
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    type Output = A;
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        fold_slice::<A, T, Op>(self.slice)
     }
-    acc
+}
+
+/// Runs [`fold_slice`] under runtime SIMD dispatch when the slice is large
+/// enough to amortize the dispatch.
+#[inline(always)]
+fn dispatch_fold_slice<A, T, Op>(slice: &[T]) -> A
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    #[cfg(feature = "simd")]
+    if slice.len() >= crate::simd::DISPATCH_MIN_LEN {
+        return pulp::Arch::new().dispatch(FoldSlice {
+            slice,
+            _acc: core::marker::PhantomData::<A>,
+            _op: core::marker::PhantomData::<Op>,
+        });
+    }
+    fold_slice::<A, T, Op>(slice)
 }
 
 /// Folds `len` elements starting at `ptr` with step `stride` into `acc`.
@@ -317,7 +428,7 @@ where
     if stride == 1 {
         // SAFETY: the caller proves `len` readable unit-stride elements.
         let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-        let local = crate::simd::dispatch_if_large(len, || fold_slice::<A, T, Op>(slice));
+        let local = dispatch_fold_slice::<A, T, Op>(slice);
         *acc = A::combine(*acc, local);
         return;
     }
@@ -329,6 +440,125 @@ where
             cursor = cursor.wrapping_offset(stride);
         }
     }
+}
+
+/// Folds one reduced run into a block of adjacent outputs at once.
+///
+/// The leading kept axis has unit source stride, so for each reduced index the
+/// block's source values are contiguous and each output receives the reduced
+/// elements in the same fixed order.
+///
+/// # Safety
+/// `ptr.offset(k * stride + i)` must be a readable element for `k < len` and
+/// every `i < accs.len()`.
+#[inline(always)]
+unsafe fn push_sweep_run<A, T, Op>(ptr: *const T, stride: isize, len: usize, accs: &mut [A])
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    let width = accs.len();
+    let mut row = ptr;
+    let mut k = 0usize;
+    while k + 4 <= len {
+        let r0 = row;
+        let r1 = r0.wrapping_offset(stride);
+        let r2 = r1.wrapping_offset(stride);
+        let r3 = r2.wrapping_offset(stride);
+        // SAFETY: the caller proves every row's `width` contiguous elements
+        // are readable, and `k + 4 <= len` covers all four rows.
+        let (v0, v1, v2, v3) = unsafe {
+            (
+                core::slice::from_raw_parts(r0, width),
+                core::slice::from_raw_parts(r1, width),
+                core::slice::from_raw_parts(r2, width),
+                core::slice::from_raw_parts(r3, width),
+            )
+        };
+        for (index, slot) in accs.iter_mut().enumerate() {
+            let mut acc = *slot;
+            acc.push(Op::apply(v0[index]));
+            acc.push(Op::apply(v1[index]));
+            acc.push(Op::apply(v2[index]));
+            acc.push(Op::apply(v3[index]));
+            *slot = acc;
+        }
+        k += 4;
+        if k < len {
+            row = r3.wrapping_offset(stride);
+        }
+    }
+    while k < len {
+        // SAFETY: the caller proves the `width` contiguous elements from
+        // `row` are readable.
+        let values = unsafe { core::slice::from_raw_parts(row, width) };
+        for (slot, &value) in accs.iter_mut().zip(values) {
+            let mut acc = *slot;
+            acc.push(Op::apply(value));
+            *slot = acc;
+        }
+        k += 1;
+        if k < len {
+            row = row.wrapping_offset(stride);
+        }
+    }
+}
+
+/// Dispatched sweep body for [`push_sweep_run`].
+///
+/// Using `pulp::WithSimd` with `#[inline(always)]` inlines the inner output
+/// loop into pulp's `V3`/`V4` target-feature functions on baseline builds.
+#[cfg(feature = "simd")]
+struct SweepRun<'a, A, T, Op> {
+    ptr: *const T,
+    stride: isize,
+    len: usize,
+    accs: &'a mut [A],
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(feature = "simd")]
+impl<A, T, Op> pulp::WithSimd for SweepRun<'_, A, T, Op>
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        // SAFETY: forwarded from `dispatch_sweep_run`'s caller.
+        unsafe { push_sweep_run::<A, T, Op>(self.ptr, self.stride, self.len, self.accs) }
+    }
+}
+
+/// Runs [`push_sweep_run`] under runtime SIMD dispatch when the block work is
+/// large enough to amortize it.
+///
+/// # Safety
+/// Same safety contract as [`push_sweep_run`].
+#[inline(always)]
+unsafe fn dispatch_sweep_run<A, T, Op>(ptr: *const T, stride: isize, len: usize, accs: &mut [A])
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    #[cfg(feature = "simd")]
+    if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
+        pulp::Arch::new().dispatch(SweepRun {
+            ptr,
+            stride,
+            len,
+            accs,
+            _op: core::marker::PhantomData::<Op>,
+        });
+        return;
+    }
+    // SAFETY: forwarded caller contract.
+    unsafe { push_sweep_run::<A, T, Op>(ptr, stride, len, accs) };
 }
 
 /// Deterministic full-reduction tree over fused dims and strides.
@@ -476,6 +706,27 @@ where
     Op: ElementOp<T>,
 {
     let mut acc = A::identity();
+    if red_dims.is_empty() {
+        // SAFETY: a rank-0 reduced plan visits the single source element of
+        // this output.
+        acc.push(Op::apply(unsafe { *src.as_const().offset(base_offset) }));
+        return acc;
+    }
+    if red_dims.len() == 1 {
+        let stride = red_strides
+            .first()
+            .and_then(|strides| strides.first().copied())
+            .unwrap_or(1);
+        // SAFETY: the single fused reduced axis covers the validated source
+        // elements belonging to this output.
+        push_run::<A, T, Op>(
+            unsafe { src.as_const().offset(base_offset) },
+            stride,
+            red_dims[0],
+            &mut acc,
+        );
+        return acc;
+    }
     let initial = [base_offset];
     // INVARIANT: the callback is infallible; every source offset is within the
     // validated source view.
@@ -561,6 +812,143 @@ fn reduce_outputs_range<A, T, Op>(
             src_off -= (kept[axis].extent - 1) as isize * kept[axis].src_stride;
             dest_off -= (kept[axis].extent - 1) as isize * kept[axis].dest_stride;
             axis += 1;
+        }
+    }
+}
+
+/// Reduces the outputs in `range` by sweeping a block of adjacent outputs
+/// along the leading kept axis together.
+///
+/// Requires `kept[0].src_stride == 1` and `kept[0].dest_stride == 1`. Each
+/// output still sees its reduced elements in the fixed plan order, so the
+/// result is independent of how the output range is partitioned.
+fn sweep_outputs_range<A, T, Op>(
+    src: SendPtr<T>,
+    dest: SendPtr<T::Real>,
+    range: Range<usize>,
+    kept: &[KeptAxis],
+    red_dims: &[usize],
+    red_blocks: &[usize],
+    red_strides: &[InlineVec<isize>],
+) where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    T::Real: Float + Zero,
+    Op: ElementOp<T>,
+{
+    let rank = kept.len();
+    let mut coords_inline = [0usize; strided_view::INLINE_RANK];
+    let mut coords_heap: Vec<usize> = Vec::new();
+    let coords: &mut [usize] = if rank <= strided_view::INLINE_RANK {
+        &mut coords_inline[..rank]
+    } else {
+        coords_heap.resize(rank, 0);
+        &mut coords_heap[..]
+    };
+    let mut rest = range.start;
+    let mut src_off = 0isize;
+    let mut dest_off = 0isize;
+    for (coord, axis) in coords.iter_mut().zip(kept) {
+        *coord = rest % axis.extent;
+        rest /= axis.extent;
+        src_off += *coord as isize * axis.src_stride;
+        dest_off += *coord as isize * axis.dest_stride;
+    }
+
+    let mut output = range.start;
+    let dest_ptr = dest.as_ptr();
+    while output < range.end {
+        let len = (kept[0].extent - coords[0])
+            .min(range.end - output)
+            .min(SWEEP_BLOCK);
+        let mut accs = [const { core::mem::MaybeUninit::<A>::uninit() }; SWEEP_BLOCK];
+        for slot in &mut accs[..len] {
+            slot.write(A::identity());
+        }
+        // SAFETY: the first `len` slots were just initialized and `A` is `Copy`
+        // with no drop glue.
+        let acc_slice: &mut [A] =
+            unsafe { core::slice::from_raw_parts_mut(accs.as_mut_ptr().cast::<A>(), len) };
+        if red_dims.is_empty() {
+            // SAFETY: the rank-0 reduced plan visits the single source element
+            // of each output in the block, contiguous along `kept[0]`.
+            unsafe {
+                dispatch_sweep_run::<A, T, Op>(src.as_const().offset(src_off), 1, 1, acc_slice);
+            }
+        } else if red_dims.len() == 1 {
+            let stride = red_strides
+                .first()
+                .and_then(|strides| strides.first().copied())
+                .unwrap_or(1);
+            // SAFETY: the single fused reduced axis visits the validated source
+            // elements of this output block, contiguous along `kept[0]`.
+            unsafe {
+                dispatch_sweep_run::<A, T, Op>(
+                    src.as_const().offset(src_off),
+                    stride,
+                    red_dims[0],
+                    acc_slice,
+                );
+            }
+        } else {
+            let initial = [src_off];
+            // INVARIANT: the callback is infallible; every source offset is
+            // within the validated source view.
+            let _ = for_each_inner_block_preordered(
+                red_dims,
+                red_blocks,
+                red_strides,
+                &initial,
+                |offsets, run_len, inner| {
+                    let stride = inner.first().copied().unwrap_or(1);
+                    // SAFETY: the reduced-axis plan visits the validated
+                    // elements of this output block, and `kept[0]` has unit
+                    // source stride.
+                    unsafe {
+                        dispatch_sweep_run::<A, T, Op>(
+                            src.as_const().offset(offsets[0]),
+                            stride,
+                            run_len,
+                            acc_slice,
+                        );
+                    }
+                    Ok(())
+                },
+            );
+        }
+        for (index, acc) in acc_slice.iter().enumerate() {
+            // SAFETY: the destination is injective, these are outputs in
+            // `range`, and `kept[0]` has unit destination stride.
+            unsafe {
+                dest_ptr
+                    .offset(dest_off + index as isize)
+                    .write(from_f64::<T::Real>(acc.finish()));
+            }
+        }
+        output += len;
+        coords[0] += len;
+        src_off += len as isize;
+        dest_off += len as isize;
+        if output >= range.end {
+            break;
+        }
+        if coords[0] == kept[0].extent {
+            src_off -= kept[0].extent as isize;
+            dest_off -= kept[0].extent as isize;
+            coords[0] = 0;
+            let mut axis = 1;
+            loop {
+                coords[axis] += 1;
+                if coords[axis] < kept[axis].extent {
+                    src_off += kept[axis].src_stride;
+                    dest_off += kept[axis].dest_stride;
+                    break;
+                }
+                coords[axis] = 0;
+                src_off -= (kept[axis].extent - 1) as isize * kept[axis].src_stride;
+                dest_off -= (kept[axis].extent - 1) as isize * kept[axis].dest_stride;
+                axis += 1;
+            }
         }
     }
 }
@@ -656,6 +1044,18 @@ where
         }
     }
 
+    if rank == 0 {
+        // The source is one element and every axis (there are none) is
+        // reduced; the destination may have any rank with one element.
+        let mut acc = A::identity();
+        // SAFETY: a rank-0 view references exactly one readable element.
+        acc.push(Op::apply(unsafe { *src.ptr() }));
+        // SAFETY: validation proved the destination has exactly one reachable
+        // element.
+        unsafe { dest.as_mut_ptr().write(from_f64::<T::Real>(acc.finish())) };
+        return Ok(());
+    }
+
     if axes.is_empty() {
         return crate::map_into(
             dest,
@@ -695,8 +1095,9 @@ where
         d += 1;
     }
 
-    if kept_rank == 0 {
-        // All axes are reduced: one output element.
+    if kept_rank == 0 || dest_total == 1 {
+        // One output element: either all axes are reduced, or every kept axis
+        // has extent one.
         if reduce_total == 0 {
             // SAFETY: validation proved the destination has exactly one
             // reachable element.
@@ -756,18 +1157,49 @@ where
     let src_send = SendPtr(src.ptr() as *mut T);
     let dest_send = SendPtr(dest.as_mut_ptr());
     let red_strides_ref: &[InlineVec<isize>] = &ordered_strides;
+    let red_lead_stride = ordered_strides
+        .first()
+        .and_then(|strides| strides.first().copied())
+        .unwrap_or(1);
+    let sweep = kept[0].src_stride == 1
+        && kept[0].dest_stride == 1
+        && kept[0].extent >= 2
+        && !fused_dims.is_empty()
+        && red_lead_stride != 1;
     if !exec.is_serial() {
         parallel_for_each(0..dest_total, exec, &|range| {
-            reduce_outputs_range::<A, T, Op>(
-                src_send,
-                dest_send,
-                range,
-                kept_slice,
-                &fused_dims,
-                &plan.block,
-                red_strides_ref,
-            );
+            if sweep {
+                sweep_outputs_range::<A, T, Op>(
+                    src_send,
+                    dest_send,
+                    range,
+                    kept_slice,
+                    &fused_dims,
+                    &plan.block,
+                    red_strides_ref,
+                );
+            } else {
+                reduce_outputs_range::<A, T, Op>(
+                    src_send,
+                    dest_send,
+                    range,
+                    kept_slice,
+                    &fused_dims,
+                    &plan.block,
+                    red_strides_ref,
+                );
+            }
         });
+    } else if sweep {
+        sweep_outputs_range::<A, T, Op>(
+            src_send,
+            dest_send,
+            0..dest_total,
+            kept_slice,
+            &fused_dims,
+            &plan.block,
+            red_strides_ref,
+        );
     } else {
         reduce_outputs_range::<A, T, Op>(
             src_send,
@@ -790,7 +1222,8 @@ where
 /// produces the identity `0`.
 ///
 /// The result is bit-identical for every thread count. `f32` and `Complex32`
-/// accumulate in `f64`; `f64` and `Complex64` use a scaled three-bucket
+/// sum squares in `f64` and take a square root at the end (the whole `f32`
+/// range squares in `f64`); `f64` and `Complex64` use a scaled three-bucket
 /// accumulator that avoids intermediate overflow and underflow. A NaN input
 /// yields NaN, an infinite input yields `+inf`, and true overflow yields
 /// `+inf`.
@@ -829,7 +1262,11 @@ where
     T::Real: Float + Default + Zero + Send + Sync + 'static,
     Op: ElementOp<T>,
 {
-    reduce_into::<BlueAcc, T, Op>(dest, src, axes, exec)
+    if core::mem::size_of::<T::Real>() == 4 {
+        reduce_into::<SqrtSquaredAcc, T, Op>(dest, src, axes, exec)
+    } else {
+        reduce_into::<BlueAcc, T, Op>(dest, src, axes, exec)
+    }
 }
 
 /// Squared Euclidean norm over `axes` into `dest`.
@@ -885,7 +1322,10 @@ where
 /// produces the identity `0`.
 ///
 /// The result is bit-identical for every thread count. `f32` and `Complex32`
-/// accumulate in `f64`; complex magnitudes are evaluated in `f64`.
+/// accumulate in `f64`; complex magnitudes are evaluated in `f64` with
+/// `hypot`. Consequently a complex value with one infinite and one NaN
+/// component contributes `+inf` here, while [`norm_into`] and
+/// [`norm_squared_into`] yield NaN.
 ///
 /// # Errors
 ///

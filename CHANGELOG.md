@@ -10,10 +10,12 @@ Per-release worklogs live in `docs/worklogs/`.
 
 - Add `norm`, `norm_squared`, `abs_sum` and their `_into` forms over any subset
   of axes for `f32`/`f64`/`Complex32`/`Complex64` with real output. `f32` and
-  `Complex32` accumulate in `f64`, `norm` uses a scaled three-bucket
-  accumulator, and full reductions split at fixed boundaries so results are
-  bit-identical across thread counts. Metadata and traversal allocate nothing
-  up to the inline rank.
+  `Complex32` accumulate in `f64` and `norm` sums squares in `f64` before the
+  square root; `f64` and `Complex64` `norm` use a scaled three-bucket
+  accumulator. Full reductions split at fixed boundaries and partial
+  reductions visit each output's reduced elements in a fixed order, so results
+  are bit-identical across thread counts. Metadata and traversal allocate
+  nothing up to the inline rank.
 
 ### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
 

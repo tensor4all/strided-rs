@@ -440,6 +440,19 @@ fn norm_handles_rank0_empty_and_special_values() {
     let view = StridedView::<f64>::new(&[f64::INFINITY, 1.0], &[2], &[1], 0).unwrap();
     assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+
+    // Complex magnitude uses hypot: (inf, NaN) gives +inf for abs_sum, while
+    // norm and norm_squared propagate NaN.
+    let c64_inf_nan = [Complex64::new(f64::INFINITY, f64::NAN)];
+    let view = StridedView::<Complex64>::new(&c64_inf_nan, &[1], &[1], 0).unwrap();
+    assert!(norm(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+    let c32_inf_nan = [Complex32::new(f32::INFINITY, f32::NAN)];
+    let view = StridedView::<Complex32>::new(&c32_inf_nan, &[1], &[1], 0).unwrap();
+    assert!(norm(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
 }
 
 #[test]
@@ -552,6 +565,15 @@ fn norm_into_validates_shapes_axes_and_empty_axes() {
         ),
         Err(StridedError::NonInjectiveOutputLayout)
     ));
+
+    // A rank-0 source with no reduced axes accepts any one-element destination.
+    let scalar = StridedView::<f64>::new(&[-3.5], &[], &[], 0).unwrap();
+    let mut one = StridedArray::<f64>::col_major(&[1]);
+    norm_into(&mut one.view_mut(), &scalar, &[], Exec::serial()).unwrap();
+    assert_eq!(one.data(), &[3.5]);
+    let mut matrix_one = StridedArray::<f64>::col_major(&[1, 1]);
+    norm_squared_into(&mut matrix_one.view_mut(), &scalar, &[], Exec::serial()).unwrap();
+    assert_eq!(matrix_one.data(), &[12.25]);
 }
 
 #[test]
