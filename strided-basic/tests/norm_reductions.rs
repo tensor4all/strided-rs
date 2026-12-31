@@ -338,6 +338,30 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
         .collect();
     let short = StridedView::<f64>::new(&short_data, &short_dims, &[1, 16], 0).unwrap();
     check_thread_counts(&short, &[0], "f64 wide short block");
+
+    // Complex64 mixed-magnitude short runs exercise the BlueAcc block fallback
+    // across block boundaries.
+    let short_c64: Vec<Complex64> = (0..short_dims[0] * short_dims[1])
+        .map(|i| {
+            let magnitude = match i % 4 {
+                0 => 1e-200,
+                1 => 1e200,
+                2 => 1.0,
+                _ => 3.0,
+            };
+            Complex64::new(
+                magnitude * (1.0 + (i % 5) as f64 * 0.1),
+                -magnitude * (0.5 + (i % 3) as f64 * 0.2),
+            )
+        })
+        .collect();
+    let short_c64_view =
+        StridedView::<Complex64>::new(&short_c64, &short_dims, &[1, 16], 0).unwrap();
+    check_thread_counts(
+        &short_c64_view,
+        &[0],
+        "c64 wide short block mixed magnitude",
+    );
 }
 
 fn norm_f64(data: &[f64]) -> f64 {

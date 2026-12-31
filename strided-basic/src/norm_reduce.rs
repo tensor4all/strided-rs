@@ -54,6 +54,9 @@ fn is_complex<T: ComplexFloat>() -> bool {
 
 /// Accumulator of one norm-like reduction.
 trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
+    /// Whether the short contiguous block path is used for this accumulator.
+    const BLOCK_PATH: bool = true;
+
     fn identity() -> Self;
     fn push(&mut self, value: T);
     fn combine(self, rhs: Self) -> Self;
@@ -77,10 +80,11 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
     /// starts are `out_stride` elements apart, updating each output in the
     /// fixed element order.
     ///
+    /// Every element of `accs` must hold `A::identity()` on entry.
+    ///
     /// # Safety
     /// `ptr.offset(i * out_stride + k)` must be readable for every
-    /// `i < accs.len()` and `k < len`, and every element of `accs` must be
-    /// `A::identity()` on entry.
+    /// `i < accs.len()` and `k < len`.
     unsafe fn block_run<Op: ElementOp<T>>(
         ptr: *const T,
         out_stride: isize,
@@ -461,6 +465,8 @@ impl<const COMPLEX: bool> SquaredAcc<COMPLEX> {
 }
 
 impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SquaredAcc<COMPLEX> {
+    const BLOCK_PATH: bool = !COMPLEX || core::mem::size_of::<T::Real>() != 4;
+
     #[inline(always)]
     fn identity() -> Self {
         Self(0.0)
@@ -523,6 +529,8 @@ impl<const COMPLEX: bool> SqrtSquaredAcc<COMPLEX> {
 }
 
 impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc<COMPLEX> {
+    const BLOCK_PATH: bool = !COMPLEX || core::mem::size_of::<T::Real>() != 4;
+
     #[inline(always)]
     fn identity() -> Self {
         Self(0.0)
@@ -863,9 +871,9 @@ where
     if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
         // An AVX-512 build already carries the vector features, and calling
         // the body directly keeps its target-tuned auto-vectorization (pulp's
-        // `#[target_feature]` wrapper loses it (measured on Zen 5: 42 us vs
-        // 53 us for the 300x300 f64 sweep). An AVX2-only
-        // build (x86-64-v3) must still dispatch at run time, or it stays on
+        // `#[target_feature]` wrapper loses it; measured on Zen 5: 42 us vs
+        // 53 us for the 300x300 f64 sweep). An AVX2-only build (x86-64-v3)
+        // must still dispatch at run time, or it stays on
         // AVX2 even on an AVX-512 machine; baseline builds dispatch too.
         #[cfg(target_feature = "avx512f")]
         {
@@ -1610,8 +1618,9 @@ where
         && kept[0].extent >= 2
         && !fused_dims.is_empty()
         && red_lead_stride != 1;
-    let short_block = kept[0].dest_stride == 1
-        && kept[0].extent >= 2
+    let short_block = A::BLOCK_PATH
+        && kept[0].dest_stride == 1
+        && kept[0].extent >= 8
         && fused_dims.len() == 1
         && red_lead_stride == 1
         && kept[0].src_stride == fused_dims[0] as isize
