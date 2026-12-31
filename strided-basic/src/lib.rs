@@ -82,8 +82,9 @@
 //!   `beta == 0`, `beta == 1`, and general cases selected once per call
 //! - [`fma_acc`]: `dest[i] += a[i] * b[i]`
 //! - [`sum`], [`dot`]: Reductions
-//! - [`norm`], [`norm_squared`], [`abs_sum`] and their `_into` forms:
-//!   thread-count-independent norm reductions over any subset of axes
+//! - [`norm`], [`norm_into`], [`abs_sum`], [`abs_sum_into`],
+//!   [`squared_norm_into`]: thread-count-independent norm reductions over any
+//!   subset of axes
 //! - [`conj_dot`], [`squared_norm`]: runtime-dispatched contiguous-slice
 //!   conjugate dot and squared norm with a fixed reduction order
 //! - [`symmetrize_into`], [`symmetrize_conj_into`]: Matrix symmetrization
@@ -177,7 +178,7 @@ pub use map_view::{
     zip_map4_into, Classed, CompareOp, MapFn,
 };
 pub use nan_select::{nan_propagating_maximum, nan_propagating_minimum};
-pub use norm_reduce::{abs_sum, abs_sum_into, norm, norm_into, norm_squared, norm_squared_into};
+pub use norm_reduce::{abs_sum, abs_sum_into, norm, norm_into, squared_norm_into};
 pub use ops_view::{
     add_acc, axpy_acc, copy_conj_into, copy_into, copy_into_col_major, copy_into_uninit,
     copy_scale_into, copy_transpose_scale_into, dot, fma_acc, mul_acc, sum, symmetrize_conj_into,

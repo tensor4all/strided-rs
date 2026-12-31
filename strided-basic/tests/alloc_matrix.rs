@@ -31,10 +31,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use strided_basic::{
     abs_sum_into, add_acc, axpy_acc, batched_outer_product_into, col_major_strides, dot,
-    embed_diagonal_into_uninit, fma_acc, map_into, map_update_into, mul_acc, norm_into,
-    norm_squared_into, reduce, reduce_axis_into, sum, symmetrize_into, zip_map2_into,
-    zip_map3_into, zip_map4_into, zip_reduce, zip_update2_into, zip_update3_into, Exec, Identity,
-    Pool, StridedArray, StridedView, StridedViewMut,
+    embed_diagonal_into_uninit, fma_acc, map_into, map_update_into, mul_acc, norm_into, reduce,
+    reduce_axis_into, squared_norm_into, sum, symmetrize_into, zip_map2_into, zip_map3_into,
+    zip_map4_into, zip_reduce, zip_update2_into, zip_update3_into, Exec, Identity, Pool,
+    StridedArray, StridedView, StridedViewMut,
 };
 
 const SMALL_TENSOR_THRESHOLD: usize = 1024;
@@ -456,13 +456,13 @@ fn run_map_entries(dims: &[usize], pool: &Pool) {
                     .unwrap();
             norm_into(&mut dest, &source, &[0], exec).unwrap();
         });
-        assert_entry("norm_squared_into", pool, dims, &kinds, |kind, exec| {
+        assert_entry("squared_norm_into", pool, dims, &kinds, |kind, exec| {
             let strides = &layouts[kind_index(kind)];
             let source = sv(&src, dims, strides, 0).unwrap();
             let mut dest =
                 StridedViewMut::new(&mut out[..reduced_len], &reduced, &reduced_strides, 0)
                     .unwrap();
-            norm_squared_into(&mut dest, &source, &[0], exec).unwrap();
+            squared_norm_into(&mut dest, &source, &[0], exec).unwrap();
         });
         assert_entry("abs_sum_into", pool, dims, &kinds, |kind, exec| {
             let strides = &layouts[kind_index(kind)];

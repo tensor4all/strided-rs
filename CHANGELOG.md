@@ -8,14 +8,17 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
-- Add `norm`, `norm_squared`, `abs_sum` and their `_into` forms over any subset
-  of axes for `f32`/`f64`/`Complex32`/`Complex64` with real output. `f32` and
-  `Complex32` accumulate in `f64` and `norm` sums squares in `f64` before the
-  square root; `f64` and `Complex64` `norm` use a scaled three-bucket
-  accumulator. Full reductions split at fixed boundaries and partial
-  reductions visit each output's reduced elements in a fixed order, so results
-  are bit-identical across thread counts. Metadata and traversal allocate
-  nothing up to the inline rank.
+- Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`
+  over any subset of axes for `f32`/`f64`/`Complex32`/`Complex64` with real
+  output. `f32` and `Complex32` accumulate in `f64` and `norm` sums squares in
+  `f64` before the square root; `f64` and `Complex64` `norm` use a scaled
+  three-bucket accumulator. `squared_norm_into` writes the squared norm into
+  caller storage and accumulates `f32`/`Complex32` in `f64`, unlike the
+  contiguous-slice `squared_norm`, which accumulates in the scalar type. Full
+  reductions split at fixed boundaries and partial reductions visit each
+  output's reduced elements in a fixed order, so results are bit-identical
+  across thread counts. Metadata and traversal allocate nothing up to the
+  inline rank.
 
 ### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
 

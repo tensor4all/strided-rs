@@ -8,7 +8,7 @@ depend on one another.
 ## Scope
 
 - Unary/Binary/N-ary map kernels (`map_into`, `zip_map*_into`)
-- Reductions (`reduce`, `reduce_axis`)
+- Reductions (`reduce`, `reduce_axis`, `norm`, `norm_into`, `abs_sum`, `abs_sum_into`, `squared_norm_into`)
 - Prepared plans: `compile` validates the layout once and returns a handle whose
   `execute` reuses that work.
   - Copy and update: `CopyPlan`, `UpdatePlan`

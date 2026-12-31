@@ -1281,6 +1281,12 @@ where
 /// Squares are not rescaled, so an intermediate sum may overflow to `inf` for
 /// values whose square exceeds the accumulator range.
 ///
+/// For a contiguous slice, [`squared_norm`](crate::squared_norm) computes the
+/// same sum accumulating in the scalar type itself (`f32` / `Complex32` in
+/// `f32`, `f64` / `Complex64` in `f64`). This strided form accumulates `f32`
+/// and `Complex32` in `f64` and converts the final result to the output type,
+/// so the two can differ in roundoff.
+///
 /// # Errors
 ///
 /// As [`norm_into`].
@@ -1288,7 +1294,7 @@ where
 /// # Examples
 ///
 /// ```
-/// use strided_basic::{norm_squared_into, Exec, StridedArray};
+/// use strided_basic::{squared_norm_into, Exec, StridedArray};
 /// let src = StridedArray::<f32>::from_parts(
 ///     vec![1.0, 2.0, 3.0, 4.0],
 ///     &[2, 2],
@@ -1297,10 +1303,10 @@ where
 /// )
 /// .unwrap();
 /// let mut dest = StridedArray::<f32>::col_major(&[2]);
-/// norm_squared_into(&mut dest.view_mut(), &src.view(), &[0], Exec::serial()).unwrap();
+/// squared_norm_into(&mut dest.view_mut(), &src.view(), &[0], Exec::serial()).unwrap();
 /// assert_eq!(dest.data(), &[5.0, 25.0]);
 /// ```
-pub fn norm_squared_into<T, Op>(
+pub fn squared_norm_into<T, Op>(
     dest: &mut StridedViewMut<T::Real>,
     src: &StridedView<T, Op>,
     axes: &[usize],
@@ -1325,7 +1331,7 @@ where
 /// accumulate in `f64`; complex magnitudes are evaluated in `f64` with
 /// `hypot`. Consequently a complex value with one infinite and one NaN
 /// component contributes `+inf` here, while [`norm_into`] and
-/// [`norm_squared_into`] yield NaN.
+/// [`squared_norm_into`] yield NaN.
 ///
 /// # Errors
 ///
@@ -1399,41 +1405,6 @@ where
     let dims = output_dims(src.dims(), axes)?;
     let mut out = StridedArray::<T::Real>::try_col_major(&dims)?;
     norm_into(&mut out.view_mut(), src, axes, exec)?;
-    Ok(out)
-}
-
-/// Squared Euclidean norm over `axes`, returning a new column-major array.
-///
-/// The output has the source shape with `axes` removed; a full reduction
-/// returns a rank-0 array. See [`norm_squared_into`] for the numerical
-/// contract.
-///
-/// # Errors
-///
-/// As [`norm_squared_into`], plus [`StridedError::OffsetOverflow`] when the
-/// output layout cannot be represented.
-///
-/// # Examples
-///
-/// ```
-/// use strided_basic::{norm_squared, Exec, StridedArray};
-/// let src = StridedArray::<f64>::from_parts(vec![1.0, 2.0, 3.0], &[3], &[1], 0).unwrap();
-/// let out = norm_squared(&src.view(), &[0], Exec::serial()).unwrap();
-/// assert_eq!(out.data(), &[14.0]);
-/// ```
-pub fn norm_squared<T, Op>(
-    src: &StridedView<T, Op>,
-    axes: &[usize],
-    exec: Exec<'_>,
-) -> Result<StridedArray<T::Real>>
-where
-    T: ComplexFloat + Send + Sync + 'static,
-    T::Real: Float + Default + Zero + Send + Sync + 'static,
-    Op: ElementOp<T>,
-{
-    let dims = output_dims(src.dims(), axes)?;
-    let mut out = StridedArray::<T::Real>::try_col_major(&dims)?;
-    norm_squared_into(&mut out.view_mut(), src, axes, exec)?;
     Ok(out)
 }
 

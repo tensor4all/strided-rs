@@ -8,8 +8,8 @@ use common::Budget;
 use num_complex::{Complex32, Complex64, ComplexFloat};
 use num_traits::{Float, Zero};
 use strided_basic::{
-    abs_sum, abs_sum_into, norm, norm_into, norm_squared, norm_squared_into, ElementOp, Exec, Pool,
-    StridedArray, StridedError, StridedView,
+    abs_sum, abs_sum_into, norm, norm_into, squared_norm_into, ElementOp, Exec, Pool, StridedArray,
+    StridedError, StridedView,
 };
 
 fn for_each_index(dims: &[usize], mut f: impl FnMut(&[usize])) {
@@ -94,6 +94,22 @@ where
     out
 }
 
+fn squared_norm_values<T, Op>(
+    view: &StridedView<'_, T, Op>,
+    axes: &[usize],
+    exec: Exec<'_>,
+) -> strided_basic::Result<StridedArray<T::Real>>
+where
+    T: ComplexFloat + Send + Sync + 'static,
+    T::Real: Float + Default + Zero + Send + Sync + 'static,
+    Op: ElementOp<T>,
+{
+    let dims = kept_dims(view.dims(), axes);
+    let mut out = StridedArray::<T::Real>::col_major(&dims);
+    squared_norm_into(&mut out.view_mut(), view, axes, exec)?;
+    Ok(out)
+}
+
 fn close(a: f64, b: f64, tol: f64) -> bool {
     if a.is_nan() && b.is_nan() {
         return true;
@@ -112,7 +128,7 @@ fn check_layout_f64(dims: &[usize], strides: &[isize], offset: isize, data: &[f6
         let want_norm = want_sq.iter().map(|x| x.sqrt()).collect::<Vec<_>>();
 
         let got_abs = abs_sum(&view, &axes, Exec::serial()).unwrap();
-        let got_sq = norm_squared(&view, &axes, Exec::serial()).unwrap();
+        let got_sq = squared_norm_values(&view, &axes, Exec::serial()).unwrap();
         let got_norm = norm(&view, &axes, Exec::serial()).unwrap();
         assert_eq!(got_abs.dims(), kept_dims(dims, &axes));
         assert_eq!(got_sq.dims(), kept_dims(dims, &axes));
@@ -143,7 +159,7 @@ fn check_layout_complex(dims: &[usize], strides: &[isize], offset: isize, data: 
         let want_norm = want_sq.iter().map(|x| x.sqrt()).collect::<Vec<_>>();
 
         let got_abs = abs_sum(&view, &axes, Exec::serial()).unwrap();
-        let got_sq = norm_squared(&view, &axes, Exec::serial()).unwrap();
+        let got_sq = squared_norm_values(&view, &axes, Exec::serial()).unwrap();
         let got_norm = norm(&view, &axes, Exec::serial()).unwrap();
         for (i, &want) in want_abs.iter().enumerate() {
             assert!(close(got_abs.data()[i], want, 1e-13), "c abs {i}");
@@ -217,7 +233,11 @@ where
     T::Real: Float + Default + Zero + Send + Sync + 'static,
 {
     let serial_norm = bits(norm(view, axes, Exec::serial()).unwrap().data());
-    let serial_sq = bits(norm_squared(view, axes, Exec::serial()).unwrap().data());
+    let serial_sq = bits(
+        squared_norm_values(view, axes, Exec::serial())
+            .unwrap()
+            .data(),
+    );
     let serial_abs = bits(abs_sum(view, axes, Exec::serial()).unwrap().data());
     for threads in [1usize, 2, 4, 8, 16] {
         let exec = || Exec::new(pool16(), threads).unwrap();
@@ -227,7 +247,7 @@ where
             "{label} norm threads={threads}"
         );
         assert_eq!(
-            bits(norm_squared(view, axes, exec()).unwrap().data()),
+            bits(squared_norm_values(view, axes, exec()).unwrap().data()),
             serial_sq,
             "{label} squared threads={threads}"
         );
@@ -435,23 +455,35 @@ fn norm_handles_rank0_empty_and_special_values() {
 
     // Squared norm and absolute sum follow the same non-finite propagation.
     let view = StridedView::<f64>::new(&[f64::INFINITY, f64::NAN], &[2], &[1], 0).unwrap();
-    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(squared_norm_values(&view, &[0], Exec::serial())
+        .unwrap()
+        .data()[0]
+        .is_nan());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
     let view = StridedView::<f64>::new(&[f64::INFINITY, 1.0], &[2], &[1], 0).unwrap();
-    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
+    assert!(squared_norm_values(&view, &[0], Exec::serial())
+        .unwrap()
+        .data()[0]
+        .is_infinite());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
 
     // Complex magnitude uses hypot: (inf, NaN) gives +inf for abs_sum, while
-    // norm and norm_squared propagate NaN.
+    // norm and squared_norm_into propagate NaN.
     let c64_inf_nan = [Complex64::new(f64::INFINITY, f64::NAN)];
     let view = StridedView::<Complex64>::new(&c64_inf_nan, &[1], &[1], 0).unwrap();
     assert!(norm(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
-    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(squared_norm_values(&view, &[0], Exec::serial())
+        .unwrap()
+        .data()[0]
+        .is_nan());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
     let c32_inf_nan = [Complex32::new(f32::INFINITY, f32::NAN)];
     let view = StridedView::<Complex32>::new(&c32_inf_nan, &[1], &[1], 0).unwrap();
     assert!(norm(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
-    assert!(norm_squared(&view, &[0], Exec::serial()).unwrap().data()[0].is_nan());
+    assert!(squared_norm_values(&view, &[0], Exec::serial())
+        .unwrap()
+        .data()[0]
+        .is_nan());
     assert!(abs_sum(&view, &[0], Exec::serial()).unwrap().data()[0].is_infinite());
 }
 
@@ -459,7 +491,7 @@ fn norm_handles_rank0_empty_and_special_values() {
 fn f32_and_c32_norm_reductions_accumulate_in_f64() {
     let f32_view = StridedView::<f32>::new(&[4096.0, 1.0, 1.0, 1.0, 1.0], &[5], &[1], 0).unwrap();
     assert_eq!(
-        norm_squared(&f32_view, &[0], Exec::serial())
+        squared_norm_values(&f32_view, &[0], Exec::serial())
             .unwrap()
             .data(),
         &[16_777_220.0_f32]
@@ -474,7 +506,7 @@ fn f32_and_c32_norm_reductions_accumulate_in_f64() {
     ];
     let c32_view = StridedView::<Complex32>::new(&c32_data, &[5], &[1], 0).unwrap();
     assert_eq!(
-        norm_squared(&c32_view, &[0], Exec::serial())
+        squared_norm_values(&c32_view, &[0], Exec::serial())
             .unwrap()
             .data(),
         &[16_777_220.0_f32]
@@ -522,7 +554,7 @@ fn norm_into_validates_shapes_axes_and_empty_axes() {
     );
 
     let mut elementwise = StridedArray::<f64>::col_major(&[2, 3]);
-    norm_squared_into(
+    squared_norm_into(
         &mut elementwise.view_mut(),
         &src.view(),
         &[],
@@ -572,7 +604,7 @@ fn norm_into_validates_shapes_axes_and_empty_axes() {
     norm_into(&mut one.view_mut(), &scalar, &[], Exec::serial()).unwrap();
     assert_eq!(one.data(), &[3.5]);
     let mut matrix_one = StridedArray::<f64>::col_major(&[1, 1]);
-    norm_squared_into(&mut matrix_one.view_mut(), &scalar, &[], Exec::serial()).unwrap();
+    squared_norm_into(&mut matrix_one.view_mut(), &scalar, &[], Exec::serial()).unwrap();
     assert_eq!(matrix_one.data(), &[12.25]);
 }
 
@@ -582,8 +614,8 @@ fn norm_reductions_use_configured_budget_and_stay_serial_for_small_work() {
     let data: Vec<f64> = (0..dims[0] * dims[1]).map(|i| i as f64 + 1.0).collect();
     let view = StridedView::<f64>::new(&data, &dims, &[1, 32], 0).unwrap();
     for budget in [Budget::Serial, Budget::Pooled(2), Budget::Pooled(4)] {
-        let got = norm_squared(&view, &[0], budget.exec()).unwrap();
-        let serial = norm_squared(&view, &[0], Exec::serial()).unwrap();
+        let got = squared_norm_values(&view, &[0], budget.exec()).unwrap();
+        let serial = squared_norm_values(&view, &[0], Exec::serial()).unwrap();
         assert_eq!(got.data(), serial.data());
     }
 }
@@ -609,7 +641,7 @@ fn large_norm_reductions_install_on_the_target_pool() {
                 norm(&view, &axes, exec).unwrap();
             }
             "partial squared" => {
-                norm_squared(&view, &axes, exec).unwrap();
+                squared_norm_values(&view, &axes, exec).unwrap();
             }
             _ => {
                 abs_sum(&view, &axes, exec).unwrap();
