@@ -91,3 +91,54 @@ so. Local baseline-build 1T ratios (new / `reduce_axis`, column-major table
 shapes, shared evo host, pinned to one idle core, proportions only): c32
 `abs_sum` 300x300 axis0 0.28, 300x300 axis1 0.23, 16x4000 axis0 0.56, 4000x16
 axis1 0.24.
+
+## Short-block gate and c32 exclusion
+
+The short contiguous block kernel batches four outputs, so the first gate
+(`kept[0].extent >= 2`) took the block path for 2- and 3-wide leading kept
+extents where it never batched, and for extents with leftover outputs where the
+scalar tail lost time. The gate now requires `A::BLOCK_PATH`,
+`kept[0].extent >= 8`, and `kept[0].extent.is_multiple_of(4)`. Each accumulator
+advertises `NormAcc::BLOCK_PATH`: `SquaredAcc` and `SqrtSquaredAcc` disable it
+for 32-bit complex scalars (`Complex32` `squared_norm_into` and `norm`), while
+`AbsAcc` keeps it for `Complex32` `abs_sum`. The sweep test is checked before
+the block test (they are mutually exclusive), keeping the existing sweep
+dispatch first. The `block_run` safety note no longer lists the identity
+precondition (it is a correctness condition, not a safety condition), the
+unclosed comment parenthesis is fixed, and the committed thread-count test now
+includes a mixed-magnitude `Complex64` short-block case.
+
+Local baseline-build 1T numbers on evo (AMD Ryzen AI 9 HX 470, performance
+governor, pinned to CPU 8, thread CPU time, 9 interleaved trials of 5 rounds of
+1000 calls; shared host, proportions only; minimum across trials, with the
+median noted where it differed), new / `57da104e`, column-major axis 0:
+
+| Operation | Shape | new / `57da104e` |
+| --- | --- | ---: |
+| `squared_norm_into` f64 | 2x2x16000 | 0.99 |
+| `squared_norm_into` f64 | 2x3x10666 | 0.99 |
+| `squared_norm_into` f64 | 2x5x6400 | 1.00 |
+| `squared_norm_into` f64 | 4x2x8000 | 1.00 |
+| `squared_norm_into` f64 | 16x2x2000 | 1.05 (median 1.03) |
+| `squared_norm_into` f64 | 16x3x1333 | 0.99 |
+| `squared_norm_into` f64 | 16x5x800 | 1.00 |
+| `squared_norm_into` f64 | 16x4000 | 0.77 (0.70 vs reference) |
+| `abs_sum` f64 | 2x2x16000 | 1.03 |
+| `abs_sum` f64 | 16x2x2000 | 1.00 |
+| `abs_sum` f64 | 16x4000 | 0.69 |
+| `norm` f64 | 2x2x16000 | 0.94 |
+| `norm` f64 | 16x4000 | 0.74 |
+| `squared_norm_into` c32 | 16x4000 | 1.02 (median 1.06) |
+| `squared_norm_into` c32 | 8x8000 | 1.01 |
+| `squared_norm_into` c32 | 31x2064 | 1.01 |
+| `norm` c32 | 16x4000 | 1.01 (median 1.11) |
+| `abs_sum` c32 | 16x4000 | 0.51 |
+
+The tiny leading-extent shapes `squared_norm_into` f64 16x8..16x12 (128-192
+elements) measure 1.02-1.04x, where fixed overhead dominates; 9, 10 and 11 skip
+the block path and 8 and 12 pass the multiple-of-four gate. On all-tiny data
+(about `1e-200`) `norm` f64 is 1.37x slower than `57da104e` because
+`BlueAcc::block_run` sums the fast moderate-range path first and then folds
+each output a second time when the range check fails; this is left as a known
+trade-off for the moderate-range fast path. The evo2 rows will be re-measured
+at this head.

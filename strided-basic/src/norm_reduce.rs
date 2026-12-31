@@ -1621,21 +1621,14 @@ where
     let short_block = A::BLOCK_PATH
         && kept[0].dest_stride == 1
         && kept[0].extent >= 8
+        && kept[0].extent.is_multiple_of(4)
         && fused_dims.len() == 1
         && red_lead_stride == 1
         && kept[0].src_stride == fused_dims[0] as isize
         && fused_dims[0] < 2 * LANES;
     if !exec.is_serial() {
         parallel_for_each(0..dest_total, exec, &|range| {
-            if short_block {
-                block_outputs_range::<A, T, Op>(
-                    src_send,
-                    dest_send,
-                    range,
-                    kept_slice,
-                    fused_dims[0],
-                );
-            } else if sweep {
+            if sweep {
                 sweep_outputs_range::<A, T, Op>(
                     src_send,
                     dest_send,
@@ -1644,6 +1637,14 @@ where
                     &fused_dims,
                     &plan.block,
                     red_strides_ref,
+                );
+            } else if short_block {
+                block_outputs_range::<A, T, Op>(
+                    src_send,
+                    dest_send,
+                    range,
+                    kept_slice,
+                    fused_dims[0],
                 );
             } else {
                 reduce_outputs_range::<A, T, Op>(
@@ -1657,14 +1658,6 @@ where
                 );
             }
         });
-    } else if short_block {
-        block_outputs_range::<A, T, Op>(
-            src_send,
-            dest_send,
-            0..dest_total,
-            kept_slice,
-            fused_dims[0],
-        );
     } else if sweep {
         sweep_outputs_range::<A, T, Op>(
             src_send,
@@ -1674,6 +1667,14 @@ where
             &fused_dims,
             &plan.block,
             red_strides_ref,
+        );
+    } else if short_block {
+        block_outputs_range::<A, T, Op>(
+            src_send,
+            dest_send,
+            0..dest_total,
+            kept_slice,
+            fused_dims[0],
         );
     } else {
         reduce_outputs_range::<A, T, Op>(
