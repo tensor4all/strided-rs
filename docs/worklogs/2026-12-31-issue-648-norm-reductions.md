@@ -180,7 +180,11 @@ boundaries, the small-extent exclusions, the complex32 block-path exclusions,
 and the row-major `16x4000 axis0` sweep cells. The committed sweep-layout test
 `sweep_norm_handles_extreme_and_zero_values` covers row-major `16x8 axis0`
 columns with zero, moderate, `1e200`, `1e-200`, single-outlier, and NaN values
-for `f64` and `Complex64`; it fails when the `sweep_term` flags are removed.
+for `f64` and `Complex64`. That mixed view only fails when both `sweep_term`
+range flags are removed together, because either extreme triggers a whole-block
+fallback; the added single-extreme views (all-tiny and all-huge `f64`, and
+`Complex64` with zero real part and all-tiny or all-huge imaginary part) each
+fail under the removal of the corresponding flag alone.
 The thread-count test now also has mixed-magnitude `f64` and `Complex64` sweep
 cases across `SWEEP_BLOCK` boundaries, the `Complex64` short-block case keeps
 even outputs in the moderate range so the fast path is covered alongside the
@@ -193,12 +197,16 @@ Local baseline-build 1T ratio probe on this host (shared evo slot, pinned CPU 0,
 minimum of two interleaved runs, proportions only) for `norm` row-major axis 0,
 new / `94cb1795`:
 
-| dtype / shape | moderate | all tiny | one `1e200` per column |
-| --- | ---: | ---: | ---: |
-| `f64` 16x4000 | 1.01 | 0.81 | 0.88 |
-| `f64` 300x300 | 1.01 | 0.83 | 0.78 |
-| `f64` 2048x2048 | 0.99 | 0.23 | 0.18 |
-| `Complex64` 16x4000 | 1.02 | 1.16 | 0.97 |
+| dtype / shape | moderate | all tiny | one `1e200` per column | single `1e200` outlier (vs `02961f85`) |
+| --- | ---: | ---: | ---: | ---: |
+| `f64` 16x4000 | 1.01 | 0.81 | 0.88 | — |
+| `f64` 300x300 | 1.01 | 0.83 | 0.78 | 1.63-1.70x |
+| `f64` 2048x2048 | 0.99 | 0.23 | 0.18 | 1.63-1.70x |
+| `Complex64` 16x4000 | 1.02 | 1.16 | 0.97 | — |
+
+The first three ratio columns are new / `94cb1795`; a single `1e200` outlier
+also forces the whole block to be redone, so the block is about 1.63-1.70x of
+`02961f85` for `f64` 300x300 and 2048x2048 (reviewer measurement).
 
 Relative to `02961f85`, the same out-of-range cells are about 1.1-2.1x slower
 because the fast pass is discarded and the block is swept again, while moderate

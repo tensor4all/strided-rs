@@ -722,6 +722,33 @@ fn sweep_norm_handles_extreme_and_zero_values() {
     assert!((got_abs.data()[5] - 15.0 * 2.0_f64.sqrt()).abs() <= 1e-13 * 15.0);
     assert!(got_abs.data()[6].is_nan());
     assert!((got_abs.data()[7] - 16.0 * 10.0_f64.sqrt()).abs() <= 1e-13 * 16.0);
+
+    // Views holding only one kind of extreme: the fallback must be triggered
+    // by that single range flag (tiny or huge, real or imaginary), not hidden
+    // by the other extreme in the same sweep block.
+    for &value in &[1e-200_f64, 1e200_f64] {
+        let data = vec![value; rows * cols];
+        let view = StridedView::<f64>::new(&data, &[rows, cols], &[cols as isize, 1], 0).unwrap();
+        let expected = (rows as f64).sqrt() * value;
+        for &got in norm(&view, &[0], Exec::serial()).unwrap().data() {
+            assert!(
+                (got - expected).abs() <= 1e-14 * expected,
+                "f64 all {value:e}: got {got:e}, expected {expected:e}"
+            );
+        }
+    }
+    for &value in &[1e-200_f64, 1e200_f64] {
+        let data = vec![Complex64::new(0.0, value); rows * cols];
+        let view =
+            StridedView::<Complex64>::new(&data, &[rows, cols], &[cols as isize, 1], 0).unwrap();
+        let expected = (rows as f64).sqrt() * value;
+        for &got in norm(&view, &[0], Exec::serial()).unwrap().data() {
+            assert!(
+                (got - expected).abs() <= 1e-14 * expected,
+                "c64 (0, {value:e}): got {got:e}, expected {expected:e}"
+            );
+        }
+    }
 }
 
 #[test]
