@@ -58,6 +58,74 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
     fn push(&mut self, value: T);
     fn combine(self, rhs: Self) -> Self;
     fn finish(self) -> f64;
+    /// Sweeps a block of adjacent outputs, updating each with its reduced
+    /// elements in the fixed column order.
+    ///
+    /// Each accumulator implements this with its own concrete `add_value` so
+    /// the hot loop does not dispatch through trait methods.
+    ///
+    /// # Safety
+    /// `ptr.offset(k * stride + i)` must be readable for `k < len` and every
+    /// `i < accs.len()`.
+    unsafe fn sweep_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    );
+}
+
+/// Shared body of [`NormAcc::sweep_run`].
+macro_rules! sweep_run_body {
+    ($ptr:expr, $stride:expr, $len:expr, $accs:expr) => {{
+        let ptr = $ptr;
+        let stride = $stride;
+        let len = $len;
+        let accs = $accs;
+        let width = accs.len();
+        let mut row = ptr;
+        let mut k = 0usize;
+        while k + 4 <= len {
+            let r0 = row;
+            let r1 = r0.wrapping_offset(stride);
+            let r2 = r1.wrapping_offset(stride);
+            let r3 = r2.wrapping_offset(stride);
+            // SAFETY: the caller proves every row's `width` contiguous
+            // elements are readable, and `k + 4 <= len` covers all four rows.
+            let (v0, v1, v2, v3) = unsafe {
+                (
+                    core::slice::from_raw_parts(r0, width),
+                    core::slice::from_raw_parts(r1, width),
+                    core::slice::from_raw_parts(r2, width),
+                    core::slice::from_raw_parts(r3, width),
+                )
+            };
+            for (index, slot) in accs.iter_mut().enumerate() {
+                let mut acc = *slot;
+                acc.add_value(Op::apply(v0[index]));
+                acc.add_value(Op::apply(v1[index]));
+                acc.add_value(Op::apply(v2[index]));
+                acc.add_value(Op::apply(v3[index]));
+                *slot = acc;
+            }
+            k += 4;
+            if k < len {
+                row = r3.wrapping_offset(stride);
+            }
+        }
+        while k < len {
+            // SAFETY: the caller proves the `width` contiguous elements from
+            // `row` are readable.
+            let values = unsafe { core::slice::from_raw_parts(row, width) };
+            for (slot, &value) in accs.iter_mut().zip(values) {
+                slot.add_value(Op::apply(value));
+            }
+            k += 1;
+            if k < len {
+                row = row.wrapping_offset(stride);
+            }
+        }
+    }};
 }
 
 /// Blue's three-bucket scaled Euclidean norm accumulator.
@@ -67,13 +135,13 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
 /// Norm of a Vector", ACM Transactions on Mathematical Software 4(1), 15-23
 /// (1978).
 #[derive(Clone, Copy)]
-struct BlueAcc {
+struct BlueAcc<const COMPLEX: bool> {
     sbig: f64,
     smed: f64,
     ssml: f64,
 }
 
-impl BlueAcc {
+impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
     const fn pow2(exp: i32) -> f64 {
         // INVARIANT: `exp` is one of the fixed IEEE-754 exponents below,
         // strictly within the normal biased exponent range [1, 2046].
@@ -101,9 +169,64 @@ impl BlueAcc {
             self.smed += ax * ax;
         }
     }
+
+    #[inline(always)]
+    fn add(self, rhs: Self) -> Self {
+        Self {
+            sbig: self.sbig + rhs.sbig,
+            smed: self.smed + rhs.smed,
+            ssml: self.ssml + rhs.ssml,
+        }
+    }
+
+    #[inline(always)]
+    fn add_value<T: ComplexFloat>(&mut self, value: T) {
+        let mut unit = Self::unit_real(to_f64(value.re()));
+        if COMPLEX {
+            let im = Self::unit_real(to_f64(value.im()));
+            unit = Self {
+                sbig: unit.sbig + im.sbig,
+                smed: unit.smed + im.smed,
+                ssml: unit.ssml + im.ssml,
+            };
+        }
+        *self = self.add(unit);
+    }
+
+    #[inline(always)]
+    fn unit_real(x: f64) -> Self {
+        let ax = x.abs();
+        if ax.is_nan() {
+            Self {
+                sbig: 0.0,
+                smed: ax,
+                ssml: 0.0,
+            }
+        } else if ax > Self::TBIG {
+            let v = ax * Self::SBIG;
+            Self {
+                sbig: v * v,
+                smed: 0.0,
+                ssml: 0.0,
+            }
+        } else if ax < Self::TSML {
+            let v = ax * Self::SSML;
+            Self {
+                sbig: 0.0,
+                smed: 0.0,
+                ssml: v * v,
+            }
+        } else {
+            Self {
+                sbig: 0.0,
+                smed: ax * ax,
+                ssml: 0.0,
+            }
+        }
+    }
 }
 
-impl<T: ComplexFloat> NormAcc<T> for BlueAcc {
+impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
     #[inline(always)]
     fn identity() -> Self {
         Self {
@@ -116,18 +239,24 @@ impl<T: ComplexFloat> NormAcc<T> for BlueAcc {
     #[inline(always)]
     fn push(&mut self, value: T) {
         self.push_real(to_f64(value.re()));
-        if is_complex::<T>() {
+        if COMPLEX {
             self.push_real(to_f64(value.im()));
         }
     }
 
     #[inline(always)]
     fn combine(self, rhs: Self) -> Self {
-        Self {
-            sbig: self.sbig + rhs.sbig,
-            smed: self.smed + rhs.smed,
-            ssml: self.ssml + rhs.ssml,
-        }
+        self.add(rhs)
+    }
+
+    #[inline(always)]
+    unsafe fn sweep_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        sweep_run_body!(ptr, stride, len, accs);
     }
 
     fn finish(self) -> f64 {
@@ -173,23 +302,24 @@ impl<T: ComplexFloat> NormAcc<T> for BlueAcc {
     }
 }
 
-/// Adds `|value|^2` to a `f64` sum of squares.
-#[inline(always)]
-fn push_square<T: ComplexFloat>(sum: &mut f64, value: T) {
-    let re = to_f64(value.re());
-    let mut term = re * re;
-    if is_complex::<T>() {
-        let im = to_f64(value.im());
-        term += im * im;
-    }
-    *sum += term;
-}
-
 /// Sum of squared magnitudes accumulated in `f64`.
 #[derive(Clone, Copy)]
-struct SquaredAcc(f64);
+struct SquaredAcc<const COMPLEX: bool>(f64);
 
-impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
+impl<const COMPLEX: bool> SquaredAcc<COMPLEX> {
+    #[inline(always)]
+    fn add_value<T: ComplexFloat>(&mut self, value: T) {
+        let re = to_f64(value.re());
+        let mut term = re * re;
+        if COMPLEX {
+            let im = to_f64(value.im());
+            term += im * im;
+        }
+        self.0 += term;
+    }
+}
+
+impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SquaredAcc<COMPLEX> {
     #[inline(always)]
     fn identity() -> Self {
         Self(0.0)
@@ -197,7 +327,7 @@ impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
 
     #[inline(always)]
     fn push(&mut self, value: T) {
-        push_square(&mut self.0, value);
+        self.add_value(value);
     }
 
     #[inline(always)]
@@ -209,6 +339,16 @@ impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
     fn finish(self) -> f64 {
         self.0
     }
+
+    #[inline(always)]
+    unsafe fn sweep_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        sweep_run_body!(ptr, stride, len, accs);
+    }
 }
 
 /// Sum of squared magnitudes accumulated in `f64`, finished with a square root.
@@ -216,9 +356,22 @@ impl<T: ComplexFloat> NormAcc<T> for SquaredAcc {
 /// Used by `norm` for 32-bit real types (`f32` / `Complex32`), whose whole
 /// range squares without overflow or underflow in `f64`.
 #[derive(Clone, Copy)]
-struct SqrtSquaredAcc(f64);
+struct SqrtSquaredAcc<const COMPLEX: bool>(f64);
 
-impl<T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc {
+impl<const COMPLEX: bool> SqrtSquaredAcc<COMPLEX> {
+    #[inline(always)]
+    fn add_value<T: ComplexFloat>(&mut self, value: T) {
+        let re = to_f64(value.re());
+        let mut term = re * re;
+        if COMPLEX {
+            let im = to_f64(value.im());
+            term += im * im;
+        }
+        self.0 += term;
+    }
+}
+
+impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc<COMPLEX> {
     #[inline(always)]
     fn identity() -> Self {
         Self(0.0)
@@ -226,7 +379,7 @@ impl<T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc {
 
     #[inline(always)]
     fn push(&mut self, value: T) {
-        push_square(&mut self.0, value);
+        self.add_value(value);
     }
 
     #[inline(always)]
@@ -238,13 +391,36 @@ impl<T: ComplexFloat> NormAcc<T> for SqrtSquaredAcc {
     fn finish(self) -> f64 {
         self.0.sqrt()
     }
+
+    #[inline(always)]
+    unsafe fn sweep_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        sweep_run_body!(ptr, stride, len, accs);
+    }
 }
 
 /// Sum of absolute values (magnitudes for complex values) accumulated in `f64`.
 #[derive(Clone, Copy)]
-struct AbsAcc(f64);
+struct AbsAcc<const COMPLEX: bool>(f64);
 
-impl<T: ComplexFloat> NormAcc<T> for AbsAcc {
+impl<const COMPLEX: bool> AbsAcc<COMPLEX> {
+    #[inline(always)]
+    fn add_value<T: ComplexFloat>(&mut self, value: T) {
+        let re = to_f64(value.re());
+        let magnitude = if COMPLEX {
+            re.hypot(to_f64(value.im()))
+        } else {
+            re.abs()
+        };
+        self.0 += magnitude;
+    }
+}
+
+impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for AbsAcc<COMPLEX> {
     #[inline(always)]
     fn identity() -> Self {
         Self(0.0)
@@ -252,13 +428,7 @@ impl<T: ComplexFloat> NormAcc<T> for AbsAcc {
 
     #[inline(always)]
     fn push(&mut self, value: T) {
-        let re = to_f64(value.re());
-        let magnitude = if is_complex::<T>() {
-            re.hypot(to_f64(value.im()))
-        } else {
-            re.abs()
-        };
-        self.0 += magnitude;
+        self.add_value(value);
     }
 
     #[inline(always)]
@@ -269,6 +439,16 @@ impl<T: ComplexFloat> NormAcc<T> for AbsAcc {
     #[inline(always)]
     fn finish(self) -> f64 {
         self.0
+    }
+
+    #[inline(always)]
+    unsafe fn sweep_run<Op: ElementOp<T>>(
+        ptr: *const T,
+        stride: isize,
+        len: usize,
+        accs: &mut [Self],
+    ) {
+        sweep_run_body!(ptr, stride, len, accs);
     }
 }
 
@@ -458,58 +638,18 @@ where
     T: ComplexFloat,
     Op: ElementOp<T>,
 {
-    let width = accs.len();
-    let mut row = ptr;
-    let mut k = 0usize;
-    while k + 4 <= len {
-        let r0 = row;
-        let r1 = r0.wrapping_offset(stride);
-        let r2 = r1.wrapping_offset(stride);
-        let r3 = r2.wrapping_offset(stride);
-        // SAFETY: the caller proves every row's `width` contiguous elements
-        // are readable, and `k + 4 <= len` covers all four rows.
-        let (v0, v1, v2, v3) = unsafe {
-            (
-                core::slice::from_raw_parts(r0, width),
-                core::slice::from_raw_parts(r1, width),
-                core::slice::from_raw_parts(r2, width),
-                core::slice::from_raw_parts(r3, width),
-            )
-        };
-        for (index, slot) in accs.iter_mut().enumerate() {
-            let mut acc = *slot;
-            acc.push(Op::apply(v0[index]));
-            acc.push(Op::apply(v1[index]));
-            acc.push(Op::apply(v2[index]));
-            acc.push(Op::apply(v3[index]));
-            *slot = acc;
-        }
-        k += 4;
-        if k < len {
-            row = r3.wrapping_offset(stride);
-        }
-    }
-    while k < len {
-        // SAFETY: the caller proves the `width` contiguous elements from
-        // `row` are readable.
-        let values = unsafe { core::slice::from_raw_parts(row, width) };
-        for (slot, &value) in accs.iter_mut().zip(values) {
-            let mut acc = *slot;
-            acc.push(Op::apply(value));
-            *slot = acc;
-        }
-        k += 1;
-        if k < len {
-            row = row.wrapping_offset(stride);
-        }
-    }
+    // SAFETY: forwarded from the caller.
+    A::sweep_run::<Op>(ptr, stride, len, accs);
 }
 
 /// Dispatched sweep body for [`push_sweep_run`].
 ///
 /// Using `pulp::WithSimd` with `#[inline(always)]` inlines the inner output
 /// loop into pulp's `V3`/`V4` target-feature functions on baseline builds.
-#[cfg(feature = "simd")]
+#[cfg(all(
+    feature = "simd",
+    not(any(target_feature = "avx512f", target_feature = "avx2"))
+))]
 struct SweepRun<'a, A, T, Op> {
     ptr: *const T,
     stride: isize,
@@ -518,7 +658,10 @@ struct SweepRun<'a, A, T, Op> {
     _op: core::marker::PhantomData<Op>,
 }
 
-#[cfg(feature = "simd")]
+#[cfg(all(
+    feature = "simd",
+    not(any(target_feature = "avx512f", target_feature = "avx2"))
+))]
 impl<A, T, Op> pulp::WithSimd for SweepRun<'_, A, T, Op>
 where
     A: NormAcc<T>,
@@ -548,13 +691,26 @@ where
 {
     #[cfg(feature = "simd")]
     if len.saturating_mul(accs.len()) >= crate::simd::DISPATCH_MIN_LEN {
-        pulp::Arch::new().dispatch(SweepRun {
-            ptr,
-            stride,
-            len,
-            accs,
-            _op: core::marker::PhantomData::<Op>,
-        });
+        // A build above the x86-64 baseline already carries the vector
+        // features, and calling the body directly keeps its target-tuned
+        // auto-vectorization (pulp's `#[target_feature]` wrapper loses it on
+        // Zen 5: 42 us vs 53 us for the 300x300 f64 sweep). Baseline builds
+        // still dispatch at run time.
+        #[cfg(any(target_feature = "avx512f", target_feature = "avx2"))]
+        {
+            // SAFETY: forwarded caller contract.
+            unsafe { push_sweep_run::<A, T, Op>(ptr, stride, len, accs) };
+        }
+        #[cfg(not(any(target_feature = "avx512f", target_feature = "avx2")))]
+        {
+            pulp::Arch::new().dispatch(SweepRun {
+                ptr,
+                stride,
+                len,
+                accs,
+                _op: core::marker::PhantomData::<Op>,
+            });
+        }
         return;
     }
     // SAFETY: forwarded caller contract.
@@ -692,79 +848,18 @@ where
     A::combine(left, right)
 }
 
-/// Folds the reduced axes of one output starting at `base_offset`.
-fn fold_reduced_at<A, T, Op>(
-    src: SendPtr<T>,
-    base_offset: isize,
-    red_dims: &[usize],
-    red_blocks: &[usize],
-    red_strides: &[InlineVec<isize>],
-) -> A
-where
-    A: NormAcc<T>,
-    T: ComplexFloat,
-    Op: ElementOp<T>,
-{
-    let mut acc = A::identity();
-    if red_dims.is_empty() {
-        // SAFETY: a rank-0 reduced plan visits the single source element of
-        // this output.
-        acc.push(Op::apply(unsafe { *src.as_const().offset(base_offset) }));
-        return acc;
-    }
-    if red_dims.len() == 1 {
-        let stride = red_strides
-            .first()
-            .and_then(|strides| strides.first().copied())
-            .unwrap_or(1);
-        // SAFETY: the single fused reduced axis covers the validated source
-        // elements belonging to this output.
-        push_run::<A, T, Op>(
-            unsafe { src.as_const().offset(base_offset) },
-            stride,
-            red_dims[0],
-            &mut acc,
-        );
-        return acc;
-    }
-    let initial = [base_offset];
-    // INVARIANT: the callback is infallible; every source offset is within the
-    // validated source view.
-    let _ = for_each_inner_block_preordered(
-        red_dims,
-        red_blocks,
-        red_strides,
-        &initial,
-        |offsets, len, inner| {
-            let stride = inner.first().copied().unwrap_or(1);
-            // SAFETY: the reduced-axis plan visits the validated source elements
-            // belonging to this output.
-            push_run::<A, T, Op>(
-                unsafe { src.as_const().offset(offsets[0]) },
-                stride,
-                len,
-                &mut acc,
-            );
-            Ok(())
-        },
-    );
-    acc
-}
-
-/// Reduces the outputs in `range` into their destination offsets.
-fn reduce_outputs_range<A, T, Op>(
-    src: SendPtr<T>,
+/// Walks the outputs in `range` with a per-output fold and writes their
+/// destinations.
+fn reduce_outputs_with<A, T, F>(
     dest: SendPtr<T::Real>,
     range: Range<usize>,
     kept: &[KeptAxis],
-    red_dims: &[usize],
-    red_blocks: &[usize],
-    red_strides: &[InlineVec<isize>],
+    mut fold: F,
 ) where
     A: NormAcc<T>,
     T: ComplexFloat,
     T::Real: Float + Zero,
-    Op: ElementOp<T>,
+    F: FnMut(isize) -> A,
 {
     let rank = kept.len();
     let mut coords_inline = [0usize; strided_view::INLINE_RANK];
@@ -788,7 +883,7 @@ fn reduce_outputs_range<A, T, Op>(
     let mut output = range.start;
     let dest_ptr = dest.as_ptr();
     while output < range.end {
-        let acc = fold_reduced_at::<A, T, Op>(src, src_off, red_dims, red_blocks, red_strides);
+        let acc = fold(src_off);
         // SAFETY: the destination is an injective view and `output` is one of
         // its validated logical outputs.
         unsafe {
@@ -814,6 +909,88 @@ fn reduce_outputs_range<A, T, Op>(
             axis += 1;
         }
     }
+}
+
+/// Reduces the outputs in `range` into their destination offsets.
+fn reduce_outputs_range<A, T, Op>(
+    src: SendPtr<T>,
+    dest: SendPtr<T::Real>,
+    range: Range<usize>,
+    kept: &[KeptAxis],
+    red_dims: &[usize],
+    red_blocks: &[usize],
+    red_strides: &[InlineVec<isize>],
+) where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    T::Real: Float + Zero,
+    Op: ElementOp<T>,
+{
+    if red_dims.is_empty() {
+        reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+            let mut acc = A::identity();
+            // SAFETY: a rank-0 reduced plan visits the single source element
+            // of this output.
+            acc.push(Op::apply(unsafe { *src.as_const().offset(src_off) }));
+            acc
+        });
+        return;
+    }
+    if red_dims.len() == 1 {
+        let stride = red_strides
+            .first()
+            .and_then(|strides| strides.first().copied())
+            .unwrap_or(1);
+        let len = red_dims[0];
+        if stride == 1 {
+            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+                // SAFETY: the single fused reduced axis covers the validated
+                // source elements belonging to this output.
+                let slice =
+                    unsafe { core::slice::from_raw_parts(src.as_const().offset(src_off), len) };
+                dispatch_fold_slice::<A, T, Op>(slice)
+            });
+        } else {
+            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+                let mut acc = A::identity();
+                // SAFETY: the single fused reduced axis covers the validated
+                // source elements belonging to this output.
+                push_run::<A, T, Op>(
+                    unsafe { src.as_const().offset(src_off) },
+                    stride,
+                    len,
+                    &mut acc,
+                );
+                acc
+            });
+        }
+        return;
+    }
+    reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+        let mut acc = A::identity();
+        let initial = [src_off];
+        // INVARIANT: the callback is infallible; every source offset is within
+        // the validated source view.
+        let _ = for_each_inner_block_preordered(
+            red_dims,
+            red_blocks,
+            red_strides,
+            &initial,
+            |offsets, len, inner| {
+                let stride = inner.first().copied().unwrap_or(1);
+                // SAFETY: the reduced-axis plan visits the validated source
+                // elements belonging to this output.
+                push_run::<A, T, Op>(
+                    unsafe { src.as_const().offset(offsets[0]) },
+                    stride,
+                    len,
+                    &mut acc,
+                );
+                Ok(())
+            },
+        );
+        acc
+    });
 }
 
 /// Reduces the outputs in `range` by sweeping a block of adjacent outputs
@@ -1263,9 +1440,15 @@ where
     Op: ElementOp<T>,
 {
     if core::mem::size_of::<T::Real>() == 4 {
-        reduce_into::<SqrtSquaredAcc, T, Op>(dest, src, axes, exec)
+        if is_complex::<T>() {
+            reduce_into::<SqrtSquaredAcc<true>, T, Op>(dest, src, axes, exec)
+        } else {
+            reduce_into::<SqrtSquaredAcc<false>, T, Op>(dest, src, axes, exec)
+        }
+    } else if is_complex::<T>() {
+        reduce_into::<BlueAcc<true>, T, Op>(dest, src, axes, exec)
     } else {
-        reduce_into::<BlueAcc, T, Op>(dest, src, axes, exec)
+        reduce_into::<BlueAcc<false>, T, Op>(dest, src, axes, exec)
     }
 }
 
@@ -1317,7 +1500,11 @@ where
     T::Real: Float + Default + Zero + Send + Sync + 'static,
     Op: ElementOp<T>,
 {
-    reduce_into::<SquaredAcc, T, Op>(dest, src, axes, exec)
+    if is_complex::<T>() {
+        reduce_into::<SquaredAcc<true>, T, Op>(dest, src, axes, exec)
+    } else {
+        reduce_into::<SquaredAcc<false>, T, Op>(dest, src, axes, exec)
+    }
 }
 
 /// Sum of absolute values (magnitudes for complex values) over `axes` into `dest`.
@@ -1364,7 +1551,11 @@ where
     T::Real: Float + Default + Zero + Send + Sync + 'static,
     Op: ElementOp<T>,
 {
-    reduce_into::<AbsAcc, T, Op>(dest, src, axes, exec)
+    if is_complex::<T>() {
+        reduce_into::<AbsAcc<true>, T, Op>(dest, src, axes, exec)
+    } else {
+        reduce_into::<AbsAcc<false>, T, Op>(dest, src, axes, exec)
+    }
 }
 
 /// Scaled Euclidean norm over `axes`, returning a new column-major array.
