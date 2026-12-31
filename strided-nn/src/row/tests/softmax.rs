@@ -1380,15 +1380,15 @@ fn batched_logs_match_single_rows_f64() {
 /// narrow / wide tiled long rows, covering plain, log, masked-dense and masked-strided forms,
 /// forward and VJP.
 fn long_row_bitwise_thread_invariance<T: F>() {
-    let c = chunk_elems::<T>();
+    let split = split_min_elems::<T>();
     let pool = zero_cost_pool(8);
     let shapes = [
-        // Single long contiguous row (non-multiple of chunk size).
-        shape(1, c * 2 + 13, 1),
+        // Single long contiguous row above the split threshold (non-multiple of chunk size).
+        shape(1, split + 13, 1),
         // Fewer long contiguous rows than threads (mirrors 262144x4 at 8 threads).
-        shape(1, c + 7, 3),
+        shape(1, split + 7, 3),
         // Narrow-inner tiled long row (mirrors 4x262144 axis 1 at 8 threads).
-        shape(4, c * 2 + 11, 1),
+        shape(4, split + 11, 1),
     ];
     for s in shapes {
         let n = s.inner * s.axis_len * s.outer;
@@ -1448,7 +1448,7 @@ fn long_row_bitwise_thread_invariance<T: F>() {
     // Wider tiled long row (`inner > narrow_floor`, `sched.units < 8`) exercises the non-batched
     // split-tiled path for both `f32` (`inner = 129`) and `f64` (`inner = 65`).
     let wide_inner = (512 / core::mem::size_of::<T>()).max(16) + 1;
-    let s = shape(wide_inner, c + 5, 1);
+    let s = shape(wide_inner, split + 5, 1);
     let n = s.inner * s.axis_len * s.outer;
     let x = conv::<T>(&rand(n, 0x3333, 5.0));
     let dy = conv::<T>(&rand(n, 0x4444, 1.0));
@@ -1528,7 +1528,7 @@ fn single_long_row_fans_out_and_matches_serial_bits() {
 #[test]
 fn long_row_special_values_bitwise_thread_invariance() {
     let c = chunk_elems::<f64>();
-    let n = c * 2 + 5;
+    let n = split_min_elems::<f64>() + 5;
     let pool = zero_cost_pool(4);
     for s in [shape(1, n, 1), shape(3, n, 1)] {
         let total = s.inner * s.axis_len * s.outer;
@@ -1585,11 +1585,12 @@ fn long_row_special_values_bitwise_thread_invariance() {
 #[test]
 fn long_row_scratch_budget_monotonicity_and_fallback() {
     let c = chunk_elems::<f64>();
+    let split = split_min_elems::<f64>();
     let pool = threadteam::Pool::builder().threads(8).build().unwrap();
     for s in [
-        shape(1, c * 2 + 3, 1),
-        shape(1, c * 2 + 3, 3),
-        shape(4, c * 2 + 3, 1),
+        shape(1, split + 3, 1),
+        shape(1, split + 3, 3),
+        shape(4, split + 3, 1),
         shape(256, c + 3, 1),
     ] {
         let total = s.inner * s.axis_len * s.outer;
@@ -1673,7 +1674,8 @@ fn long_row_scratch_budget_monotonicity_and_fallback() {
 fn long_row_softmax_width1_and_f32_wide_sum_split() {
     let pool1 = zero_cost_pool(1);
     let pool4 = zero_cost_pool(4);
-    for s in [shape(1, 16_384, 1), shape(2, 16_384, 1)] {
+    let n = split_min_elems::<f32>() + 1;
+    for s in [shape(1, n, 1), shape(2, n, 1)] {
         let total = s.inner * s.axis_len * s.outer;
         let mut x = vec![-17.0f32; total];
         for i in 0..s.inner {
@@ -1720,4 +1722,61 @@ fn long_row_softmax_width1_and_f32_wide_sum_split() {
             assert_bits_eq(&dx4, &dx_ser, &format!("w4 sm vjp {s:?} {spec:?}"));
         }
     }
+}
+
+/// The long-row thread split starts only above `ROW_SPLIT_MIN_BYTES`: at the
+/// threshold the call stays on the whole-unit path (zero pool installs), one
+/// element above it fans out, and both match `Exec::serial()` bit for bit.
+fn long_row_split_threshold_boundary<T: F>() {
+    let split = split_min_elems::<T>();
+    let pool = zero_cost_pool(4);
+    for (n, splits) in [(split, false), (split + 1, true)] {
+        let s = shape(1, n, 1);
+        let x = conv::<T>(&rand(n, 0x661, 4.0));
+        let dy = conv::<T>(&rand(n, 0x662, 1.0));
+        for spec in [PLAIN, LOG] {
+            let y_ser = fwd(spec, s, &x, None, Exec::serial(), 1);
+            let dx_ser = vjp(spec, s, &y_ser, None, &dy, Exec::serial(), 1);
+            let mut exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, None, exec.reborrow(), 4);
+            let after_fwd = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_fwd > 0,
+                    "fwd {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_fwd, 0,
+                    "fwd {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&y4, &y_ser, &format!("threshold fwd n={n} {spec:?}"));
+            let dx4 = vjp(spec, s, &y_ser, None, &dy, exec, 4);
+            let after_vjp = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_vjp > after_fwd,
+                    "vjp {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_vjp, after_fwd,
+                    "vjp {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&dx4, &dx_ser, &format!("threshold vjp n={n} {spec:?}"));
+        }
+    }
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f32() {
+    long_row_split_threshold_boundary::<f32>();
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f64() {
+    long_row_split_threshold_boundary::<f64>();
 }

@@ -60,8 +60,10 @@
 //!   when there are at least as many units as workers; when fewer units than workers exist
 //!   (including a single long row or a narrow-`inner` tiled long row), `(unit, chunk)` pairs
 //!   fan out across threads at the fixed [`ROW_CHUNK_BYTES`] chunk boundaries and the partials
-//!   are merged in ascending chunk order. The entry decides the task count on the calling thread
-//!   from the shape, the scratch and `exec`, and never nests parallelism. The budget changes how
+//!   are merged in ascending chunk order, provided the row is above `ROW_SPLIT_MIN_BYTES` (a
+//!   shorter long row stays on the whole-unit path). The entry decides the task count on the
+//!   calling thread from the shape, the scratch and `exec`, and never nests parallelism. The
+//!   budget changes how
 //!   many units or chunks run at once, never what each chunk sums or the ascending merge order,
 //!   so results are bitwise identical at every thread count and every SIMD level.
 //! - **SIMD level.** The `SoftmaxRow` loops of a task (`f32` and `f64`) run inside one `pulp`
@@ -109,6 +111,12 @@ mod tests;
 /// partials are added in ascending order. Fixed, so the summation order of a shape never
 /// depends on the thread count.
 pub const ROW_CHUNK_BYTES: usize = 32 * 1024;
+
+/// Bytes of a long row above which it may be split across threads at its [`ROW_CHUNK_BYTES`]
+/// chunks. Shorter long rows run the whole-unit path: the three flat split passes cost more than
+/// the parallel reduction saves at 16384 `f32` elements (64 KiB, strided-rs#661), while 100001
+/// elements still split.
+const ROW_SPLIT_MIN_BYTES: usize = 128 * 1024;
 
 /// Fewest bytes of a row a serial tiled block spans (all of a shorter row). A narrower block of
 /// a long `inner` walks the tensor with a large stride: at `1024 x 1024` `f32`, blocks of 512
@@ -274,6 +282,11 @@ pub struct NormStatsRef<'a, T> {
 /// Elements of one long-row chunk / one short-row group for `T`.
 pub(crate) fn chunk_elems<T>() -> usize {
     (ROW_CHUNK_BYTES / core::mem::size_of::<T>().max(1)).max(1)
+}
+
+/// Elements of the shortest long row split across threads for `T` (strictly above it).
+pub(crate) fn split_min_elems<T>() -> usize {
+    (ROW_SPLIT_MIN_BYTES / core::mem::size_of::<T>().max(1)).max(1)
 }
 
 /// `inner * axis_len * outer`, or `None` when it (or its byte size) overflows.
