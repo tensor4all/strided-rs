@@ -66,8 +66,8 @@ pub struct OpRow<'a, T> {
 /// form, which keeps the same saving for a short run.
 ///
 /// The arithmetic does not change: for every lane the accumulator starts at its
-/// current value and receives `((c * a_0) * a_1) * a_2` in path order, exactly
-/// the sequence the per-path form executed. Only the moment its value is fetched
+/// current value and receives `((c * a_0) * a_1) * ... * a_{n-1}` in path order,
+/// exactly the sequence the per-path form executed. Only the moment its value is fetched
 /// and written back moves.
 const CHUNK_VECTORS: usize = 8;
 

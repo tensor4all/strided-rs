@@ -296,8 +296,8 @@ fn a_seeded_lane_reduction_adds_the_seed_once() {
 /// `y[0, s, l] = Σ_paths c · x[0, s, l] · w[0, s, l]` with x's lane stride given:
 /// the three lane classifications (slice, splat, pack) as the plan sees them.
 ///
-/// `x_operands = 4` builds `x · x · x · x · w` instead -- arity six with the
-/// output, past the lane kernel's three, so the scalar fallback takes it.
+/// `x_operands = 4` builds `x · x · x · x · w` instead -- five input operands,
+/// past the lane kernel's four, so the scalar fallback takes it.
 fn single_path_plan(
     u: usize,
     x_lane_stride: isize,
@@ -466,11 +466,15 @@ fn a_unit_lane_plan_keeps_the_buffer_strides() {
 
 #[test]
 fn a_deep_operation_reads_the_buffer_offsets() {
-    // Five operands, so the scalar fallback -- which walks the buffer it names --
-    // takes this path: its offsets must stay in buffer space even though the lane
-    // stride is 2.
+    // Five input operands, so the scalar fallback -- which walks the buffer it
+    // names -- takes this path: its offsets must stay in buffer space even
+    // though the lane stride is 2.
     let (u, segments) = (3usize, 2usize);
     let (plan, x, _, mut out) = single_path_plan(u, 2, u, 4);
+    assert!(
+        !plan.ops[0].lanes,
+        "five inputs must stay on the scalar path"
+    );
     let span = (u - 1) * 2 + 1;
     let x_dims = [1usize, segments, u];
     let x_strides = [segments as isize * span as isize, span as isize, 2];
@@ -506,6 +510,761 @@ fn a_deep_operation_reads_the_buffer_offsets() {
         }
     }
     assert_eq!(out, expected, "the fallback must use buffer-space offsets");
+}
+
+/// The scalar order of a four-input lane plan: rows, then paths in the plan's
+/// stable output-segment order, then lanes. `paths` are `[x0, x1, x2, w, out]`.
+#[allow(clippy::too_many_arguments)]
+fn four_input_reference(
+    initial: &[f64],
+    batch: usize,
+    segments: usize,
+    u: usize,
+    span: usize,
+    lane_stride: isize,
+    x_offset: isize,
+    x: &[f64],
+    w: &[f64],
+    paths: &[[u32; 5]],
+    coeffs: &[f64],
+) -> Vec<f64> {
+    let mut order: Vec<usize> = (0..paths.len()).collect();
+    order.sort_by_key(|&path| paths[path][4]);
+    let mut out = initial.to_vec();
+    for row in 0..batch {
+        for &p in &order {
+            let [x0, x1, x2, sw, sy] = paths[p];
+            for lane in 0..u {
+                let lane_index = (x_offset + lane as isize * lane_stride).unsigned_abs();
+                let x_at =
+                    |segment: u32| row * segments * span + segment as usize * span + lane_index;
+                let term =
+                    coeffs[p] * x[x_at(x0)] * x[x_at(x1)] * x[x_at(x2)] * w[sw as usize * u + lane];
+                let slot = row * segments * u + sy as usize * u + lane;
+                out[slot] += term;
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn a_four_input_plan_packs_every_repeated_operand_and_matches_scalar() {
+    let (segments, u, batch) = (2usize, 5usize, 3usize);
+    let lane_stride = 3isize;
+    let span = (u - 1) * lane_stride as usize + 1;
+    let x: Vec<f64> = (0..batch * segments * span)
+        .map(|index| ((index as f64) * 0.37).sin() + 0.25)
+        .collect();
+    let w: Vec<f64> = (0..segments * u)
+        .map(|index| 1.0 + (index % 7) as f64 * 0.125)
+        .collect();
+    let x_dims = [batch, segments, u];
+    let x_strides = [(segments * span) as isize, span as isize, lane_stride];
+    let w_dims = [1usize, segments, u];
+    let w_strides = [u as isize, u as isize, 1];
+    let out_dims = [batch, segments, u];
+    let out_strides = [(segments * u) as isize, u as isize, 1];
+    let path_segments: [[u32; 5]; 4] = [
+        [0, 0, 0, 0, 1],
+        [1, 1, 1, 0, 0],
+        [0, 0, 0, 1, 1],
+        [1, 1, 1, 1, 0],
+    ];
+    let coeffs = [0.1f64, -0.3, 1.0 / 3.0, 0.7];
+    let operations = [Operation {
+        buffers: &[0, 0, 0, 1, 2],
+        path_start: 0,
+        num_paths: path_segments.len() as u32,
+    }];
+    let paths: Vec<Path<'_>> = path_segments
+        .iter()
+        .zip(coeffs.iter())
+        .map(|(segments, &coefficient)| Path {
+            segments,
+            coefficient,
+        })
+        .collect();
+    let descriptor = spec(&operations, &paths, &[BATCHED, SHARED, BATCHED]);
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    )
+    .expect("compiles");
+    assert!(plan.ops[0].lanes);
+    assert_eq!(
+        plan.pack_elems,
+        3 * segments * u,
+        "three packed occurrences of X each need a tile"
+    );
+    assert_eq!(
+        plan.scratch_len(1, batch),
+        segments * u + 3 * segments * u,
+        "the streamed row tile plus the three pack tiles"
+    );
+    let inputs = [
+        RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
+        RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+    ];
+    let mut scratch = vec![0.0; plan.scratch_len(1, batch)];
+    {
+        let mut short = vec![0.0; plan.scratch_len(1, batch) - 1];
+        let mut y = vec![f64::NAN; batch * segments * u];
+        let mut outputs = [RawStridedMut::new(&mut y, &out_dims, &out_strides, 0).expect("out")];
+        let error = plan
+            .execute_into(
+                &mut outputs,
+                &inputs,
+                descriptor.indexes,
+                &[],
+                &mut short,
+                Exec::serial(),
+            )
+            .expect_err("one element short must be rejected");
+        assert!(matches!(error, SegPolyError::ScratchTooSmall { .. }));
+    }
+    let mut out = vec![f64::NAN; batch * segments * u];
+    {
+        let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_into(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let expected_into = four_input_reference(
+        &vec![0.0; out.len()],
+        batch,
+        segments,
+        u,
+        span,
+        lane_stride,
+        0,
+        &x,
+        &w,
+        &path_segments,
+        &coeffs,
+    );
+    assert_eq!(
+        out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected_into
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "the packed four-input row must match the scalar order"
+    );
+    let seed: Vec<f64> = (0..out.len())
+        .map(|index| 0.25 + index as f64 * 0.125)
+        .collect();
+    let mut accumulated = seed.clone();
+    {
+        let mut outputs =
+            [RawStridedMut::new(&mut accumulated, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_acc(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let expected_acc = four_input_reference(
+        &seed,
+        batch,
+        segments,
+        u,
+        span,
+        lane_stride,
+        0,
+        &x,
+        &w,
+        &path_segments,
+        &coeffs,
+    );
+    assert_eq!(
+        accumulated.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected_acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "accumulation must keep the seed as the first term"
+    );
+}
+
+#[test]
+fn a_four_input_f32_plan_matches_the_scalar_order() {
+    let (segments, u, batch) = (2usize, 7usize, 2usize);
+    let lane_stride = 2isize;
+    let span = (u - 1) * lane_stride as usize + 1;
+    let x: Vec<f32> = (0..batch * segments * span)
+        .map(|index| (((index * 37) % 101) as f32 * 0.03125) - 1.5)
+        .collect();
+    let w: Vec<f32> = (0..segments * u)
+        .map(|index| 0.5 + (index % 9) as f32 * 0.125)
+        .collect();
+    let x_dims = [batch, segments, u];
+    let x_strides = [(segments * span) as isize, span as isize, lane_stride];
+    let w_dims = [1usize, segments, u];
+    let w_strides = [u as isize, u as isize, 1];
+    let out_dims = [batch, segments, u];
+    let out_strides = [(segments * u) as isize, u as isize, 1];
+    let path_segments: [[u32; 5]; 2] = [[0, 0, 0, 0, 0], [1, 1, 1, 0, 1]];
+    let coeffs = [0.3f64, -0.6];
+    let operations = [Operation {
+        buffers: &[0, 0, 0, 1, 2],
+        path_start: 0,
+        num_paths: 2,
+    }];
+    let paths: Vec<Path<'_>> = path_segments
+        .iter()
+        .zip(coeffs.iter())
+        .map(|(segments, &coefficient)| Path {
+            segments,
+            coefficient,
+        })
+        .collect();
+    let descriptor = spec(&operations, &paths, &[BATCHED, SHARED, BATCHED]);
+    let plan = SegPolyPlan::<f32>::compile(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    )
+    .expect("compiles");
+    assert!(plan.ops[0].lanes);
+    assert_eq!(plan.pack_elems, 3 * segments * u);
+    let inputs = [
+        RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
+        RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+    ];
+    let mut out = vec![f32::NAN; batch * segments * u];
+    let mut scratch = vec![0.0f32; plan.scratch_len(1, batch)];
+    {
+        let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_into(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let mut expected = vec![0.0f32; out.len()];
+    for (p, path) in path_segments.iter().enumerate() {
+        let [x0, x1, x2, sw, sy] = *path;
+        let coefficient = coeffs[p] as f32;
+        for row in 0..batch {
+            for lane in 0..u {
+                let x_at = |segment: u32| {
+                    row * segments * span + segment as usize * span + lane * lane_stride as usize
+                };
+                let term = coefficient
+                    * x[x_at(x0)]
+                    * x[x_at(x1)]
+                    * x[x_at(x2)]
+                    * w[sw as usize * u + lane];
+                expected[row * segments * u + sy as usize * u + lane] += term;
+            }
+        }
+    }
+    assert_eq!(
+        out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "the f32 four-input row must match the scalar order"
+    );
+}
+
+#[test]
+fn a_four_input_lane_reduction_with_negative_packed_stride_matches_scalar() {
+    let (segments, u, batch) = (2usize, 19usize, 2usize);
+    let lane_stride = -2isize;
+    let span = (u - 1) * lane_stride.unsigned_abs() + 1;
+    let x_offset = (u as isize - 1) * -lane_stride;
+    let x: Vec<f64> = (0..batch * segments * span)
+        .map(|index| {
+            let value = ((index as f64) * 0.61).cos() + 0.125;
+            if index % 2 == 0 {
+                value
+            } else {
+                -value * 0.5
+            }
+        })
+        .collect();
+    let w: Vec<f64> = (0..segments * u)
+        .map(|index| 1.0 - (index % 5) as f64 * 0.25)
+        .collect();
+    let x_dims = [batch, segments, u];
+    let x_strides = [(segments * span) as isize, span as isize, lane_stride];
+    let w_dims = [1usize, segments, u];
+    let w_strides = [u as isize, u as isize, 1];
+    let out_dims = [batch, segments, 1];
+    let out_strides = [segments as isize, 1, 1];
+    let path_segments: [[u32; 5]; 2] = [[0, 0, 0, 0, 0], [1, 1, 1, 0, 1]];
+    let coeffs = [0.5f64, -1.0 / 3.0];
+    let operations = [Operation {
+        buffers: &[0, 0, 0, 1, 2],
+        path_start: 0,
+        num_paths: 2,
+    }];
+    let paths: Vec<Path<'_>> = path_segments
+        .iter()
+        .zip(coeffs.iter())
+        .map(|(segments, &coefficient)| Path {
+            segments,
+            coefficient,
+        })
+        .collect();
+    let descriptor = spec(&operations, &paths, &[BATCHED, SHARED, BATCHED]);
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    )
+    .expect("compiles");
+    assert!(plan.ops[0].lanes);
+    assert_eq!(plan.pack_elems, 3 * segments * u);
+    let inputs = [
+        RawStridedRef::new(&x, &x_dims, &x_strides, x_offset).expect("x view"),
+        RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+    ];
+    let mut scratch = vec![0.0; plan.scratch_len(1, batch)];
+    let lane_reference = |seed: &[f64]| -> Vec<f64> {
+        let mut lanes = vec![vec![0.0f64; u]; batch * segments];
+        for row in 0..batch {
+            for segment in 0..segments {
+                let slot = row * segments + segment;
+                lanes[slot][0] = seed[slot];
+            }
+        }
+        for row in 0..batch {
+            for (p, path) in path_segments.iter().enumerate() {
+                let [x0, x1, x2, sw, sy] = *path;
+                for lane in 0..u {
+                    let lane_index = (x_offset + lane as isize * lane_stride).unsigned_abs();
+                    let x_at =
+                        |segment: u32| row * segments * span + segment as usize * span + lane_index;
+                    let term = coeffs[p]
+                        * x[x_at(x0)]
+                        * x[x_at(x1)]
+                        * x[x_at(x2)]
+                        * w[sw as usize * u + lane];
+                    lanes[row * segments + sy as usize][lane] += term;
+                }
+            }
+        }
+        lanes
+            .iter()
+            .map(|row| {
+                let mut sum = row[0];
+                for &value in &row[1..] {
+                    sum += value;
+                }
+                sum
+            })
+            .collect()
+    };
+    let mut out = vec![f64::NAN; batch * segments];
+    {
+        let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_into(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let expected = lane_reference(&vec![0.0; out.len()]);
+    assert_eq!(
+        out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "the lane reduction must sum its lanes in increasing order"
+    );
+    let seed: Vec<f64> = (0..out.len())
+        .map(|index| 0.5 + index as f64 * 0.25)
+        .collect();
+    let mut accumulated = seed.clone();
+    {
+        let mut outputs =
+            [RawStridedMut::new(&mut accumulated, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_acc(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let expected_acc = lane_reference(&seed);
+    assert_eq!(
+        accumulated.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected_acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "a lane reduction adds the seed once, as lane zero"
+    );
+}
+
+#[test]
+fn a_plan_combines_three_four_and_five_input_operations_on_a_packed_input() {
+    let (segments, u, batch) = (2usize, 4usize, 3usize);
+    let lane_stride = 2isize;
+    let span = (u - 1) * lane_stride as usize + 1;
+    let x: Vec<f64> = (0..batch * segments * span)
+        .map(|index| ((index as f64) * 0.23).sin() + 0.5)
+        .collect();
+    let w: Vec<f64> = (0..segments * u)
+        .map(|index| 1.0 + (index % 3) as f64 * 0.5)
+        .collect();
+    let x_dims = [batch, segments, u];
+    let x_strides = [(segments * span) as isize, span as isize, lane_stride];
+    let w_dims = [1usize, segments, u];
+    let w_strides = [u as isize, u as isize, 1];
+    let out_dims = [batch, segments, u];
+    let out_strides = [(segments * u) as isize, u as isize, 1];
+    let path_segments: Vec<Vec<u32>> = vec![
+        vec![0, 0, 0, 0],
+        vec![0, 0, 0, 1],
+        vec![1, 1, 1, 0],
+        vec![1, 1, 1, 1],
+        vec![0, 0, 0, 0, 0],
+        vec![0, 0, 0, 0, 1],
+        vec![1, 1, 1, 1, 0],
+        vec![1, 1, 1, 1, 1],
+        vec![0, 0, 0, 0, 0, 0],
+        vec![0, 0, 0, 0, 0, 1],
+        vec![1, 1, 1, 1, 1, 0],
+        vec![1, 1, 1, 1, 1, 1],
+    ];
+    let coeffs = [0.5f64, -0.25, 0.125];
+    let operations = [
+        Operation {
+            buffers: &[0, 0, 1, 2],
+            path_start: 0,
+            num_paths: 4,
+        },
+        Operation {
+            buffers: &[0, 0, 0, 1, 2],
+            path_start: 4,
+            num_paths: 4,
+        },
+        Operation {
+            buffers: &[0, 0, 0, 0, 1, 2],
+            path_start: 8,
+            num_paths: 4,
+        },
+    ];
+    let paths: Vec<Path<'_>> = path_segments
+        .iter()
+        .enumerate()
+        .map(|(index, segments)| Path {
+            segments,
+            coefficient: coeffs[index / 4],
+        })
+        .collect();
+    let descriptor = spec(&operations, &paths, &[BATCHED, SHARED, BATCHED]);
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    )
+    .expect("compiles");
+    assert_eq!(
+        plan.ops.iter().map(|op| op.lanes).collect::<Vec<_>>(),
+        vec![true, true, false],
+        "three- and four-input rows take lanes, five-input stays scalar"
+    );
+    assert_eq!(
+        plan.pack_elems,
+        3 * segments * u,
+        "the widest lane operation packs three X occurrences"
+    );
+    assert_eq!(plan.scratch_len(1, batch), segments * u + 3 * segments * u);
+    let inputs = [
+        RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
+        RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+    ];
+    let mut out = vec![f64::NAN; batch * segments * u];
+    let mut scratch = vec![0.0; plan.scratch_len(1, batch)];
+    {
+        let mut outputs = [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("out")];
+        plan.execute_into(
+            &mut outputs,
+            &inputs,
+            descriptor.indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("executes");
+    }
+    let mut expected = vec![0.0f64; out.len()];
+    for (op_index, operation) in operations.iter().enumerate() {
+        let inputs = operation.buffers.len() - 1;
+        let coefficient = coeffs[op_index];
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by_key(|&local| path_segments[op_index * 4 + local][inputs]);
+        for row in 0..batch {
+            for &local in &order {
+                let path = &path_segments[op_index * 4 + local];
+                let out_segment = path[inputs] as usize;
+                for lane in 0..u {
+                    let mut value = coefficient;
+                    for (t, &segment) in path[..inputs].iter().enumerate() {
+                        let factor = if t + 1 == inputs {
+                            w[segment as usize * u + lane]
+                        } else {
+                            x[row * segments * span
+                                + segment as usize * span
+                                + lane * lane_stride as usize]
+                        };
+                        value *= factor;
+                    }
+                    expected[row * segments * u + out_segment * u + lane] += value;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+        "a mixed-arity plan must not leak packed offsets into the scalar fallback"
+    );
+}
+
+#[test]
+fn a_four_input_scatter_run_handles_block_boundaries() {
+    for batch in [0usize, 1, 255, 256, 257] {
+        let (segments, u, runs) = (2usize, 2usize, 2usize);
+        let x: Vec<f64> = (0..batch * segments * u)
+            .map(|index| 0.5 + (index % 11) as f64 * 0.25)
+            .collect();
+        let w: Vec<f64> = (0..segments * u)
+            .map(|index| 1.0 + (index % 5) as f64 * 0.125)
+            .collect();
+        let dest = vec![0i32; batch];
+        let runs_index = RunIndex::from_dest(&dest, runs).expect("runs");
+        let x_dims = [batch, segments, u];
+        let x_strides = [(segments * u) as isize, u as isize, 1];
+        let w_dims = [1usize, segments, u];
+        let w_strides = [u as isize, u as isize, 1];
+        let out_dims = [runs, segments, u];
+        let out_strides = [(segments * u) as isize, u as isize, 1];
+        let path_segments: [[u32; 5]; 2] = [[0, 0, 0, 0, 0], [1, 1, 1, 0, 1]];
+        let coeffs = [0.5f64, -0.25];
+        let operations = [Operation {
+            buffers: &[0, 0, 0, 1, 2],
+            path_start: 0,
+            num_paths: 2,
+        }];
+        let paths: Vec<Path<'_>> = path_segments
+            .iter()
+            .zip(coeffs.iter())
+            .map(|(segments, &coefficient)| Path {
+                segments,
+                coefficient,
+            })
+            .collect();
+        let scatter: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
+        let indexes = [BATCHED, SHARED, scatter];
+        let descriptor = spec(&operations, &paths, &indexes);
+        let plan = SegPolyPlan::<f64>::compile(
+            &descriptor,
+            &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+            &[layout(&out_dims, &out_strides)],
+        )
+        .expect("compiles");
+        let inputs = [
+            RawStridedRef::new(&x, &x_dims, &x_strides, 0).expect("x view"),
+            RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+        ];
+        let mut scratch = vec![0.0; plan.scratch_len(1, batch)];
+        let reference = |seed: &[f64]| -> Vec<f64> {
+            let mut out = seed.to_vec();
+            for segment in 0..segments {
+                for lane in 0..u {
+                    let slot = segment * u + lane;
+                    let mut start = 0usize;
+                    while start < batch {
+                        let end = (start + BLOCK_ROWS).min(batch);
+                        let mut partial = if start == 0 { out[slot] } else { 0.0 };
+                        for row in start..end {
+                            for (p, path) in path_segments.iter().enumerate() {
+                                if path[4] as usize != segment {
+                                    continue;
+                                }
+                                let mut value = coeffs[p];
+                                for &segment_id in &path[..3] {
+                                    value *= x[row * segments * u + segment_id as usize * u + lane];
+                                }
+                                value *= w[path[3] as usize * u + lane];
+                                partial += value;
+                            }
+                        }
+                        out[slot] = if start == 0 {
+                            partial
+                        } else {
+                            out[slot] + partial
+                        };
+                        start = end;
+                    }
+                }
+            }
+            out
+        };
+        let mut out = vec![f64::NAN; runs * segments * u];
+        {
+            let mut outputs =
+                [RawStridedMut::new(&mut out, &out_dims, &out_strides, 0).expect("out")];
+            plan.execute_into(
+                &mut outputs,
+                &inputs,
+                descriptor.indexes,
+                &[&runs_index],
+                &mut scratch,
+                Exec::serial(),
+            )
+            .expect("executes");
+        }
+        let expected = reference(&vec![0.0; out.len()]);
+        assert_eq!(
+            out.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "batch {batch}: scatter blocks must combine left to right"
+        );
+        let seed: Vec<f64> = (0..out.len())
+            .map(|index| 0.25 + index as f64 * 0.5)
+            .collect();
+        let mut accumulated = seed.clone();
+        {
+            let mut outputs =
+                [RawStridedMut::new(&mut accumulated, &out_dims, &out_strides, 0).expect("out")];
+            plan.execute_acc(
+                &mut outputs,
+                &inputs,
+                descriptor.indexes,
+                &[&runs_index],
+                &mut scratch,
+                Exec::serial(),
+            )
+            .expect("executes");
+        }
+        let expected_acc = reference(&seed);
+        assert_eq!(
+            accumulated.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            expected_acc.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            "batch {batch}: an empty run keeps the seed and a long run keeps it once"
+        );
+    }
+}
+
+#[test]
+fn a_zero_batch_four_input_call_is_a_no_op() {
+    let (segments, u) = (2usize, 3usize);
+    let x_dims = [0usize, segments, u];
+    let x_strides = [(segments * u) as isize, u as isize, 1];
+    let w_dims = [1usize, segments, u];
+    let w_strides = [u as isize, u as isize, 1];
+    let out_dims = [0usize, segments, u];
+    let out_strides = [(segments * u) as isize, u as isize, 1];
+    let path_segments = [0u32, 0, 0, 0, 0];
+    let operations = [Operation {
+        buffers: &[0, 0, 0, 1, 2],
+        path_start: 0,
+        num_paths: 1,
+    }];
+    let paths = [Path {
+        segments: &path_segments,
+        coefficient: 1.0,
+    }];
+    let descriptor = spec(&operations, &paths, &[BATCHED, SHARED, BATCHED]);
+    let plan = SegPolyPlan::<f64>::compile(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    )
+    .expect("a zero batch compiles");
+    let w = vec![1.0; segments * u];
+    let inputs = [
+        RawStridedRef::new(&[], &x_dims, &x_strides, 0).expect("x view"),
+        RawStridedRef::new(&w, &w_dims, &w_strides, 0).expect("w view"),
+    ];
+    let mut scratch = vec![0.0; plan.scratch_len(1, 1)];
+    let mut outputs = [RawStridedMut::new(&mut [], &out_dims, &out_strides, 0).expect("out")];
+    plan.execute_into(
+        &mut outputs,
+        &inputs,
+        descriptor.indexes,
+        &[],
+        &mut scratch,
+        Exec::serial(),
+    )
+    .expect("a zero batch executes");
+    plan.execute_acc(
+        &mut outputs,
+        &inputs,
+        descriptor.indexes,
+        &[],
+        &mut scratch,
+        Exec::serial(),
+    )
+    .expect("a zero batch accumulates nothing");
+}
+
+#[test]
+fn a_four_input_plan_rejects_an_illegal_lane_extent() {
+    let x_dims = [1usize, 2, 2];
+    let x_strides = [4isize, 2, 1];
+    let w_dims = [1usize, 2, 3];
+    let w_strides = [6isize, 3, 1];
+    let out_dims = [1usize, 2, 3];
+    let out_strides = [6isize, 3, 1];
+    let path_segments = [0u32, 0, 0, 0, 0];
+    let operations = [Operation {
+        buffers: &[0, 0, 0, 1, 2],
+        path_start: 0,
+        num_paths: 1,
+    }];
+    let paths = [Path {
+        segments: &path_segments,
+        coefficient: 1.0,
+    }];
+    let descriptor = spec(&operations, &paths, &[BATCHED, BATCHED, BATCHED]);
+    let error = compile_error(
+        &descriptor,
+        &[layout(&x_dims, &x_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_dims, &out_strides)],
+    );
+    assert!(matches!(
+        error,
+        SegPolyError::LaneExtent {
+            buffer: 0,
+            lane: 2,
+            u: 3
+        }
+    ));
+    let out_bad_dims = [1usize, 2, 2];
+    let out_bad_strides = [4isize, 2, 1];
+    let error = compile_error(
+        &descriptor,
+        &[layout(&w_dims, &w_strides), layout(&w_dims, &w_strides)],
+        &[layout(&out_bad_dims, &out_bad_strides)],
+    );
+    assert!(matches!(
+        error,
+        SegPolyError::OutputLaneBroadcast {
+            buffer: 2,
+            lane: 2,
+            u: 3
+        }
+    ));
 }
 
 #[test]

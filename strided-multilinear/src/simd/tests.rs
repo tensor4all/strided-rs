@@ -88,19 +88,34 @@ fn every_mask_matches_the_scalar_order() {
     check_arity!(op_row_f64, f64, 1, [0, 1]);
     check_arity!(op_row_f64, f64, 2, [0, 1, 2, 3]);
     check_arity!(op_row_f64, f64, 3, [0, 1, 2, 3, 4, 5, 6, 7]);
-    check_arity!(op_row_f64, f64, 4, [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-    ]);
+    check_arity!(
+        op_row_f64,
+        f64,
+        4,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
     check_arity!(op_row_f32, f32, 1, [0, 1]);
     check_arity!(op_row_f32, f32, 2, [0, 1, 2, 3]);
     check_arity!(op_row_f32, f32, 3, [0, 1, 2, 3, 4, 5, 6, 7]);
-    check_arity!(op_row_f32, f32, 4, [
-        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15
-    ]);
+    check_arity!(
+        op_row_f32,
+        f32,
+        4,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
 }
 
 fn legal_widths(lanes: usize) -> Vec<usize> {
-    let mut widths = vec![1, lanes.saturating_sub(1), lanes, lanes + 1, 2 * lanes + 1, 127, 128, 129];
+    let mut widths = vec![
+        1,
+        lanes.saturating_sub(1),
+        lanes,
+        lanes + 1,
+        2 * lanes + 1,
+        127,
+        128,
+        129,
+    ];
     widths.retain(|&width| width > 0);
     widths.sort_unstable();
     widths.dedup();
@@ -165,10 +180,7 @@ macro_rules! check_four_input_widths {
                 }
                 let actual: Vec<_> = acc.iter().map(|v| v.to_bits()).collect();
                 let expected: Vec<_> = want.iter().map(|v| v.to_bits()).collect();
-                assert_eq!(
-                    actual, expected,
-                    "arity 4 mask {mask:#b} width {lanes}"
-                );
+                assert_eq!(actual, expected, "arity 4 mask {mask:#b} width {lanes}");
             }
         }
     }};
@@ -270,7 +282,7 @@ fn the_reported_widths_are_real() {
 /// The per-segment mask test above pins the *mask*; this one pins the row loop the
 /// #498 rewrite moved inside the dispatch: the segment order, the path order within
 /// a segment, the per-path offset stride (`arity + 1` across the inputs' entries),
-/// and the two roundings of `((c·a_0)·a_1)·a_2` — payloads and coefficients are
+/// and the two roundings of `((c·a_0)·a_1)·…·a_{n-1}` — payloads and coefficients are
 /// deliberately non-dyadic, so an FMA contraction or a re-association changes the
 /// bits and the comparison catches it.
 macro_rules! check_row_order {

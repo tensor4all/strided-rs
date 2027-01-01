@@ -989,3 +989,128 @@ fn scatter_outputs_with_different_topologies_keep_their_own_order() {
         );
     }
 }
+
+#[test]
+fn a_four_input_gather_shared_scatter_case_matches_scalar_and_budgets() {
+    let (batch, sources, runs, segments, u) = (7usize, 3usize, 2usize, 2usize, 4usize);
+    let lane_stride = 2usize;
+    let span = (u - 1) * lane_stride + 1;
+    let src: Vec<i32> = vec![2, 0, 1, 0, 2, 1, 0];
+    let src2: Vec<i32> = vec![1, 2, 0, 1, 0, 2, 1];
+    let dest: Vec<i32> = vec![0, 1, 0, 1, 0, 1, 0];
+    let x = Buffer::strided(
+        [sources, segments, u],
+        [
+            (segments * span) as isize,
+            span as isize,
+            lane_stride as isize,
+        ],
+        0,
+        Mode::Gather(src.clone()),
+        payload(sources * segments * span),
+    );
+    let y = Buffer::dense([1, segments, u], Mode::Shared, payload(segments * u));
+    let m = Buffer::dense(
+        [sources, segments, u],
+        Mode::Gather(src2.clone()),
+        payload(sources * segments * u),
+    );
+    let w = Buffer::dense(
+        [batch, segments, u],
+        Mode::Batched,
+        payload(batch * segments * u),
+    );
+    let path_segments: Vec<Vec<u32>> = vec![
+        vec![0, 0, 0, 0, 0],
+        vec![1, 1, 1, 1, 1],
+        vec![0, 1, 0, 1, 0],
+        vec![1, 0, 1, 0, 1],
+    ];
+    let coeffs = [0.5f64, -0.25, 0.125, 0.75];
+    let paths: Vec<PathSpec> = path_segments
+        .iter()
+        .zip(coeffs.iter())
+        .map(|(segments, &coefficient)| PathSpec {
+            segments: segments.clone(),
+            coefficient,
+        })
+        .collect();
+    let make_case = |output_seed: Vec<f64>| Case {
+        batch,
+        inputs: vec![x.clone(), y.clone(), m.clone(), w.clone()],
+        outputs: vec![Buffer::dense(
+            [runs, segments, u],
+            Mode::Scatter(dest.clone()),
+            output_seed,
+        )],
+        ops: vec![Op {
+            buffers: vec![0, 1, 2, 3, 4],
+            paths: paths.clone(),
+        }],
+        expected: vec![],
+    };
+    let dummy = make_case(vec![0.0; runs * segments * u]);
+    let runs_index = dummy.outputs[0].runs.as_ref().expect("scatter runs");
+    let perm = runs_index.perm().map(|p| p.to_vec());
+    let ptr = runs_index.ptr().to_vec();
+    let identity: Vec<usize> = (0..batch).collect();
+    let reference = |seed: &[f64]| -> Vec<f64> {
+        let mut out = seed.to_vec();
+        let perm = perm.as_deref().unwrap_or(&identity);
+        for segment in 0..segments {
+            for run in 0..runs {
+                for space in ptr[run]..ptr[run + 1] {
+                    let point = perm[space];
+                    for (p, path) in path_segments.iter().enumerate() {
+                        if path[4] as usize != segment {
+                            continue;
+                        }
+                        for lane in 0..u {
+                            let x_index = src[point] as usize * segments * span
+                                + path[0] as usize * span
+                                + lane * lane_stride;
+                            let y_index = path[1] as usize * u + lane;
+                            let m_index =
+                                src2[point] as usize * segments * u + path[2] as usize * u + lane;
+                            let w_index = point * segments * u + path[3] as usize * u + lane;
+                            let term = coeffs[p]
+                                * x.data[x_index]
+                                * y.data[y_index]
+                                * m.data[m_index]
+                                * w.data[w_index];
+                            out[run * segments * u + segment * u + lane] += term;
+                        }
+                    }
+                }
+            }
+        }
+        out
+    };
+    let pool = pool(4);
+    for into in [true, false] {
+        let seed = if into {
+            vec![f64::NAN; runs * segments * u]
+        } else {
+            (0..runs * segments * u)
+                .map(|index| 0.25 + index as f64 * 0.125)
+                .collect()
+        };
+        let case = make_case(seed.clone());
+        let plan = case.compile().expect("the four-input case compiles");
+        let zero = vec![0.0; seed.len()];
+        let expected = reference(if into { &zero } else { &seed });
+        for budget in [1usize, 2, 4] {
+            let exec = if budget == 1 {
+                Exec::serial()
+            } else {
+                Exec::new(&pool, budget).expect("a token")
+            };
+            let actual = run_outputs(&case, &plan, exec, into);
+            assert_same_bits(
+                &actual[0],
+                &expected,
+                &format!("four-input gather/shared/scatter into={into} budget={budget}"),
+            );
+        }
+    }
+}

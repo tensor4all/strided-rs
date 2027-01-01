@@ -31,3 +31,7 @@ bench = false
 [[bench]]
 name = "executor"
 harness = false
+
+[[bench]]
+name = "arity_lanes"
+harness = false

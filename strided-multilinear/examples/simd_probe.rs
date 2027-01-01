@@ -43,33 +43,40 @@ fn run<T: SegPolyElem + PartialEq>(x: Vec<T>, lane_stride: usize, label: &str) {
     let w: Vec<T> = (0..SEGMENTS * U)
         .map(|index| T::from_coefficient(0.25 + (index % 11) as f64))
         .collect();
-    let mut out = vec![T::zero(); BATCH * SEGMENTS * U];
-    execute(&x, &w, lane_stride as isize, &mut out);
-    // The same sum in the documented order: paths, then rows, then lanes.
-    let mut expected = vec![T::zero(); BATCH * SEGMENTS * U];
-    for segment in 0..SEGMENTS {
-        let coefficient = T::from_coefficient(COEFFS[segment]);
-        for batch in 0..BATCH {
-            for lane in 0..U {
-                let index = batch * SEGMENTS * span + segment * span + lane * lane_stride;
-                let term = coefficient * x[index] * w[segment * U + lane];
-                let slot = batch * SEGMENTS * U + segment * U + lane;
-                expected[slot] = if segment == 0 {
-                    term
-                } else {
-                    expected[slot] + term
-                };
+    for (x_operands, arity) in [(1usize, "binary"), (3, "four-input")] {
+        let mut out = vec![T::zero(); BATCH * SEGMENTS * U];
+        execute(&x, &w, lane_stride as isize, x_operands, &mut out);
+        // The same sum in the documented order: paths, then rows, then lanes.
+        let mut expected = vec![T::zero(); BATCH * SEGMENTS * U];
+        for segment in 0..SEGMENTS {
+            let coefficient = T::from_coefficient(COEFFS[segment]);
+            for batch in 0..BATCH {
+                for lane in 0..U {
+                    let index = batch * SEGMENTS * span + segment * span + lane * lane_stride;
+                    let mut term = coefficient;
+                    for _ in 0..x_operands {
+                        term = term * x[index];
+                    }
+                    term = term * w[segment * U + lane];
+                    let slot = batch * SEGMENTS * U + segment * U + lane;
+                    expected[slot] = if segment == 0 {
+                        term
+                    } else {
+                        expected[slot] + term
+                    };
+                }
             }
         }
+        assert_eq!(
+            out, expected,
+            "the dispatched {label} {arity} lane body moved the result"
+        );
     }
-    assert_eq!(
-        out, expected,
-        "the dispatched {label} lane body moved the result"
-    );
 }
 
-/// The plan both probes run through: three paths, one per output segment.
-fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) {
+/// The plan both probes run through: three paths, one per output segment, with
+/// `x_operands` occurrences of `x` before `w`.
+fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, x_operands: usize, out: &mut [T]) {
     let span = (U as isize - 1) * lane_stride + 1;
     let x_dims = [BATCH, SEGMENTS, U];
     let x_strides = [SEGMENTS as isize * span, span, lane_stride];
@@ -77,13 +84,17 @@ fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) 
     let w_strides = [U as isize, U as isize, 1];
     let out_dims = [BATCH, SEGMENTS, U];
     let out_strides = [(SEGMENTS * U) as isize, U as isize, 1];
+    let mut buffers = vec![0u32; x_operands];
+    buffers.extend([1, 2]);
     let operations = [Operation {
-        buffers: &[0, 1, 2],
+        buffers: &buffers,
         path_start: 0,
         num_paths: SEGMENTS as u32,
     }];
-    let segment_ids: Vec<[u32; SEGMENTS]> = (0..SEGMENTS).map(|s| [s as u32; 3]).collect();
-    let segments: Vec<&[u32]> = segment_ids.iter().map(|ids| &ids[..]).collect();
+    let segment_ids: Vec<Vec<u32>> = (0..SEGMENTS)
+        .map(|s| vec![s as u32; buffers.len()])
+        .collect();
+    let segments: Vec<&[u32]> = segment_ids.iter().map(|ids| ids.as_slice()).collect();
     let paths: Vec<Path<'_>> = segments
         .iter()
         .zip(COEFFS.iter())
