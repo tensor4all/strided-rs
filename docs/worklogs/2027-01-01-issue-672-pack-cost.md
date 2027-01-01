@@ -120,3 +120,52 @@ serves to compare the two routes, and the bench to compare two builds.
 - **Prefetching the next named segment** made almost every row slower, up to 1.69x.
 
 Not measured: NEON, and an idle host under the shared benchmark protocol.
+
+## Fix round: a single run of many lanes stays in the caller
+
+The evo2 before/after rows of the head `70072e3` showed `gate-4x4x128` at +4.5 % to
++4.7 % (`f64`, arity 2 and 3), above the 3 % gate. The gate already packs it: for
+`4 paths x 4 segments x 128 lanes` and two `f64` inputs the estimate is
+`cost = 21_000 + 8 * (900 + 128 * 8 * 50) = 437_800` against
+`saving = 4 * (128 * (1300 + 250 * 2) + (2000 + 1000 * 2)) = 937_600`, and for one
+or three inputs as well. All 64 batch rows take the packed lane kernel (4 / 8 / 12
+segments copied per row for 1 / 2 / 3 inputs); the scalar loop was 36.1 us against
+16.7 us packed at arity 2, so sending it to the scalar loop is not the fix.
+
+The regression was the copy call: the previous head inlined only a one-segment run,
+so a single run of four segments went out of line to `pack_runs`. The caller now
+copies any single consecutive run at more than `STEPPED_COPY_LANES` (64) lanes
+itself; several runs, and lanes up to 64, still go through `pack_runs`. That is the
+rule, not a shape: a single range of named segments is the common case, and its
+indexed loop is cheap to keep inline while the stepped and multi-run cases keep the
+out-of-line body (inlining those cost 5 to 10 % on `f32` rows whose segments are all
+named).
+
+### Measurements (evo, 1T, pinned, idle guard)
+
+Ryzen AI 9 HX 470, one pinned core (CPU 3 in the L3 domain 0-3), serial, AVX-512,
+performance governor, boost on. ABBA, 15 rounds; a round is discarded when another
+CPU of the measured L3 domain was more than 5 % busy during any of its four runs.
+6 rounds were valid; 9 were discarded because another worker was running on CPUs
+0-2. Median of the valid rounds, microseconds, base `bfd4f44` (with this PR's bench
+file) -> new, and the paired median ratio:
+
+| `gate-4x4x128` | base us | new us | ratio (paired) |
+| --- | ---: | ---: | ---: |
+| arity 1, f32 | 7.742 | 7.782 | 1.0052 |
+| arity 1, f64 | 10.088 | 10.027 | 0.9941 |
+| arity 2, f32 | 12.567 | 12.575 | 1.0006 |
+| arity 2, f64 | 17.023 | 17.093 | 1.0041 |
+| arity 3, f32 | 18.052 | 17.780 | 0.9849 |
+| arity 3, f64 | 24.718 | 24.965 | 1.0100 |
+
+All output bits are equal. The other GATE rows did not regress:
+
+- `gate-1x1x128`, 15-round cell ABBA (5 valid rounds): 0.992 to 1.023 paired median.
+- `gate-64x64x128/f64`, 15-round cell ABBA (3 valid rounds): 0.990 / 1.001 / 1.009.
+- `gate-32x32x128/f64`, 15-round cell ABBA (12 valid rounds): 1.005 / 1.002 / 1.001.
+- `gate-64x64x4/f64` and `gate-32x32x32/f32`, the out-of-line stepped cases, 3-round
+  ABBA: 0.87 to 0.93, keeping the earlier wins.
+- One clean full GATE round (132 rows, paired ABBA): every row at most 1.025 except
+  `arity-1/gate-64x64x128/f64` at 1.057; the 15-round cell measurement above puts
+  that row at 0.990 (arity 1, 3 valid rounds).

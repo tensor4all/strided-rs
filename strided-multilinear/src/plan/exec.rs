@@ -1254,8 +1254,10 @@ const STEPPED_COPY_LANES: usize = 64;
 /// lanes each, so its lanes can be read as whole vectors. `runs` holds the segments as
 /// ranges of consecutive ids. Returns the end of the tile.
 ///
-/// One segment of many lanes is copied here, in the caller: the call to [`pack_runs`]
-/// would be 3 to 5 % of a row with one path.
+/// One run of consecutive segments of many lanes is copied here, in the caller: the
+/// call to [`pack_runs`] would be 3 to 5 % of a row with one path, and 4 % of a row
+/// that copies four segments of 128 lanes (`gate-4x4x128`). Several runs, or lanes up
+/// to [`STEPPED_COPY_LANES`], stay in [`pack_runs`].
 ///
 /// # Safety
 ///
@@ -1272,14 +1274,18 @@ unsafe fn pack_into<T: Copy>(
     tile: *mut T,
 ) -> *mut T {
     match runs {
-        [run] if run.end - run.start == 1 && u > STEPPED_COPY_LANES => {
-            // SAFETY: the caller's contract.
-            let from = unsafe { src.offset(run.start as isize * seg) };
-            for index in 0..u {
+        [run] if u > STEPPED_COPY_LANES => {
+            let mut to = tile;
+            for segment in run.start as isize..run.end as isize {
                 // SAFETY: the caller's contract.
-                unsafe { *tile.add(index) = *from.offset(index as isize * lane) };
+                let from = unsafe { src.offset(segment * seg) };
+                for index in 0..u {
+                    // SAFETY: the caller's contract.
+                    unsafe { *to.add(index) = *from.offset(index as isize * lane) };
+                }
+                to = unsafe { to.add(u) };
             }
-            tile.wrapping_add(u)
+            to
         }
         // SAFETY: the caller's contract.
         _ => unsafe { pack_runs(src, seg, lane, runs, u, tile) },
