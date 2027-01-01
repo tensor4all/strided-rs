@@ -202,7 +202,10 @@ Building the descriptor from a polynomial (a separate descriptor-lowering crate)
 element-indexed inputs (`REPEATED` / `indexed_linear`), half precision, CUDA, and
 shared partial products for degree 2-3 operands. Operations with five or more
 inputs take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`); one to
-four inputs run a runtime-dispatched SIMD body.
+four inputs run a runtime-dispatched SIMD body. A four-input operation with few
+paths over many lane-strided segments also stays on the scalar loop, because
+copying the segments would cost more than the SIMD body saves; the result is the
+same bits either way.
 
 ## Divergences from the reference
 

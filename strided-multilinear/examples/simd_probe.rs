@@ -3,7 +3,8 @@
 //! It runs one representative lane body of each runtime-dispatched SIMD path in
 //! `strided_multilinear::simd`: the `f64` body of a plan whose operand lanes are
 //! contiguous, and the `f32` body of a plan whose operand lanes are strided (so
-//! the replay packs them first). A baseline release build (no `-C target-cpu`)
+//! the replay packs them first), each with two inputs and with four, the kernel's
+//! widest row. A baseline release build (no `-C target-cpu`)
 //! must hold AVX2 and AVX-512 versions of each body; the script checks that in
 //! the disassembly. Running the binary only checks the results.
 
@@ -39,12 +40,27 @@ fn main() {
 }
 
 fn run<T: SegPolyElem + PartialEq>(x: Vec<T>, lane_stride: usize, label: &str) {
-    let span = (U - 1) * lane_stride + 1;
     let w: Vec<T> = (0..SEGMENTS * U)
         .map(|index| T::from_coefficient(0.25 + (index % 11) as f64))
         .collect();
     let mut out = vec![T::zero(); BATCH * SEGMENTS * U];
-    execute(&x, &w, lane_stride as isize, &mut out);
+    // `x * w`, then `x * w * w * x`. `x` repeats only once: packing it three times
+    // for three paths would leave the lane kernel.
+    for buffers in [&[0u32, 1, 2][..], &[0, 1, 1, 0, 2]] {
+        check(&x, &w, lane_stride, buffers, &mut out, label);
+    }
+}
+
+fn check<T: SegPolyElem + PartialEq>(
+    x: &[T],
+    w: &[T],
+    lane_stride: usize,
+    buffers: &[u32],
+    out: &mut [T],
+    label: &str,
+) {
+    let span = (U - 1) * lane_stride + 1;
+    execute(x, w, lane_stride as isize, buffers, out);
     // The same sum in the documented order: paths, then rows, then lanes.
     let mut expected = vec![T::zero(); BATCH * SEGMENTS * U];
     for segment in 0..SEGMENTS {
@@ -52,7 +68,11 @@ fn run<T: SegPolyElem + PartialEq>(x: Vec<T>, lane_stride: usize, label: &str) {
         for batch in 0..BATCH {
             for lane in 0..U {
                 let index = batch * SEGMENTS * span + segment * span + lane * lane_stride;
-                let term = coefficient * x[index] * w[segment * U + lane];
+                let operands = [x[index], w[segment * U + lane]];
+                let inputs = &buffers[..buffers.len() - 1];
+                let term = inputs
+                    .iter()
+                    .fold(coefficient, |term, &id| term * operands[id as usize]);
                 let slot = batch * SEGMENTS * U + segment * U + lane;
                 expected[slot] = if segment == 0 {
                     term
@@ -63,13 +83,14 @@ fn run<T: SegPolyElem + PartialEq>(x: Vec<T>, lane_stride: usize, label: &str) {
         }
     }
     assert_eq!(
-        out, expected,
-        "the dispatched {label} lane body moved the result"
+        out,
+        &expected[..],
+        "the dispatched {label} lane body moved the result of {buffers:?}"
     );
 }
 
-/// The plan both probes run through: three paths, one per output segment.
-fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) {
+/// The plan every probe runs through: three paths, one per output segment.
+fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, buffers: &[u32], out: &mut [T]) {
     let span = (U as isize - 1) * lane_stride + 1;
     let x_dims = [BATCH, SEGMENTS, U];
     let x_strides = [SEGMENTS as isize * span, span, lane_stride];
@@ -78,11 +99,13 @@ fn execute<T: SegPolyElem>(x: &[T], w: &[T], lane_stride: isize, out: &mut [T]) 
     let out_dims = [BATCH, SEGMENTS, U];
     let out_strides = [(SEGMENTS * U) as isize, U as isize, 1];
     let operations = [Operation {
-        buffers: &[0, 1, 2],
+        buffers,
         path_start: 0,
         num_paths: SEGMENTS as u32,
     }];
-    let segment_ids: Vec<[u32; SEGMENTS]> = (0..SEGMENTS).map(|s| [s as u32; 3]).collect();
+    let segment_ids: Vec<Vec<u32>> = (0..SEGMENTS)
+        .map(|s| vec![s as u32; buffers.len()])
+        .collect();
     let segments: Vec<&[u32]> = segment_ids.iter().map(|ids| &ids[..]).collect();
     let paths: Vec<Path<'_>> = segments
         .iter()

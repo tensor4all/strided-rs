@@ -31,3 +31,7 @@ bench = false
 [[bench]]
 name = "executor"
 harness = false
+
+[[bench]]
+name = "four_inputs"
+harness = false

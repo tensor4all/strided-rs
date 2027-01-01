@@ -479,6 +479,48 @@ fn a_packed_buffer_repeats_across_three_four_and_five_inputs() {
     mixed_arities::<f32>();
 }
 
+/// Seven paths read `x` twice: up to fourteen packed segments the plan reserves
+/// tiles for the lane kernel, past that it keeps the scalar loop and reserves none.
+/// The bits are the oracle's on both sides.
+fn packing_gate<T: Elem>() {
+    let (batch, u) = (3usize, 2 * lane_width::<T>() + 1);
+    for (segments, tiles) in [(6, 2 * 6 * u), (7, 2 * 7 * u), (8, 0), (40, 0)] {
+        let dense = Lanes::Slice { pad: 0 };
+        let case = Case {
+            batch,
+            inputs: vec![
+                operand(1, segments, u, dense, Mode::Shared, 1),
+                operand(
+                    batch,
+                    segments,
+                    u,
+                    Lanes::Packed { step: -2 },
+                    Mode::Batched,
+                    2,
+                ),
+            ],
+            outputs: vec![operand(batch, 2, u, dense, Mode::Batched, 3)],
+            ops: vec![Op {
+                buffers: vec![0, 1, 0, 1, 2],
+                paths: paths(4, segments, 2),
+            }],
+            expected: vec![],
+        };
+        let plan = check::<T>(&case, &format!("{segments} packed segments"));
+        assert_eq!(
+            plan.scratch_len(1, batch),
+            2 * u + tiles,
+            "{segments} segments"
+        );
+    }
+}
+
+#[test]
+fn few_paths_over_many_packed_segments_keep_the_scalar_route() {
+    packing_gate::<f64>();
+    packing_gate::<f32>();
+}
+
 #[test]
 fn an_empty_batch_reduces_to_zero_or_the_seed() {
     let mut case = mask_case(0b1011, 9, 1, 6);

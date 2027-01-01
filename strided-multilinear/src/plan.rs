@@ -101,12 +101,22 @@ pub const MAX_INPUTS: usize = 16;
 /// kernel. The count is of inputs only: a four-input path holds five segment ids
 /// and five offsets, its output's included.
 ///
-/// The one limit behind [`OpPlan::lanes`]. An operation inside it may have packed
-/// inputs, whose offsets are compiled in tile space; one outside it (no input at
-/// all, or more than this) replays the scalar loop on buffer-space offsets. The
-/// replay's arity match and the kernel's mask table in [`crate::simd`] cover
-/// exactly `1..=MAX_LANE_INPUTS`.
+/// The one arity limit behind [`OpPlan::lanes`]. A lane operation may have packed
+/// inputs, whose offsets are compiled in tile space; any other replays the scalar
+/// loop on buffer-space offsets. The replay's arity match and the kernel's mask
+/// table in [`crate::simd`] cover exactly `1..=MAX_LANE_INPUTS`.
 const MAX_LANE_INPUTS: usize = 4;
+
+/// Packed segments per path up to which a four-input operation takes the lane
+/// kernel.
+///
+/// The replay packs every segment of a lane-strided input at every batch point,
+/// while the scalar loop reads only the segments the paths name, so an operation
+/// with few paths over many strided segments is faster without the kernel. Packing
+/// a lane costs about a third of the scalar loop's four-input lane at worst
+/// (strided-rs#666), and the results are the same bits on both routes. Operations
+/// of one to three inputs always take the kernel.
+const MAX_PACKED_SEGMENTS_PER_PATH: usize = 2;
 
 /// Outputs one plan may have; see [`MAX_INPUTS`].
 pub const MAX_OUTPUTS: usize = 8;
@@ -227,8 +237,9 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: one to [`MAX_LANE_INPUTS`] inputs. Deeper operations, and one with
-    /// no input, take the general scalar path in `accumulate`.
+    /// kernel: one to [`MAX_LANE_INPUTS`] inputs, unless packing four would cost
+    /// more than it saves ([`MAX_PACKED_SEGMENTS_PER_PATH`]). The others take the
+    /// general scalar path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
     /// one scalar broadcast over the lane axis rather than `u` lanes.
@@ -617,7 +628,19 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             // The lane kernel takes one to `MAX_LANE_INPUTS` inputs; the others
             // keep the general scalar loop, and they are also the ones that must
             // not have their offsets rewritten (see `tiled` below).
-            let lanes = (1..=MAX_LANE_INPUTS).contains(&op_inputs.len());
+            let packed_segments = op_inputs
+                .iter()
+                .filter(|&&input| packed[input as usize])
+                .fold(0usize, |sum, &input| {
+                    sum.saturating_add(dims[input as usize][1])
+                });
+            let lanes = match op_inputs.len() {
+                1..=3 => true,
+                MAX_LANE_INPUTS => {
+                    packed_segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
+                }
+                _ => false,
+            };
 
             // `sort_paths(-1)`: stable, by the output segment id.
             let mut order: Vec<usize> = (0..op_paths.len()).collect();
