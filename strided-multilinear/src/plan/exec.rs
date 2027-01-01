@@ -993,7 +993,15 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                                 return base;
                             }
                             let (packed, seg) = (tile, self.strides[input][1]);
-                            tile = unsafe { pack_into(base, seg, step, &op.tiles[t], u, packed) };
+                            if op.full_mask & (1 << t) != 0 {
+                                let segments = self.dims[input][1];
+                                unsafe { pack_all(base, seg, step, segments, u, packed) };
+                                tile = unsafe { tile.add(segments * u) };
+                                return packed;
+                            }
+                            let runs = &op.tiles
+                                [op.tile_offsets[t] as usize..op.tile_offsets[t + 1] as usize];
+                            tile = unsafe { pack_into(base, seg, step, runs, u, packed) };
                             packed
                         });
                         // SAFETY: every base reaches the segments this op's paths
@@ -1249,6 +1257,36 @@ unsafe fn op_row_lanes<T: SegPolyElem, const N: usize>(
 
 /// Most lanes [`pack_runs`] copies by stepping the pointers; above, it indexes.
 const STEPPED_COPY_LANES: usize = 64;
+
+/// Copy one input's whole `[segments, u]` block into a contiguous tile, in buffer
+/// order, so its lanes can be read as whole vectors. This is the copy for an operand
+/// whose paths name every segment (strided-rs#672): its named tile is the whole block,
+/// so it takes the same loop as before the named-segment tiles.
+///
+/// # Safety
+///
+/// `src.offset(segment * seg).offset(lane * lane_step)` must reach an initialised
+/// element for every `segment < segments` and `lane < u`, and `tile` must hold
+/// `segments * u` elements.
+#[inline]
+unsafe fn pack_all<T: Copy>(
+    src: *const T,
+    seg: isize,
+    lane: isize,
+    segments: usize,
+    u: usize,
+    tile: *mut T,
+) {
+    for segment in 0..segments {
+        // SAFETY: the caller's contract.
+        let from = unsafe { src.offset(segment as isize * seg) };
+        let to = unsafe { tile.add(segment * u) };
+        for index in 0..u {
+            // SAFETY: the caller's contract.
+            unsafe { *to.add(index) = *from.offset(index as isize * lane) };
+        }
+    }
+}
 
 /// Copy the named segments of one input row into a contiguous tile, one slot of `u`
 /// lanes each, so its lanes can be read as whole vectors. `runs` holds the segments as

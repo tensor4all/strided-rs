@@ -257,11 +257,18 @@ struct OpPlan {
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
     /// one scalar broadcast over the lane axis rather than `u` lanes.
     splat_mask: u32,
-    /// Per input: the segments the replay copies into this operand's tile, in
-    /// increasing order, one slot of `u` lanes each, as ranges of consecutive ids.
-    /// They are the segments the paths name through the operand; empty when it is not
-    /// packed.
-    tiles: Vec<Vec<Range<u64>>>,
+    /// Bit `t` set when operand `t` is packed and the paths name every segment of
+    /// its buffer. Its tile is then the whole `[segments, u]` block in buffer order,
+    /// which the replay copies with the old whole-block loop.
+    full_mask: u32,
+    /// The segments the replay copies into the packed operands' tiles, in
+    /// increasing order, one slot of `u` lanes each, as ranges of consecutive ids,
+    /// concatenated over the operands. Operand `t`'s runs are
+    /// `tiles[tile_offsets[t]..tile_offsets[t + 1]]`; empty when it is not packed.
+    tiles: Vec<Range<u64>>,
+    /// Per input: start of its runs in [`Self::tiles`], with one past the last at
+    /// the operation's arity.
+    tile_offsets: [u32; MAX_LANE_INPUTS + 1],
     /// Scratch elements this operation's packed input tiles need at one batch
     /// point (0 when every input is lane-contiguous or a splat).
     pack_elems: usize,
@@ -734,10 +741,19 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             }
 
             let mut splat_mask = 0u32;
+            let mut full_mask = 0u32;
             let mut pack_elems = 0usize;
             for (position, &input) in op_inputs.iter().enumerate() {
                 if splat[input as usize] {
                     splat_mask |= 1 << position;
+                }
+                // Every segment named means the named tile is the whole buffer block,
+                // so the old whole-block copy produces it without a run list.
+                if lanes
+                    && packed[input as usize]
+                    && named[position].len() == dims[input as usize][1]
+                {
+                    full_mask |= 1 << position;
                 }
                 // Counted per occurrence, as the replay packs: an operand that
                 // repeats a buffer gets its own tile.
@@ -749,6 +765,19 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                     .checked_add(tile)
                     .ok_or(StridedError::OffsetOverflow)?;
             }
+            let mut tiles = Vec::new();
+            let mut tile_offsets = [0u32; MAX_LANE_INPUTS + 1];
+            if lanes {
+                for (position, segments) in named.iter().enumerate() {
+                    tile_offsets[position] =
+                        u32::try_from(tiles.len()).map_err(|_| StridedError::OffsetOverflow)?;
+                    if full_mask & (1 << position) == 0 {
+                        tiles.extend(runs(segments));
+                    }
+                }
+                tile_offsets[named.len()] =
+                    u32::try_from(tiles.len()).map_err(|_| StridedError::OffsetOverflow)?;
+            }
             ops.push(OpPlan {
                 out,
                 inputs: op_inputs,
@@ -758,7 +787,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 seg_ends,
                 lanes,
                 splat_mask,
-                tiles: named.iter().map(|segments| runs(segments)).collect(),
+                full_mask,
+                tiles,
+                tile_offsets,
                 pack_elems,
             });
         }
