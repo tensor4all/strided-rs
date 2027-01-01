@@ -324,6 +324,119 @@ fn one_pass_sums_fixed_input() {
     }
 }
 
+/// Long-row (`> chunk_elems` and `> split_min_elems`) LayerNorm input VJP with exact values,
+/// contiguous and tiled, serial and split across threads. `x = [1, 3, 1, 3, ...]` has
+/// `mean = 2`, `inv = 1`, `xhat = [-1, 1, -1, 1, ...]`; `dy = [1, 2, 4, 8, ...]` gives
+/// `mean(g * xhat) = 5/4`, `mean(g) = mean(g_c) = 15/4` and `dx = [-3/2, -3, 3/2, 3, ...]`.
+/// With weight `[1, 2, 0.5, 1, ...]`, `dx = [-1/2, -2, 1/2, 2, ...]`.
+fn exact_long_row_vjp_input<T: F>() {
+    let n = split_min_elems::<T>() + 4;
+    let eps = T::f(0.0);
+    let w: Vec<T> = (0..n).map(|j| T::f([1.0, 2.0, 0.5, 1.0][j % 4])).collect();
+    let want = [-1.5, -3.0, 1.5, 3.0].map(T::f);
+    let want_w = [-0.5, -2.0, 0.5, 2.0].map(T::f);
+    let pool = zero_cost_pool(4);
+    for s in [shape(1, n, 1), shape(2, n, 1)] {
+        let len = s.inner * s.axis_len;
+        let mut x = vec![T::f(0.0); len];
+        let mut dy = vec![T::f(0.0); len];
+        for i in 0..s.inner {
+            for j in 0..n {
+                let k = idx(s, i, j, 0);
+                x[k] = T::f(if j % 2 == 0 { 1.0 } else { 3.0 });
+                dy[k] = T::f([1.0, 2.0, 4.0, 8.0][j % 4]);
+            }
+        }
+        for (wo, expected) in [(None, &want), (Some(&w[..]), &want_w)] {
+            let f = fwd(LN, s, eps, &x, wo, None, Exec::serial(), 1);
+            assert_eq!(f.mean, vec![T::f(2.0); s.inner]);
+            assert_eq!(f.inv, vec![T::f(1.0); s.inner]);
+            let dx = vjp_in(LN, s, &x, &f, wo, &dy, Exec::serial(), 1);
+            for i in 0..s.inner {
+                for j in 0..n {
+                    assert_eq!(
+                        dx[idx(s, i, j, 0)],
+                        expected[j % 4],
+                        "s={s:?} weighted={} i={i} j={j}",
+                        wo.is_some()
+                    );
+                }
+            }
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let dx4 = vjp_in(LN, s, &x, &f, wo, &dy, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "long-row vjp must fan out for {s:?} weighted={}",
+                wo.is_some()
+            );
+            assert_bits_eq(
+                &dx4,
+                &dx,
+                &format!("exact long vjp s={s:?} w={}", wo.is_some()),
+            );
+        }
+    }
+}
+
+#[test]
+fn exact_long_row_vjp_input_f32() {
+    exact_long_row_vjp_input::<f32>();
+}
+
+#[test]
+fn exact_long_row_vjp_input_f64() {
+    exact_long_row_vjp_input::<f64>();
+}
+
+/// Large-offset long-row LayerNorm input VJP (strided-rs#641): `x = [2^52, 2^52 + 1, ...]`
+/// over a long row, where every `+1` is lost in the sum so `mean = 2^52` and
+/// `xhat = [0, inv, 0, inv, ...]`. The corrected cotangent keeps `mean(g_c) = eps / (1 + 2 eps)`
+/// instead of `1/2`, matching the primitive backward pass on contiguous and tiled schedules,
+/// serially and split across threads.
+#[test]
+fn large_offset_long_row_layer_norm_vjp_input() {
+    let n = split_min_elems::<f64>() + 2;
+    let base = (1_u64 << 52) as f64;
+    let eps = 1e-5_f64;
+    let inv = 1.0 / (0.5 + eps).sqrt();
+    let want = inv * eps / (1.0 + 2.0 * eps);
+    let pool = zero_cost_pool(4);
+    for s in [shape(1, n, 1), shape(2, n, 1)] {
+        let len = s.inner * n;
+        let mut x = vec![0.0; len];
+        let mut dy = vec![0.0; len];
+        for i in 0..s.inner {
+            for j in 0..n {
+                let k = idx(s, i, j, 0);
+                x[k] = if j % 2 == 0 { base } else { base + 1.0 };
+                dy[k] = if j % 2 == 0 { 0.0 } else { 1.0 };
+            }
+        }
+        let f = fwd(LN, s, eps, &x, None, None, Exec::serial(), 1);
+        assert_eq!(f.mean, vec![base; s.inner]);
+        let dx = vjp_in(LN, s, &x, &f, None, &dy, Exec::serial(), 1);
+        for i in 0..s.inner {
+            for j in 0..n {
+                let got = dx[idx(s, i, j, 0)];
+                let expected = if j % 2 == 0 { -want } else { want };
+                assert!(
+                    (got - expected).abs() <= 1e-6 * want,
+                    "long #641 s={s:?} i={i} j={j}: got {got}, want {expected}"
+                );
+            }
+        }
+        let exec = Exec::new(&pool, 4).unwrap();
+        let root = exec.ledger_root().unwrap();
+        let dx4 = vjp_in(LN, s, &x, &f, None, &dy, exec, 4);
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "long #641 vjp must fan out for {s:?}"
+        );
+        assert_bits_eq(&dx4, &dx, &format!("long #641 vjp s={s:?}"));
+    }
+}
+
 /// Large-offset LayerNorm rows whose rounded centered values do not sum to zero (strided-rs#641):
 /// `x = [2^52, 2^52 + 1]` rounds `mean` to `2^52`, leaving `c = [0, 1]` with `mean(c) = 0.5 != 0`.
 /// The input VJP must center the corrected cotangent `g_c = g - xhat * mean(g * xhat)`, matching

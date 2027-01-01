@@ -11,7 +11,7 @@ use super::{
     RowFloat, Schedule, Seg, SoftmaxEntry, SoftmaxRow,
 };
 use crate::error::SoftmaxError;
-use crate::real::{lane_sum, lane_sum3, wide_len, Real};
+use crate::real::{lane_sum, wide_len, Real};
 
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
@@ -222,26 +222,6 @@ pub(crate) fn row_sum<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> T) -> T 
         lo += m;
     }
     total
-}
-
-/// Three sums of a row of `n` terms: eight lanes per chunk of `c`, chunks added in ascending
-/// order (same order per component as three [`row_sum`] calls).
-#[inline(always)]
-pub(crate) fn row_sum3<T: Real>(n: usize, c: usize, f: impl Fn(usize) -> (T, T, T)) -> (T, T, T) {
-    if n <= c {
-        return lane_sum3(n, f);
-    }
-    let (mut s0, mut s1, mut s2) = (T::ZERO, T::ZERO, T::ZERO);
-    let mut lo = 0;
-    while lo < n {
-        let m = c.min(n - lo);
-        let (p0, p1, p2) = lane_sum3(m, |k| f(lo + k));
-        s0 += p0;
-        s1 += p1;
-        s2 += p2;
-        lo += m;
-    }
-    (s0, s1, s2)
 }
 
 /// [`lane_sum`] of the terms `f(keep, a[j], b[j])`, `j in 0..a.len()`, in the same order. It

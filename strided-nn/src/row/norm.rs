@@ -5,14 +5,14 @@ use core::mem::MaybeUninit;
 use strided_basic::execution::{KernelClass, SendPtr};
 use strided_basic::Exec;
 
-use super::softmax::{row_sum, row_sum3};
+use super::softmax::row_sum;
 use super::{
     chunk_elems, elements, fill, init, run_flat_units, run_units, slots, split_min_elems,
     split_width, AxisShape, NormEntry, NormRow, NormStats, NormStatsRef, RowFloat, Schedule,
     PARAM_CHUNK,
 };
 use crate::error::NormError;
-use crate::real::{lane_sum, Real};
+use crate::real::{lane_sum, lane_sum3, Real};
 
 const CLASS: KernelClass = KernelClass::Reduce;
 /// Columns (`j`) per task when the parameter-VJP chunk partials are combined.
@@ -25,6 +25,7 @@ fn per_task<T: Real>(shape: AxisShape, entry: NormEntry, s: &Schedule) -> usize 
     } else {
         match entry {
             NormEntry::Forward if shape.axis_len <= chunk_elems::<T>() => 2 * s.block,
+            NormEntry::VjpInput if shape.axis_len > chunk_elems::<T>() => 6 * s.block,
             NormEntry::Forward | NormEntry::VjpInput => 3 * s.block,
             NormEntry::VjpParams => 0,
         }
@@ -38,9 +39,10 @@ fn split_scratch_len<T: Real>(spec: NormRow, shape: AxisShape, entry: NormEntry)
     let partials = chunks.saturating_mul(rows);
     match entry {
         NormEntry::Forward => partials.saturating_add(rows.saturating_mul(2)),
-        NormEntry::VjpInput => {
-            partials.saturating_add(rows.saturating_mul(1 + usize::from(spec.center)))
-        }
+        NormEntry::VjpInput if spec.center => partials
+            .saturating_mul(3)
+            .saturating_add(rows.saturating_mul(2)),
+        NormEntry::VjpInput => partials.saturating_add(rows),
         NormEntry::VjpParams => 0,
     }
 }
@@ -60,11 +62,13 @@ fn params_len(shape: AxisShape, planes: usize) -> Option<usize> {
 ///
 /// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) need none for the forward and
 /// the input VJP; short tiled rows need two block-width rows of column statistics per task for
-/// the forward and three for the input VJP. Long rows (`axis_len > chunk_elems`) need extra
-/// scratch for chunk partials when `budget` exceeds the whole-unit count and
-/// `axis_len > split_min_elems` (or for per-task chunk accumulators on tiled rows). The parameter
-/// VJP needs `ceil(outer / PARAM_CHUNK) * axis_len` per output, reported here for both `dweight`
-/// and `dbias` (half is enough when only one is requested).
+/// the forward and three for the input VJP. Long rows (`axis_len > chunk_elems`) need six
+/// block-width rows per task on tiled rows for the input VJP (three column totals and three chunk
+/// accumulators), and extra scratch for chunk partials when `budget` exceeds the whole-unit count
+/// and `axis_len > split_min_elems`: three chunk-partial planes plus two per-row values for a
+/// LayerNorm input VJP, or one plane plus one per-row value for RMSNorm. The parameter VJP needs
+/// `ceil(outer / PARAM_CHUNK) * axis_len` per output, reported here for both `dweight` and `dbias`
+/// (half is enough when only one is requested).
 ///
 /// # Examples
 ///
@@ -244,18 +248,18 @@ fn lane_sum_vjp_gx_slice<T: Real>(xr: &[T], gr: &[T], weight: Option<&[T]>, mean
     ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
 }
 
-/// `sum_k (g[k] - (xr[k] - mean) * inv * mean_gx)` over eight fixed lanes, identical in order to
-/// [`lane_sum`].
+/// `sum_k g[k]`, `sum_k g[k] * xhat[k]`, `sum_k xhat[k]` over eight fixed lanes, identical in
+/// order to three [`lane_sum`] calls, with `g[k] = gr[k] * weight[k]` (or `gr[k]` when `weight`
+/// is `None`) and `xhat[k] = (xr[k] - mean) * inv`.
 #[inline(always)]
-fn lane_sum_vjp_gc_slice<T: Real>(
+fn lane_sum3_vjp_slice<T: Real>(
     xr: &[T],
     gr: &[T],
     weight: Option<&[T]>,
     mean: T,
     inv: T,
-    mean_gx: T,
-) -> T {
-    let mut acc = [T::ZERO; 8];
+) -> (T, T, T) {
+    let (mut ag, mut agx, mut ax) = ([T::ZERO; 8], [T::ZERO; 8], [T::ZERO; 8]);
     let (xc, xrem) = xr.as_chunks::<8>();
     let (gc, grem) = gr.as_chunks::<8>();
     match weight {
@@ -263,25 +267,40 @@ fn lane_sum_vjp_gc_slice<T: Real>(
             let (wc, wrem) = wt.as_chunks::<8>();
             for ((x, g), w) in xc.iter().zip(gc).zip(wc) {
                 for k in 0..8 {
-                    acc[k] += g[k] * w[k] - (x[k] - mean) * inv * mean_gx;
+                    let xh = (x[k] - mean) * inv;
+                    let gk = g[k] * w[k];
+                    ag[k] += gk;
+                    agx[k] += gk * xh;
+                    ax[k] += xh;
                 }
             }
             for (k, ((&x, &g), &w)) in xrem.iter().zip(grem).zip(wrem).enumerate() {
-                acc[k] += g * w - (x - mean) * inv * mean_gx;
+                let xh = (x - mean) * inv;
+                let gk = g * w;
+                ag[k] += gk;
+                agx[k] += gk * xh;
+                ax[k] += xh;
             }
         }
         None => {
             for (x, g) in xc.iter().zip(gc) {
                 for k in 0..8 {
-                    acc[k] += g[k] - (x[k] - mean) * inv * mean_gx;
+                    let xh = (x[k] - mean) * inv;
+                    ag[k] += g[k];
+                    agx[k] += g[k] * xh;
+                    ax[k] += xh;
                 }
             }
             for (k, (&x, &g)) in xrem.iter().zip(grem).enumerate() {
-                acc[k] += g - (x - mean) * inv * mean_gx;
+                let xh = (x - mean) * inv;
+                ag[k] += g;
+                agx[k] += g * xh;
+                ax[k] += xh;
             }
         }
     }
-    ((acc[0] + acc[1]) + (acc[2] + acc[3])) + ((acc[4] + acc[5]) + (acc[6] + acc[7]))
+    let reduce = |a: [T; 8]| ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+    (reduce(ag), reduce(agx), reduce(ax))
 }
 
 /// Write `inv * (g[k] - (xr[k] - mean) * inv * mean_gx - mean_gc)` for one contiguous slice,
@@ -1069,12 +1088,9 @@ pub fn norm_row_vjp_input<T: RowFloat>(
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     if n > c {
         if !exec.is_serial() && n > split_min_elems::<T>() {
-            let sections = if spec.center { 3 } else { 2 };
-            let red_passes = if spec.center { 2 } else { 1 };
-            // One or two reduction passes (`Reduce`) plus one elementwise output pass (`Map`).
-            let est = KernelClass::Reduce.estimate(len.saturating_mul(red_passes))
-                + KernelClass::Map.estimate(len);
-            let width = split_width(&exec, est, sections);
+            // One reduction pass (`Reduce`) plus one elementwise output pass (`Map`).
+            let est = KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len);
+            let width = split_width(&exec, est, 2);
             let need = split_scratch_len::<T>(spec, shape, NormEntry::VjpInput);
             if sched.units < width && scratch.len() >= need {
                 if shape.inner == 1 {
@@ -1156,7 +1172,7 @@ pub fn norm_row_vjp_input<T: RowFloat>(
                         let g = |j: usize| weight.map_or(gr[j], |w| gr[j] * w[j]);
                         let (mean_gx, mean_gc) = if center {
                             // `mean(g_c) = mean(g) - mean(xhat) * mean(g * xhat)`.
-                            let (sg, sgx, sx) = row_sum3(n, c, |j| {
+                            let (sg, sgx, sx) = lane_sum3(n, |j| {
                                 let xh = (xr[j] - m) * s;
                                 let gj = g(j);
                                 (gj, gj * xh, xh)
@@ -1279,36 +1295,35 @@ fn run_contiguous_long_norm_vjp_input<T: Real>(
             for o in r0..r1 {
                 let (xr, gr) = (&x[o * n..(o + 1) * n], &dy[o * n..(o + 1) * n]);
                 let (m, s) = (mean.map_or(T::ZERO, |ms| ms[o]), inv[o]);
-                let mut sgx = T::ZERO;
+                let (mut sg, mut sgx, mut sx) = (T::ZERO, T::ZERO, T::ZERO);
                 let mut lo = 0;
                 while lo < n {
                     let w = c.min(n - lo);
-                    sgx += lane_sum_vjp_gx_slice(
-                        &xr[lo..lo + w],
-                        &gr[lo..lo + w],
-                        weight.map(|wt| &wt[lo..lo + w]),
-                        m,
-                        s,
-                    );
-                    lo += w;
-                }
-                let mean_gx = sgx / count;
-                let mean_gc = if center {
-                    let mut sgc = T::ZERO;
-                    let mut lo = 0;
-                    while lo < n {
-                        let w = c.min(n - lo);
-                        sgc += lane_sum_vjp_gc_slice(
+                    if center {
+                        let (pg, pgx, px) = lane_sum3_vjp_slice(
                             &xr[lo..lo + w],
                             &gr[lo..lo + w],
                             weight.map(|wt| &wt[lo..lo + w]),
                             m,
                             s,
-                            mean_gx,
                         );
-                        lo += w;
+                        sg += pg;
+                        sgx += pgx;
+                        sx += px;
+                    } else {
+                        sgx += lane_sum_vjp_gx_slice(
+                            &xr[lo..lo + w],
+                            &gr[lo..lo + w],
+                            weight.map(|wt| &wt[lo..lo + w]),
+                            m,
+                            s,
+                        );
                     }
-                    sgc / count
+                    lo += w;
+                }
+                let mean_gx = sgx / count;
+                let mean_gc = if center {
+                    (sg - sx * mean_gx) / count
                 } else {
                     T::ZERO
                 };
@@ -1340,7 +1355,7 @@ fn run_tiled_long_norm_vjp_input<T: Real>(
 ) -> Result<(), NormError> {
     let c = chunk_elems::<T>();
     let n = shape.axis_len;
-    let per = 3 * sched.block;
+    let per = 6 * sched.block;
     let count = T::from_usize(n);
     let s_ptr = SendPtr(scratch.as_mut_ptr());
     run_units(
@@ -1362,85 +1377,87 @@ fn run_tiled_long_norm_vjp_input<T: Real>(
                 let at = |j: usize| base + j * shape.inner;
                 let r0 = slab * shape.inner + col;
                 let (ag, rest) = region.split_at_mut(sched.block);
-                let (agx, chunk_p) = rest.split_at_mut(sched.block);
-                let agx = fill(&mut agx[..w], T::ZERO);
+                let (agx, rest) = rest.split_at_mut(sched.block);
+                let (ax, rest) = rest.split_at_mut(sched.block);
+                let (pg, rest) = rest.split_at_mut(sched.block);
+                let (pgx, rest) = rest.split_at_mut(sched.block);
+                let (px, _) = rest.split_at_mut(sched.block);
                 let invs = &inv[r0..r0 + w];
-                let means = mean.map(|m| &m[r0..r0 + w]);
                 let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
-                let mut j0 = 0;
-                while j0 < n {
-                    let j1 = (j0 + c).min(n);
-                    let p = fill(&mut chunk_p[..w], T::ZERO);
-                    for j in j0..j1 {
-                        let wj = wt(j);
-                        let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
-                        match means {
-                            Some(ms) => {
-                                for k in 0..w {
-                                    let g = gr[k] * wj;
-                                    p[k] += g * ((xr[k] - ms[k]) * invs[k]);
-                                }
-                            }
-                            None => {
-                                for k in 0..w {
-                                    p[k] += (gr[k] * wj) * (xr[k] * invs[k]);
-                                }
-                            }
-                        }
-                    }
-                    for (a, &v) in agx.iter_mut().zip(p.iter()) {
-                        *a += v;
-                    }
-                    j0 = j1;
-                }
-                for b in agx.iter_mut() {
-                    *b = *b / count;
-                }
-                let ag = if let Some(ms) = means {
+                if let Some(ms) = mean.map(|m| &m[r0..r0 + w]) {
                     let ag = fill(&mut ag[..w], T::ZERO);
+                    let agx = fill(&mut agx[..w], T::ZERO);
+                    let ax = fill(&mut ax[..w], T::ZERO);
                     let mut j0 = 0;
                     while j0 < n {
                         let j1 = (j0 + c).min(n);
-                        let p = fill(&mut chunk_p[..w], T::ZERO);
+                        let pg = fill(&mut pg[..w], T::ZERO);
+                        let pgx = fill(&mut pgx[..w], T::ZERO);
+                        let px = fill(&mut px[..w], T::ZERO);
                         for j in j0..j1 {
                             let wj = wt(j);
                             let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
                             for k in 0..w {
+                                let xh = (xr[k] - ms[k]) * invs[k];
                                 let g = gr[k] * wj;
-                                p[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
+                                pg[k] += g;
+                                pgx[k] += g * xh;
+                                px[k] += xh;
                             }
                         }
-                        for (a, &v) in ag.iter_mut().zip(p.iter()) {
+                        for k in 0..w {
+                            ag[k] += pg[k];
+                            agx[k] += pgx[k];
+                            ax[k] += px[k];
+                        }
+                        j0 = j1;
+                    }
+                    for k in 0..w {
+                        let mean_gx = agx[k] / count;
+                        agx[k] = mean_gx;
+                        ag[k] = (ag[k] - ax[k] * mean_gx) / count;
+                    }
+                    for j in 0..n {
+                        let wj = wt(j);
+                        let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                        // SAFETY: as in the forward.
+                        let dr = unsafe { slots(dx_ptr, at(j), w) };
+                        for (k, slot) in dr.iter_mut().enumerate() {
+                            let s = invs[k];
+                            let g = gr[k] * wj;
+                            slot.write(s * (g - (xr[k] - ms[k]) * s * agx[k] - ag[k]));
+                        }
+                    }
+                } else {
+                    let agx = fill(&mut agx[..w], T::ZERO);
+                    let mut j0 = 0;
+                    while j0 < n {
+                        let j1 = (j0 + c).min(n);
+                        let pgx = fill(&mut pgx[..w], T::ZERO);
+                        for j in j0..j1 {
+                            let wj = wt(j);
+                            let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                            for k in 0..w {
+                                pgx[k] += (gr[k] * wj) * (xr[k] * invs[k]);
+                            }
+                        }
+                        for (a, &v) in agx.iter_mut().zip(pgx.iter()) {
                             *a += v;
                         }
                         j0 = j1;
                     }
-                    for a in ag.iter_mut() {
+                    for a in agx.iter_mut() {
                         *a = *a / count;
                     }
-                    Some(&*ag)
-                } else {
-                    None
-                };
-                for j in 0..n {
-                    let wj = wt(j);
-                    let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
-                    // SAFETY: as in the forward.
-                    let dr = unsafe { slots(dx_ptr, at(j), w) };
-                    match (means, ag) {
-                        (Some(ms), Some(ag)) => {
-                            for (k, slot) in dr.iter_mut().enumerate() {
-                                let s = invs[k];
-                                let g = gr[k] * wj;
-                                slot.write(s * (g - (xr[k] - ms[k]) * s * agx[k] - ag[k]));
-                            }
-                        }
-                        _ => {
-                            for (k, slot) in dr.iter_mut().enumerate() {
-                                let s = invs[k];
-                                let g = gr[k] * wj;
-                                slot.write(s * (g - xr[k] * s * agx[k]));
-                            }
+                    for j in 0..n {
+                        let wj = wt(j);
+                        let (xr, gr) = (&x[at(j)..at(j) + w], &dy[at(j)..at(j) + w]);
+                        // SAFETY: as in the forward.
+                        let dr = unsafe { slots(dx_ptr, at(j), w) };
+                        for (k, slot) in dr.iter_mut().enumerate() {
+                            let s = invs[k];
+                            let g = gr[k] * wj;
+                            slot.write(s * (g - xr[k] * s * agx[k]));
                         }
                     }
                 }
@@ -1472,14 +1489,16 @@ fn split_contiguous_norm_vjp_input<T: Real>(
     let chunks = n.div_ceil(c);
     let total_chunks = outer * chunks;
     let count = T::from_usize(n);
-    let (partials, rest) = scratch.split_at_mut(total_chunks);
+    let planes = if center { 3 } else { 1 };
+    let (partials, rest) = scratch.split_at_mut(total_chunks * planes);
     let (m_gx_raw, rest) = rest.split_at_mut(outer);
     let m_gc_raw = if center {
         &mut rest[..outer]
     } else {
         &mut [][..]
     };
-    // Pass 1: chunk partials of `g * xhat`.
+    let plane = total_chunks;
+    // Pass 1: chunk partials of `sum(g)`, `sum(g * xhat)` and `sum(xhat)`.
     let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
         for u in u0..u1 {
@@ -1490,52 +1509,49 @@ fn split_contiguous_norm_vjp_input<T: Real>(
             let gr = &dy[o * n + lo..o * n + lo + w];
             let m = mean.map_or(T::ZERO, |ms| ms[o]);
             let s = inv[o];
-            let sgx = lane_sum_vjp_gx_slice(xr, gr, weight.map(|wt| &wt[lo..lo + w]), m, s);
-            // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
-            unsafe { (*p_ptr.as_ptr().add(u)).write(sgx) };
+            let wt = weight.map(|wt| &wt[lo..lo + w]);
+            if center {
+                let (sg, sgx, sx) = lane_sum3_vjp_slice(xr, gr, wt, m, s);
+                // SAFETY: `u < total_chunks` and the planes are disjoint across `u`.
+                unsafe {
+                    (*p_ptr.as_ptr().add(u)).write(sg);
+                    (*p_ptr.as_ptr().add(plane + u)).write(sgx);
+                    (*p_ptr.as_ptr().add(2 * plane + u)).write(sx);
+                }
+            } else {
+                let sgx = lane_sum_vjp_gx_slice(xr, gr, wt, m, s);
+                // SAFETY: `u < total_chunks`, disjoint across `u`.
+                unsafe { (*p_ptr.as_ptr().add(u)).write(sgx) };
+            }
         }
     });
     // SAFETY: Pass 1 wrote every slot of `partials`.
     let p_init = unsafe { init(partials) };
-    for o in 0..outer {
-        let mut total = T::ZERO;
-        for &p in &p_init[o * chunks..(o + 1) * chunks] {
-            total += p;
-        }
-        m_gx_raw[o].write(total / count);
-    }
-    // SAFETY: every row `mean_gx` was just written.
-    let mean_gx: &[T] = unsafe { init(m_gx_raw) };
-
-    // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
-    let mean_gc: &[T] = if center {
-        let p_ptr = SendPtr(partials.as_mut_ptr());
-        run_flat_units(total_chunks, width, exec.reborrow(), false, |_, u0, u1| {
-            for u in u0..u1 {
-                let (o, ch) = (u / chunks, u % chunks);
-                let lo = ch * c;
-                let w = c.min(n - lo);
-                let xr = &x[o * n + lo..o * n + lo + w];
-                let gr = &dy[o * n + lo..o * n + lo + w];
-                let m = mean.map_or(T::ZERO, |ms| ms[o]);
-                let s = inv[o];
-                let mgx = mean_gx[o];
-                let sgc =
-                    lane_sum_vjp_gc_slice(xr, gr, weight.map(|wt| &wt[lo..lo + w]), m, s, mgx);
-                // SAFETY: `u < total_chunks == partials.len()`, disjoint across `u`.
-                unsafe { (*p_ptr.as_ptr().add(u)).write(sgc) };
+    if center {
+        for o in 0..outer {
+            let (mut sg, mut sgx, mut sx) = (T::ZERO, T::ZERO, T::ZERO);
+            for ch in 0..chunks {
+                let i = o * chunks + ch;
+                sg += p_init[i];
+                sgx += p_init[plane + i];
+                sx += p_init[2 * plane + i];
             }
-        });
-        // SAFETY: Pass 2 wrote every slot of `partials`.
-        let p_init = unsafe { init(partials) };
+            let mean_gx = sgx / count;
+            m_gx_raw[o].write(mean_gx);
+            m_gc_raw[o].write((sg - sx * mean_gx) / count);
+        }
+    } else {
         for o in 0..outer {
             let mut total = T::ZERO;
             for &p in &p_init[o * chunks..(o + 1) * chunks] {
                 total += p;
             }
-            m_gc_raw[o].write(total / count);
+            m_gx_raw[o].write(total / count);
         }
-        // SAFETY: every row `mean_gc` was just written.
+    }
+    // SAFETY: every row `mean_gx` and (for LayerNorm) `mean_gc` was just written.
+    let mean_gx: &[T] = unsafe { init(m_gx_raw) };
+    let mean_gc: &[T] = if center {
         unsafe { init(m_gc_raw) }
     } else {
         &[]
@@ -1585,7 +1601,9 @@ fn split_tiled_norm_vjp_input<T: Real>(
     let rows = outer * inner;
     let total_units = sched.units * chunks;
     let count = T::from_usize(n);
-    let (partials, rest) = scratch.split_at_mut(chunks * rows);
+    let part_len = chunks * rows;
+    let planes = if center { 3 } else { 1 };
+    let (partials, rest) = scratch.split_at_mut(part_len * planes);
     let (m_gx_raw, rest) = rest.split_at_mut(rows);
     let m_gc_raw = if center {
         &mut rest[..rows]
@@ -1594,7 +1612,7 @@ fn split_tiled_norm_vjp_input<T: Real>(
     };
     let wt = |j: usize| weight.map_or(T::ONE, |v| v[j]);
 
-    // Pass 1: chunk partials of `g * xhat`.
+    // Pass 1: chunk partials of `sum(g)`, `sum(g * xhat)` and `sum(xhat)`.
     let p_ptr = SendPtr(partials.as_mut_ptr());
     run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
         for idx in u0..u1 {
@@ -1609,21 +1627,32 @@ fn split_tiled_norm_vjp_input<T: Real>(
             let p_off = (slab * chunks + ch) * inner + col;
             let invs = &inv[r0..r0 + w];
             let means = mean.map(|m| &m[r0..r0 + w]);
-            // SAFETY: disjoint per `(tu, ch)` inside `partials`.
-            let cgx = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
             match means {
                 Some(ms) => {
+                    // SAFETY: disjoint per `(tu, ch)` inside each plane of `partials`.
+                    let (cg, cgx, cx) = unsafe {
+                        (
+                            fill(slots(p_ptr, p_off, w), T::ZERO),
+                            fill(slots(p_ptr, part_len + p_off, w), T::ZERO),
+                            fill(slots(p_ptr, 2 * part_len + p_off, w), T::ZERO),
+                        )
+                    };
                     for j in j0..j1 {
                         let wj = wt(j);
                         let at = base + j * inner;
                         let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
                         for k in 0..w {
+                            let xh = (xr[k] - ms[k]) * invs[k];
                             let g = gr[k] * wj;
-                            cgx[k] += g * ((xr[k] - ms[k]) * invs[k]);
+                            cg[k] += g;
+                            cgx[k] += g * xh;
+                            cx[k] += xh;
                         }
                     }
                 }
                 None => {
+                    // SAFETY: disjoint per `(tu, ch)` inside `partials`.
+                    let cgx = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
                     for j in j0..j1 {
                         let wj = wt(j);
                         let at = base + j * inner;
@@ -1638,55 +1667,28 @@ fn split_tiled_norm_vjp_input<T: Real>(
     });
     // SAFETY: Pass 1 wrote every slot of `partials`.
     let p_init = unsafe { init(partials) };
-    let agx_all = fill(m_gx_raw, T::ZERO);
-    for slab in 0..outer {
-        let dst = &mut agx_all[slab * inner..(slab + 1) * inner];
-        for ch in 0..chunks {
-            let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
-            for (a, &v) in dst.iter_mut().zip(p) {
-                *a += v;
-            }
-        }
-        for a in dst.iter_mut() {
-            *a = *a / count;
-        }
-    }
-
-    // Pass 2 (LayerNorm only): chunk partials of corrected cotangent `g - xhat * mean_gx`.
-    let ag_all: &[T] = if let Some(mean_slice) = mean {
-        let p_ptr = SendPtr(partials.as_mut_ptr());
-        run_flat_units(total_units, width, exec.reborrow(), false, |_, u0, u1| {
-            for idx in u0..u1 {
-                let (tu, ch) = (idx / chunks, idx % chunks);
-                let (slab, b) = (tu / sched.blocks, tu % sched.blocks);
-                let col = b * sched.block;
-                let w = sched.block.min(inner - col);
-                let base = slab * inner * n + col;
-                let r0 = slab * inner + col;
-                let j0 = ch * c;
-                let j1 = (j0 + c).min(n);
-                let p_off = (slab * chunks + ch) * inner + col;
-                let invs = &inv[r0..r0 + w];
-                let ms = &mean_slice[r0..r0 + w];
-                let agx = &agx_all[r0..r0 + w];
-                // SAFETY: disjoint per `(tu, ch)` inside `partials`.
-                let cg = fill(unsafe { slots(p_ptr, p_off, w) }, T::ZERO);
-                for j in j0..j1 {
-                    let wj = wt(j);
-                    let at = base + j * inner;
-                    let (xr, gr) = (&x[at..at + w], &dy[at..at + w]);
-                    for k in 0..w {
-                        let g = gr[k] * wj;
-                        cg[k] += g - (xr[k] - ms[k]) * invs[k] * agx[k];
-                    }
-                }
-            }
-        });
-        // SAFETY: Pass 2 wrote every slot of `partials`.
-        let p_init = unsafe { init(partials) };
-        let dst_all = fill(m_gc_raw, T::ZERO);
+    let mean_gx = fill(m_gx_raw, T::ZERO);
+    let mean_gc: &mut [T] = if center {
+        let mean_gc = fill(m_gc_raw, T::ZERO);
         for slab in 0..outer {
-            let dst = &mut dst_all[slab * inner..(slab + 1) * inner];
+            for k in 0..inner {
+                let r = slab * inner + k;
+                let (mut sg, mut sgx, mut sx) = (T::ZERO, T::ZERO, T::ZERO);
+                for ch in 0..chunks {
+                    let i = (slab * chunks + ch) * inner + k;
+                    sg += p_init[i];
+                    sgx += p_init[part_len + i];
+                    sx += p_init[2 * part_len + i];
+                }
+                let mgx = sgx / count;
+                mean_gx[r] = mgx;
+                mean_gc[r] = (sg - sx * mgx) / count;
+            }
+        }
+        mean_gc
+    } else {
+        for slab in 0..outer {
+            let dst = &mut mean_gx[slab * inner..(slab + 1) * inner];
             for ch in 0..chunks {
                 let p = &p_init[(slab * chunks + ch) * inner..(slab * chunks + ch + 1) * inner];
                 for (a, &v) in dst.iter_mut().zip(p) {
@@ -1697,9 +1699,7 @@ fn split_tiled_norm_vjp_input<T: Real>(
                 *a = *a / count;
             }
         }
-        dst_all
-    } else {
-        &[]
+        &mut []
     };
 
     // Final pass: write `dx`.
@@ -1715,8 +1715,8 @@ fn split_tiled_norm_vjp_input<T: Real>(
             let j1 = (j0 + c).min(n);
             let invs = &inv[r0..r0 + w];
             let means = mean.map(|m| &m[r0..r0 + w]);
-            let agx = &agx_all[r0..r0 + w];
-            let ag = if center { &ag_all[r0..r0 + w] } else { &[] };
+            let agx = &mean_gx[r0..r0 + w];
+            let ag = if center { &mean_gc[r0..r0 + w] } else { &[] };
             for j in j0..j1 {
                 let wj = wt(j);
                 let at = base + j * inner;
