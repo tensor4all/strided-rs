@@ -156,6 +156,28 @@ tolerances live in `examples/sparse_message_vjp/fixture.rs` for reuse by another
 implementation; `tests/sparse_message_vjp.rs` runs the same checks under
 `cargo test`.
 
+## Direct force VJP example
+
+A second runnable example is in `examples/direct_force/`:
+
+```sh
+cargo run -p strided-multilinear --example direct_force
+```
+
+For a fixed output cotangent `bar_M`, it computes `bar_X`, `bar_Y` and the
+W-mediated scalar `bar_r` in one direct descriptor over the sender runs. `W'` is
+an input, so the per-edge `bar_W` tensor is never allocated and `bar_r` stays a
+scalar per physical edge. The same fixture also compiles the original split
+descriptor (`bar_X`, `bar_Y`, `bar_W` followed by a dot with `W'`) and a
+mixed-stride split-`X` layout whose two `bar_X` outputs share one sender topology
+slot. All three are checked against an independent f64 scalar reference and the
+local directional identity `dot(bar_M, delta M) = dot(bar_X, delta X) +
+dot(bar_Y, delta Y) + dot(bar_r, delta r)` with `delta W[e] = W'[row(e)] *
+delta r[e]`. The deterministic fixture, path list and reference live in
+`examples/direct_force/fixture.rs`; `tests/direct_force.rs` covers f32/f64, one
+and four workers, `execute_into`/`execute_acc`, compact radial rows and batched
+weights, empty inputs and a sender run longer than `BLOCK_ROWS`.
+
 ## Topologies
 
 A scattered output names a `TopologySlot` in the descriptor
