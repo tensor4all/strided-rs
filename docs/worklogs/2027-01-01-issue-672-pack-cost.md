@@ -60,7 +60,7 @@ core (CPU 3, 16 MB L3), without changing a constant:
 ## Before and after
 
 Zen 5 core (CPU 3), AVX-512, base `bfd4f44` with the same bench file, order A B B A
-twice, lower bound of four process medians. All outputs have the same bits. Times in
+twice, lowest of four process medians. All outputs have the same bits. Times in
 microseconds for 64 batch rows.
 
 | Paths x segments x lanes, stride | Type | 1 input | 2 inputs | 3 inputs |
@@ -82,7 +82,8 @@ named, in samples that spread by up to 1.2x. In 24 alternating pairs they read 0
 **What is still slower.** Of 2136 grid cells compared with the base, 122 read more than
 1.03x; in ten alternating pairs 29 of them stayed there, at most 1.11x. In 22 of these
 one path reads a buffer of one segment at 128 lanes: both builds copy that one segment,
-and the out-of-line call costs up to 34 ns per batch row, mostly 4 to 10 ns. The other
+and the out-of-line call costs up to 34 ns per batch row, mostly 4 to 10 ns. The bench
+row for it, `gate-1x1x128`, reads 1.03x to 1.05x in 20 alternating pairs. The other
 seven are single cells between 1.03x and 1.07x. Inlining the long-lane loop did not
 remove this, and made short-lane rows up to 1.25x slower.
 
