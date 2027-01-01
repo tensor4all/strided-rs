@@ -108,14 +108,20 @@ pub const MAX_INPUTS: usize = 16;
 const MAX_LANE_INPUTS: usize = 4;
 
 /// Packed segments per path up to which a four-input operation takes the lane
-/// kernel.
+/// kernel; with more, it takes the scalar loop.
 ///
-/// The replay packs every segment of a lane-strided input at every batch point,
-/// while the scalar loop reads only the segments the paths name, so an operation
-/// with few paths over many strided segments is faster without the kernel. Packing
-/// a lane costs about a third of the scalar loop's four-input lane at worst
-/// (strided-rs#666), and the results are the same bits on both routes. Operations
-/// of one to three inputs always take the kernel.
+/// The rule holds for every four-input operation that has a packed input (full
+/// lane extent, lane stride neither 0 nor 1), whatever its path count. The
+/// segments count once per operand occurrence, so a buffer named three times
+/// counts three times. With no packed input the count is 0 and the operation
+/// always takes the kernel, as one to three inputs do whatever they pack.
+///
+/// The replay packs every segment of such an input at every batch point, while the
+/// scalar loop reads only the segments the paths name. Without the rule, one path
+/// over four packed inputs of 64 segments and 128 lanes ran 37x (`f32`) and 61x
+/// (`f64`) slower than the scalar loop (strided-rs#666). Packing a lane costs about
+/// a third of the scalar loop's four-input lane at worst, so two segments per path
+/// is below break-even. The results are the same bits on both routes.
 const MAX_PACKED_SEGMENTS_PER_PATH: usize = 2;
 
 /// Outputs one plan may have; see [`MAX_INPUTS`].
@@ -237,8 +243,8 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: one to [`MAX_LANE_INPUTS`] inputs, unless packing four would cost
-    /// more than it saves ([`MAX_PACKED_SEGMENTS_PER_PATH`]). The others take the
+    /// kernel: one to three inputs always, four unless they pack more than
+    /// [`MAX_PACKED_SEGMENTS_PER_PATH`] segments per path. The others take the
     /// general scalar path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
@@ -636,6 +642,10 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 });
             let lanes = match op_inputs.len() {
                 1..=3 => true,
+                // Packing gate: a four-input operation leaves the kernel when its
+                // packed inputs hold more than two segments per path, because the
+                // replay would copy them all at every batch point. Inputs read in
+                // place and splats do not count. One to three inputs are not gated.
                 MAX_LANE_INPUTS => {
                     packed_segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
                 }

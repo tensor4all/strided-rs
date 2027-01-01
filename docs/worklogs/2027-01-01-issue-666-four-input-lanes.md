@@ -15,8 +15,10 @@ inputs, which the lane kernel refused, so they ran the scalar per-lane loop.
   lane-strided input at every batch point, while the scalar loop reads only the
   segments the paths name. Raising the limit alone, as the issue's experiment does,
   made one path over four 64-segment strided inputs 37x (`f32`) and 61x (`f64`)
-  slower. A four-input operation therefore takes the kernel only up to two packed
-  segments per path (`MAX_PACKED_SEGMENTS_PER_PATH`). Packing cost 0.5 to 0.9 ns per
+  slower. A four-input operation with packed inputs therefore takes the kernel only
+  up to two packed segments per path, counted per operand occurrence
+  (`MAX_PACKED_SEGMENTS_PER_PATH`); one without packed inputs always takes it. The
+  owner accepted the rule for now. Packing cost 0.5 to 0.9 ns per
   element and the scalar loop about 2.6 ns per path and lane, so break-even is near
   three to five; the bound is on the safe side. Both routes give the same bits.
 - **Arities one to three are not gated.** They have the same weakness

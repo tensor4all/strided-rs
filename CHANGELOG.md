@@ -13,9 +13,9 @@ Per-release worklogs live in `docs/worklogs/`.
   buffers and lane reductions included. Results are the same bits as before, and
   the public API is unchanged.
 - `scratch_len` grows for a four-input operation with lane-strided inputs: one
-  tile per packed operand occurrence, as for one to three inputs. An operation
-  with few paths over many lane-strided segments keeps the scalar loop and the
-  old figure.
+  tile per packed operand occurrence, as for one to three inputs. When
+  those operands hold more than two segments per path, the operation keeps the
+  scalar loop and the old figure.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
