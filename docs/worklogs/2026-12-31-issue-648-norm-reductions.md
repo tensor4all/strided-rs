@@ -240,7 +240,11 @@ column-major outputs path, strided outputs path, f64 and c64) and the mixed
 full/outputs cases in `norm_reductions_are_bit_identical_for_1_2_4_8_16_threads`
 cover the fast path and its fallback; `runtime_simd_probe.rs` and
 `scripts/check-runtime-simd-dispatch.py` cover `FoldSliceFast` (61 dispatched
-bodies).
+bodies). The full-reduction branch is now gated on `kept_rank == 0` (a true full
+reduction), so a partial reduction whose kept axes all have extent one takes the
+partial path and reduces only the requested axes; the regression test
+`single_output_partial_reduction_reduces_only_selected_axes` covers `[2, 1]`
+over axis 0 and `[1, 2]` over axis 1.
 
 `strided-basic/examples/norm_quick_check.rs` is the quick local timing check
 (`cargo run --release -p strided-basic --example norm_quick_check`); it now

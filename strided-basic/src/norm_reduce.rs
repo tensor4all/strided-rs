@@ -2094,9 +2094,11 @@ where
         d += 1;
     }
 
-    if kept_rank == 0 || dest_total == 1 {
-        // One output element: either all axes are reduced, or every kept axis
-        // has extent one.
+    if kept_rank == 0 {
+        // A true full reduction: every source axis is reduced, so the fixed
+        // split tree folds all source elements. Partial reductions whose kept
+        // axes all have extent one still take the partial path below so only
+        // the requested axes are reduced.
         if reduce_total == 0 {
             // SAFETY: validation proved the destination has exactly one
             // reachable element.

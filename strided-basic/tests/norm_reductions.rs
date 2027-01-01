@@ -908,6 +908,42 @@ fn full_reduce_and_outputs_norm_handle_extreme_values() {
 }
 
 #[test]
+fn single_output_partial_reduction_reduces_only_selected_axes() {
+    // [2, 1] over axis 0: the kept axis has extent one, so the output has one
+    // element, but the reduction must still cover the whole reduced axis (both
+    // stored elements lie on axis 0).
+    let src = StridedArray::<f64>::from_parts(vec![3.0, 4.0], &[2, 1], &[1, 2], 0).unwrap();
+    let view = src.view();
+    let got = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got.dims(), &[1]);
+    assert_eq!(got.data(), &[5.0]);
+    assert_eq!(
+        squared_norm_values(&view, &[0], Exec::serial())
+            .unwrap()
+            .data(),
+        &[25.0]
+    );
+    assert_eq!(abs_sum(&view, &[0], Exec::serial()).unwrap().data(), &[7.0]);
+    let mut dest = StridedArray::<f64>::col_major(&[1]);
+    norm_into(&mut dest.view_mut(), &view, &[0], Exec::serial()).unwrap();
+    assert_eq!(dest.data(), &[5.0]);
+
+    // [1, 2] over axis 1: the same case with the kept unit axis leading.
+    let src = StridedArray::<f64>::from_parts(vec![3.0, 4.0], &[1, 2], &[2, 1], 0).unwrap();
+    let view = src.view();
+    let got = norm(&view, &[1], Exec::serial()).unwrap();
+    assert_eq!(got.dims(), &[1]);
+    assert_eq!(got.data(), &[5.0]);
+    assert_eq!(
+        squared_norm_values(&view, &[1], Exec::serial())
+            .unwrap()
+            .data(),
+        &[25.0]
+    );
+    assert_eq!(abs_sum(&view, &[1], Exec::serial()).unwrap().data(), &[7.0]);
+}
+
+#[test]
 fn c32_abs_sum_uses_nonzero_imaginary_part() {
     let data = [Complex32::new(3.0, -4.0)];
     let view = StridedView::<Complex32>::new(&data, &[1], &[1], 0).unwrap();
