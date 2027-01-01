@@ -309,8 +309,10 @@ Cause of the two small evo2 cells above 3 % (1.15-1.50x, 0.25-0.6 us):
 ## Accepted cells
 
 The owner accepted the cells that stay slower than the reference (2027-01-01):
-`norm` f64 16x9 and 16x12 axis 0 stay slower than the reference (1.15-1.50x,
-below 0.6 us absolute; they have fewer than `2 * LANES` elements per slice and
-use the generic bucket reduction, not the flat-lane fast path); the tiny
-2048x2048 cases (1.68x) and one huge 2048x2048 case (1.43x) stay above the 3 %
-band.
+f64 16x9 and 16x12 axis 0 (1.15-1.50x, below 0.6 us), plus `norm` 2048x2048
+with all values tiny (1.68x) and `norm` 2048x2048 with one huge value (1.43x,
+from the scaled-bucket fallback), which stay above the 3 % band. The paths for
+the two small column-major cells are described above: 16x9 stays on the
+`outputs` path with nine separate 16-element scalar bucket folds (below
+`2 * LANES`), while 16x12 takes `short_block` and its four-output
+moderate-range fast path; the real evo2 cause for 16x12 is still open.
