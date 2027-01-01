@@ -1,8 +1,5 @@
-//! Four-input operations against a fixed-order scalar oracle, on the default route
-//! and on the opt-in one (tensor4all/strided-rs#666).
-//!
-//! These are unit tests because the opt-in is private: every case compiles once per
-//! route through `compile_with`, whatever the build's own default is.
+//! Four-input operations against a fixed-order scalar oracle
+//! (tensor4all/strided-rs#666).
 //!
 //! The oracle below is a transcription of the documented summation order over
 //! original-buffer coordinates; it shares no code with the plan. Every comparison
@@ -10,13 +7,13 @@
 //! change one.
 
 #[allow(dead_code)] // each test binary uses a different part of the harness
-#[path = "../../tests/support/mod.rs"]
+#[path = "support/mod.rs"]
 mod support;
 
 use strided_basic::{Exec, RawStridedMut, RawStridedRef};
-
-use super::*;
-use crate::spec::{Operation, Path};
+use strided_multilinear::{
+    lane_width, IndexMode, SegPolyElem, SegPolyError, SegPolyPlan, BLOCK_ROWS,
+};
 use support::{Buffer, Case, Mode, Op, PathSpec};
 
 trait Elem: SegPolyElem + Into<f64> {}
@@ -190,7 +187,6 @@ fn replay<T: Elem>(
     plan: &SegPolyPlan<T>,
     outputs: &mut [Vec<T>],
     scratch: &mut [T],
-    exec: Exec<'_>,
     into: bool,
 ) -> Result<(), SegPolyError> {
     let inputs: Vec<Vec<T>> = case.inputs.iter().map(|b| convert(&b.data)).collect();
@@ -214,6 +210,7 @@ fn replay<T: Elem>(
         .collect();
     let indexes: Vec<&[IndexMode<'_>]> = modes.iter().map(|mode| &mode[..]).collect();
     let topologies = case.topologies();
+    let exec = Exec::serial();
     if into {
         plan.execute_into(&mut out_views, &views, &indexes, &topologies, scratch, exec)
     } else {
@@ -225,28 +222,13 @@ fn bits<T: Elem>(values: &[T]) -> Vec<u64> {
     values.iter().map(|&v| v.into().to_bits()).collect()
 }
 
-/// `case` with four-input operations kept on the scalar loop, or opted in to the
-/// lane kernel.
-fn compile_route<T: Elem>(case: &Case, four_input_lanes: bool) -> SegPolyPlan<T> {
-    case.with_spec(|spec, inputs, outputs| {
-        SegPolyPlan::compile_with(spec, inputs, outputs, BLOCK_ROWS, four_input_lanes)
-    })
-    .expect("the case compiles")
-}
-
-/// [`check_route`] on the default route and on the opt-in one.
-fn check<T: Elem>(case: &Case, what: &str) {
-    for four_input_lanes in [false, true] {
-        check_route::<T>(case, four_input_lanes, what);
-    }
-}
-
 /// Overwrite poisoned outputs and accumulate into nonzero ones, each with exactly
 /// the scratch the plan asks for and a guard behind it, and compare the bits of
 /// the whole output storage (padding included) with the oracle's.
-fn check_route<T: Elem>(case: &Case, four_input_lanes: bool, what: &str) -> SegPolyPlan<T> {
-    let plan = compile_route::<T>(case, four_input_lanes);
-    let what = format!("{what}, four-input lanes {four_input_lanes}");
+fn check<T: Elem>(case: &Case, what: &str) -> SegPolyPlan<T> {
+    let plan = case
+        .with_spec(SegPolyPlan::<T>::compile)
+        .expect("the case compiles");
     let need = plan.scratch_len(1, case.batch);
     let guard = T::from_coefficient(-77.25);
     for into in [true, false] {
@@ -265,8 +247,7 @@ fn check_route<T: Elem>(case: &Case, four_input_lanes: bool, what: &str) -> SegP
         oracle(case, &mut want, into);
         let mut got = start;
         let mut scratch = vec![guard; need + 64];
-        let exec = Exec::serial();
-        replay(case, &plan, &mut got, &mut scratch[..need], exec, into).expect("executes");
+        replay(case, &plan, &mut got, &mut scratch[..need], into).expect("executes");
         for (dense, (got, want)) in got.iter().zip(&want).enumerate() {
             assert_eq!(bits(got), bits(want), "{what}, into {into}, output {dense}");
         }
@@ -437,7 +418,7 @@ fn runs_around_a_block_match_the_oracle() {
 }
 
 /// Three-, four- and five-input operations that all read one packed `x`: the first
-/// in tile space, the last in buffer space, and the second in either by its route.
+/// two in tile space, the last in buffer space.
 fn mixed_case(u: usize, step: isize) -> Case {
     let (batch, segments) = (3usize, 4usize);
     let op = |buffers: &[u32]| Op {
@@ -469,23 +450,19 @@ fn mixed_case(u: usize, step: isize) -> Case {
 
 fn mixed_arities<T: Elem>() {
     for u in widths::<T>() {
-        for (step, four_input_lanes) in [(2, false), (-3, false), (2, true), (-3, true)] {
+        for step in [2, -3] {
             let case = mixed_case(u, step);
-            let what = format!("mixed arities, u {u}, step {step}");
-            let plan = check_route::<T>(&case, four_input_lanes, &what);
+            let plan = check::<T>(&case, &format!("mixed arities, u {u}, step {step}"));
             // One streamed row of two segments, and one four-segment tile for each
-            // `x` occurrence of the widest lane operation: three when four inputs
-            // opt in, else the two of the three-input one. The scalar loop packs
-            // nothing. One lane is a splat.
-            let occurrences = if four_input_lanes { 3 } else { 2 };
-            let tiles = if u == 1 { 0 } else { occurrences * 4 * u };
+            // of the three `x` occurrences of the widest lane operation; the
+            // five-input one packs nothing. One lane is a splat.
+            let tiles = if u == 1 { 0 } else { 3 * 4 * u };
             let need = 2 * u + tiles;
-            assert_eq!(plan.scratch_len(1, case.batch), need, "{what}");
+            assert_eq!(plan.scratch_len(1, case.batch), need, "u {u}");
             let mut outputs = vec![convert::<T>(&case.outputs[0].data)];
             let before = bits(&outputs[0]);
             let mut short = vec![T::zero(); need - 1];
-            let exec = Exec::serial();
-            let error = replay(&case, &plan, &mut outputs, &mut short, exec, true)
+            let error = replay(&case, &plan, &mut outputs, &mut short, true)
                 .expect_err("one element short");
             assert!(
                 matches!(error, SegPolyError::ScratchTooSmall { need: n, got } if n == need && got == need - 1),
@@ -502,10 +479,9 @@ fn a_packed_buffer_repeats_across_three_four_and_five_inputs() {
     mixed_arities::<f32>();
 }
 
-/// Seven paths read `x` twice: up to fourteen packed segments an opted-in plan
-/// reserves tiles for the lane kernel, past that it keeps the scalar loop and
-/// reserves none. By default no count reserves any. The bits are the oracle's on
-/// both sides and both routes.
+/// Seven paths read `x` twice: up to fourteen packed segments the plan reserves
+/// tiles for the lane kernel, past that it keeps the scalar loop and reserves none.
+/// The bits are the oracle's on both sides.
 fn packing_gate<T: Elem>() {
     let (batch, u) = (3usize, 2 * lane_width::<T>() + 1);
     for (segments, tiles) in [(6, 2 * 6 * u), (7, 2 * 7 * u), (8, 0), (40, 0)] {
@@ -530,12 +506,12 @@ fn packing_gate<T: Elem>() {
             }],
             expected: vec![],
         };
-        for (four_input_lanes, tiles) in [(false, 0), (true, tiles)] {
-            let what = format!("{segments} packed segments");
-            let plan = check_route::<T>(&case, four_input_lanes, &what);
-            assert_eq!(plan.ops[0].lanes, tiles > 0, "{what}");
-            assert_eq!(plan.scratch_len(1, batch), 2 * u + tiles, "{what}");
-        }
+        let plan = check::<T>(&case, &format!("{segments} packed segments"));
+        assert_eq!(
+            plan.scratch_len(1, batch),
+            2 * u + tiles,
+            "{segments} segments"
+        );
     }
 }
 
@@ -614,200 +590,4 @@ fn a_four_input_descriptor_keeps_its_errors() {
         ),
         "{error:?}"
     );
-}
-
-/// Whether the only operation of a plan takes the lane kernel. `inputs` holds the
-/// `[segments, lanes, lane stride]` of each buffer and `operands` names them.
-fn takes_lanes(inputs: &[[usize; 3]], operands: &[u32], paths: usize, opt_in: bool) -> bool {
-    let u = inputs.iter().map(|input| input[1]).max().expect("an input");
-    let dims: Vec<[usize; 3]> = inputs
-        .iter()
-        .map(|&[segments, lanes, _]| [4, segments, lanes])
-        .chain([[4, 1, u]])
-        .collect();
-    let strides: Vec<[isize; 3]> = inputs
-        .iter()
-        .map(|&[segments, lanes, step]| [segments * lanes * step, lanes * step, step])
-        .chain([[u, u, 1]])
-        .map(|strides| strides.map(|stride| stride as isize))
-        .collect();
-    let layouts: Vec<Layout<'_>> = dims
-        .iter()
-        .zip(&strides)
-        .map(|(dims, strides)| Layout { dims, strides })
-        .collect();
-    let buffers: Vec<u32> = operands
-        .iter()
-        .copied()
-        .chain([inputs.len() as u32])
-        .collect();
-    let ids = vec![0u32; buffers.len()];
-    let path = Path {
-        segments: &ids,
-        coefficient: 1.0,
-    };
-    let plan = SegPolyPlan::<f32>::compile_with(
-        &Spec {
-            num_batch_axes: 1,
-            operations: &[Operation {
-                buffers: &buffers,
-                path_start: 0,
-                num_paths: paths as u32,
-            }],
-            paths: &vec![path; paths],
-            indexes: &vec![&[IndexMode::Batched][..]; layouts.len()],
-        },
-        &layouts[..inputs.len()],
-        &layouts[inputs.len()..],
-        BLOCK_ROWS,
-        opt_in,
-    )
-    .expect("compiles");
-    plan.ops[0].lanes
-}
-
-/// The routes of the shapes `benches/four_inputs.rs` times, by packed segments and
-/// paths: the table of strided-rs#671.
-#[test]
-fn the_benchmarked_shapes_take_their_documented_route() {
-    let (dense, packed, unit) = ([16, 128, 1], [16, 128, 2], [16, 1, 1]);
-    let (dense_8, sparse) = ([16, 8, 1], [64, 128, 2]);
-    let distance = [[4, 128, 1], [16, 1, 1], [40, 128, 1], [10, 128, 1]];
-    let all = [0, 1, 2, 3, 4];
-    // (shape, inputs, operands, paths, lanes by default, lanes when opted in)
-    for (shape, inputs, operands, paths, default, opted_in) in [
-        (
-            "cubic",
-            &[[367, 128, 1], dense][..],
-            &[0, 1, 1, 1][..],
-            367,
-            false,
-            true,
-        ),
-        ("distance", &distance, &all[..4], 86, false, true),
-        ("dense-128", &[dense; 4], &all[..4], 32, false, true),
-        ("dense-8", &[dense_8; 4], &all[..4], 32, false, true),
-        ("unit-lane", &[unit; 4], &all[..4], 32, false, true),
-        (
-            "splat-128",
-            &[dense, unit, unit, unit],
-            &all[..4],
-            32,
-            false,
-            true,
-        ),
-        // 64 packed segments for 32 paths: exactly two per path.
-        ("packed-128", &[packed; 4], &all[..4], 32, false, true),
-        (
-            "packed-128, one path less",
-            &[packed; 4],
-            &all[..4],
-            31,
-            false,
-            false,
-        ),
-        // 256 packed segments for one path.
-        ("packed-sparse", &[sparse; 4], &all[..4], 1, false, false),
-        // One to three inputs are not gated, five never reach the kernel.
-        (
-            "arity 1, packed-sparse",
-            &[sparse],
-            &all[..1],
-            1,
-            true,
-            true,
-        ),
-        (
-            "arity 2, packed-sparse",
-            &[sparse; 2],
-            &all[..2],
-            1,
-            true,
-            true,
-        ),
-        (
-            "arity 3, packed-sparse",
-            &[sparse; 3],
-            &all[..3],
-            1,
-            true,
-            true,
-        ),
-        (
-            "distance, three inputs",
-            &distance[..3],
-            &all[..3],
-            86,
-            true,
-            true,
-        ),
-        ("arity 5", &[dense; 5], &all, 32, false, false),
-    ] {
-        let routes = [false, true].map(|opt_in| takes_lanes(inputs, operands, paths, opt_in));
-        assert_eq!(routes, [default, opted_in], "{shape}");
-    }
-}
-
-/// `compile` keeps the scalar route unless the build carries the opt-in `--cfg`.
-#[test]
-fn compile_follows_the_build_opt_in() {
-    let case = mask_case(0b1111, 9, 0, 0);
-    let plan = case
-        .with_spec(SegPolyPlan::<f64>::compile)
-        .expect("compiles");
-    assert_eq!(plan.ops[0].lanes, cfg!(strided_four_input_lanes));
-}
-
-/// Each worker packs into its own tile, so the split may not move a bit of the
-/// opt-in route either.
-#[test]
-fn a_budget_split_keeps_the_bits_of_packed_lanes() {
-    use strided_basic::execution::{tree_width, KernelClass};
-    use threadteam::{DispatchCosts, DispatchKind, HostClass, WidthCosts};
-    let (batch, segments, u) = (4096usize, 8usize, 9usize);
-    let cheap = WidthCosts::flat(core::time::Duration::from_nanos(100));
-    let pool = strided_basic::Pool::builder()
-        .threads(4)
-        .dispatch_costs(
-            DispatchCosts::for_class(HostClass::Generic)
-                .with(DispatchKind::Team, cheap)
-                .with(DispatchKind::InPool, cheap)
-                .with(DispatchKind::Outside, cheap),
-        )
-        .build()
-        .expect("a test pool");
-    for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
-        let dense = Lanes::Slice { pad: 0 };
-        let packed = Lanes::Packed { step: 2 };
-        let case = Case {
-            batch,
-            inputs: vec![
-                operand(1, segments, u, dense, Mode::Shared, 1),
-                operand(batch, segments, u, packed, Mode::Batched, 2),
-            ],
-            outputs: vec![operand(rows, 2, u, dense, mode, 3)],
-            ops: vec![Op {
-                buffers: vec![0, 1, 0, 0, 2],
-                paths: paths(4, segments, 2),
-            }],
-            expected: vec![],
-        };
-        let plan = compile_route::<f64>(&case, true);
-        assert!(plan.ops[0].lanes && plan.ops[0].pack_elems > 0);
-        let mut want = vec![convert::<f64>(&case.outputs[0].data)];
-        oracle(&case, &mut want, true);
-        for budget in [2usize, 4] {
-            let exec = Exec::new(&pool, budget).expect("a token");
-            let width = tree_width(&exec, KernelClass::Map, plan.macs(batch)).get();
-            assert_eq!(width, budget, "the width gate has to open");
-            let mut got = vec![convert::<f64>(&case.outputs[0].data)];
-            let mut scratch = vec![0.0; plan.scratch_len(budget, batch)];
-            replay(&case, &plan, &mut got, &mut scratch, exec, true).expect("executes");
-            assert_eq!(
-                bits(&got[0]),
-                bits(&want[0]),
-                "{rows} rows, budget {budget}"
-            );
-        }
-    }
 }

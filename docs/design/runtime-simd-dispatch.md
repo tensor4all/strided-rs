@@ -75,9 +75,7 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
 ## Regression check
 
 `python3 scripts/check-runtime-simd-dispatch.py` builds `strided-kernel/examples/runtime_simd_probe.rs`
-and `strided-multilinear/examples/simd_probe.rs` in release mode without a `target-cpu` (the only
-flag is the `--cfg strided_four_input_lanes` that compiles multilinear's opt-in four-input rows),
-runs them, and disassembles them. For each dispatched body
+in release mode with `RUSTFLAGS` cleared, runs it, and disassembles it. For each dispatched body
 (map `sqrt`, zip `add`, fused chunk `sqrt`, the four-input fused `sqrt`/`rsqrt` specialization,
 softmax `f32` max and divide, softmax `f64` divide, multilinear's `f64` and `f32` operation row,
 and the slice BLAS-1 `axpby`, conjugate dot and squared norm bodies for `f32`/`f64`/`Complex32`/`Complex64`),

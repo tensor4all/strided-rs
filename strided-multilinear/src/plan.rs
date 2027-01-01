@@ -97,18 +97,9 @@ pub const BLOCK_ROWS: usize = 256;
 /// array, so the count is bounded rather than heap-allocated.
 pub const MAX_INPUTS: usize = 16;
 
-/// Whether [`SegPolyPlan::compile`] lets four-input operations take the lane
-/// kernel. Off by default: they keep the scalar loop until a run under the
-/// promotion protocol (tensor4all/strided-rs-benchmark-suite#90) supports the
-/// change. A build with `RUSTFLAGS="--cfg strided_four_input_lanes"` turns it on;
-/// any other build leaves the four-input kernel rows out. The unit tests hold both
-/// routes and choose one per plan through `compile_with`.
-const FOUR_INPUT_LANES: bool = cfg!(strided_four_input_lanes);
-
 /// Most inputs an operation may have and still run through the dispatched lane
-/// kernel, four only where [`FOUR_INPUT_LANES`] opts in. The count is of inputs
-/// only: a four-input path holds five segment ids and five offsets, its output's
-/// included.
+/// kernel. The count is of inputs only: a four-input path holds five segment ids
+/// and five offsets, its output's included.
 ///
 /// The one arity limit behind [`OpPlan::lanes`]. A lane operation may have packed
 /// inputs, whose offsets are compiled in tile space; any other replays the scalar
@@ -116,14 +107,14 @@ const FOUR_INPUT_LANES: bool = cfg!(strided_four_input_lanes);
 /// table in [`crate::simd`] cover exactly `1..=MAX_LANE_INPUTS`.
 const MAX_LANE_INPUTS: usize = 4;
 
-/// Packed segments per path up to which an opted-in four-input operation takes the
-/// lane kernel; with more, it takes the scalar loop.
+/// Packed segments per path up to which a four-input operation takes the lane
+/// kernel; with more, it takes the scalar loop.
 ///
 /// The rule holds for every four-input operation that has a packed input (full
 /// lane extent, lane stride neither 0 nor 1), whatever its path count. The
 /// segments count once per operand occurrence, so a buffer named three times
 /// counts three times. With no packed input the count is 0 and the operation
-/// takes the kernel, as one to three inputs do whatever they pack.
+/// always takes the kernel, as one to three inputs do whatever they pack.
 ///
 /// The replay packs every segment of such an input at every batch point, while the
 /// scalar loop reads only the segments the paths name. Without the rule, one path
@@ -252,8 +243,7 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: one to three inputs always, four only when the plan opts in
-    /// ([`FOUR_INPUT_LANES`]) and they pack at most
+    /// kernel: one to three inputs always, four unless they pack more than
     /// [`MAX_PACKED_SEGMENTS_PER_PATH`] segments per path. The others take the
     /// general scalar path in `accumulate`.
     lanes: bool,
@@ -417,17 +407,14 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
         inputs: &[Layout<'_>],
         outputs: &[Layout<'_>],
     ) -> Result<Self, SegPolyError> {
-        Self::compile_with(spec, inputs, outputs, BLOCK_ROWS, FOUR_INPUT_LANES)
+        Self::compile_with_block_rows(spec, inputs, outputs, BLOCK_ROWS)
     }
 
-    /// [`compile`](Self::compile) with the two choices it fixes: the rows per
-    /// reduction block, and whether four-input operations may take the lane kernel.
-    fn compile_with(
+    fn compile_with_block_rows(
         spec: &Spec<'_>,
         inputs: &[Layout<'_>],
         outputs: &[Layout<'_>],
         block_rows: usize,
-        four_input_lanes: bool,
     ) -> Result<Self, SegPolyError> {
         if spec.num_batch_axes != 1 {
             return Err(SegPolyError::MultiBatchAxis {
@@ -644,10 +631,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
 
             // The per-segment ranges below are `u32` path indices.
             u32::try_from(op_paths.len()).map_err(|_| StridedError::OffsetOverflow)?;
-            // The lane kernel takes one to three inputs, and four when the plan
-            // opts in; the others keep the general scalar loop, and they are also
-            // the ones that must not have their offsets rewritten (see `tiled`
-            // below).
+            // The lane kernel takes one to `MAX_LANE_INPUTS` inputs; the others
+            // keep the general scalar loop, and they are also the ones that must
+            // not have their offsets rewritten (see `tiled` below).
             let packed_segments = op_inputs
                 .iter()
                 .filter(|&&input| packed[input as usize])
@@ -656,14 +642,12 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 });
             let lanes = match op_inputs.len() {
                 1..=3 => true,
-                // Packing gate: an opted-in four-input operation leaves the kernel when its
+                // Packing gate: a four-input operation leaves the kernel when its
                 // packed inputs hold more than two segments per path, because the
                 // replay would copy them all at every batch point. Inputs read in
                 // place and splats do not count. One to three inputs are not gated.
                 MAX_LANE_INPUTS => {
-                    four_input_lanes
-                        && packed_segments
-                            <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
+                    packed_segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
                 }
                 _ => false,
             };
@@ -1104,7 +1088,3 @@ mod exec;
 #[cfg(test)]
 #[path = "plan/tests.rs"]
 mod tests;
-
-#[cfg(test)]
-#[path = "plan/four_input_tests.rs"]
-mod four_input_tests;

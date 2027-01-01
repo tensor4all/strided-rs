@@ -969,8 +969,8 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 continue;
             }
             let arity = op.inputs.len() + 1;
-            // One to three inputs, and four in a plan that opts in: the lanes of one
-            // path go through the dispatched kernel as whole vectors. Operand bases are resolved
+            // Up to `MAX_LANE_INPUTS` inputs: the lanes of one path go through
+            // the dispatched kernel as whole vectors. Operand bases are resolved
             // once per batch point -- a lane-contiguous buffer is read where it
             // lives, a lane-strided one is copied into this child's pack tile
             // (and the plan's offsets for it are already in tile space), and a
@@ -1022,8 +1022,6 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                     1 => lanes!(1),
                     2 => lanes!(2),
                     3 => lanes!(3),
-                    // Planned only by an opted-in build and by the unit tests.
-                    #[cfg(any(test, strided_four_input_lanes))]
                     4 => lanes!(4),
                     inputs => unreachable!("a lane operation with {inputs} inputs"),
                 }
@@ -1156,12 +1154,10 @@ unsafe fn accumulate<T: SegPolyElem>(
     /// the add phase reads only it, which is what lets the compiler vectorise
     /// both. Past this width the lane loop accumulates directly.
     ///
-    /// `shortcut: this path runs for an operation with more than three inputs or
-    /// with none at all, so it still indexes lanes by a runtime step and vectorises
-    /// poorly. Four inputs leave it only in a plan that opts in to the lane kernel
-    /// and packs at most `MAX_PACKED_SEGMENTS_PER_PATH` segments per path; make that
-    /// the default when a promotion run supports it. For a deeper arity, raise the
-    /// limit, the arity match and the kernel's mask table together`
+    /// `shortcut: this path runs only for an operation with more than
+    /// `MAX_LANE_INPUTS` inputs, with none at all, or with four that pack more than
+    /// `MAX_PACKED_SEGMENTS_PER_PATH` segments per path, so it still indexes lanes by a runtime step and vectorises poorly. Raise the limit, the arity match and the
+    /// kernel's mask table together when a deeper arity is the measured bottleneck`
     /// (strided-rs#479; four inputs: strided-rs#666).
     const LANE_TILE: usize = 64;
 

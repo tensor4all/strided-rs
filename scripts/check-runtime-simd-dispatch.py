@@ -5,9 +5,8 @@ The elementwise leaf loops of strided-basic, strided-fused, strided-nn and
 strided-multilinear run inside `pulp::Arch::new().dispatch(...)`, which compiles the
 inlined loop body once per SIMD level and picks one at run time
 (tensor4all/strided-rs#340, #496). This script builds each crate's probe example
-in release mode with no `target-cpu` in `RUSTFLAGS`, so the build target is the
-x86-64 baseline, runs it, and disassembles it. The flags hold only the `--cfg` that
-compiles strided-multilinear's opt-in four-input rows. Each check names a dispatched body and one arithmetic
+in release mode with `RUSTFLAGS` cleared, so the build target is the x86-64
+baseline, runs it, and disassembles it. Each check names a dispatched body and one arithmetic
 instruction it must hold: the pulp `V4` version must use it on `zmm` registers
 and the `V3` version on `ymm` registers, without an EVEX-encoded instruction or a
 mask register, which an AVX2 host cannot decode. The encoding is read from the
@@ -128,7 +127,7 @@ CHECKS = [
     ),
     ("strided_multilinear::simd::RowF64<", "vmulpd"),
     ("strided_multilinear::simd::RowF32<", "vmulps"),
-    # The widest row, compiled by `FOUR_INPUT_CFG`: four inputs, all lane slices.
+    # The widest row: four inputs, all of them lane slices.
     ("strided_multilinear::simd::RowF64<4, 15>", "vmulpd"),
     ("strided_multilinear::simd::RowF32<4, 15>", "vmulps"),
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
@@ -159,9 +158,6 @@ CHECKS = [
 ]
 
 LEVELS = [("V4", "zmm"), ("V3", "ymm")]
-
-# strided-multilinear's opt-in to its four-input lane rows (`FOUR_INPUT_LANES`).
-FOUR_INPUT_CFG = "--cfg strided_four_input_lanes"
 
 # An AVX-512 instruction by its text: objdump's `{evex}` marker, or a mask register
 # (`kmovw` and its kind are VEX-encoded, so their bytes do not tell).
@@ -243,7 +239,7 @@ def build_probes() -> list[pathlib.Path]:
     """Build every probe example against the baseline target."""
     env = dict(os.environ)
     # The baseline target: no `-C target-cpu`, from the environment or config.
-    env["RUSTFLAGS"] = FOUR_INPUT_CFG
+    env["RUSTFLAGS"] = ""
     env.pop("CARGO_ENCODED_RUSTFLAGS", None)
     env.pop("CARGO_BUILD_RUSTFLAGS", None)
     jobs = os.environ.get("CHECK_SIMD_JOBS")

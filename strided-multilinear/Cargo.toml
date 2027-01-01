@@ -25,10 +25,6 @@ thiserror.workspace = true
 [dev-dependencies]
 threadteam = { workspace = true, features = ["ledger"] }
 
-[lints.rust]
-# The opt-in to the four-input lane kernel (`FOUR_INPUT_LANES` in `src/plan.rs`).
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(strided_four_input_lanes)"] }
-
 [lib]
 bench = false
 

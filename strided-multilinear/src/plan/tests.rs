@@ -871,12 +871,11 @@ fn run_shared_sum(values: &[f64], lanes: usize, block_rows: usize) -> Vec<f64> {
         coefficient: 1.0,
     }];
     let descriptor = spec(&operations, &paths, &[BATCHED, SHARED]);
-    let plan = SegPolyPlan::<f64>::compile_with(
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
         &descriptor,
         &[layout(&input_dims, &input_strides)],
         &[layout(&out_dims, &out_strides)],
         block_rows,
-        FOUR_INPUT_LANES,
     )
     .expect("compiles");
     let mut out = vec![0.0; lanes];
@@ -924,12 +923,11 @@ fn run_scatter_sum(
     let scatter: &[IndexMode] = &[IndexMode::Scatter(TopologySlot(0))];
     let modes: [&[IndexMode]; 2] = [BATCHED, scatter];
     let descriptor = spec(&operations, &paths, &modes);
-    let plan = SegPolyPlan::<f64>::compile_with(
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
         &descriptor,
         &[layout(&input_dims, &strides)],
         &[layout(&out_dims, &strides)],
         block_rows,
-        FOUR_INPUT_LANES,
     )
     .expect("compiles");
     let topology = RunIndex::from_dest(dest, runs).unwrap();
@@ -1076,12 +1074,11 @@ fn run_shared_lane_reduction(values: &[f64], lanes: usize, block_rows: usize) ->
         coefficient: 1.0,
     }];
     let descriptor = spec(&operations, &paths, &[BATCHED, SHARED]);
-    let plan = SegPolyPlan::<f64>::compile_with(
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
         &descriptor,
         &[layout(&input_dims, &input_strides)],
         &[layout(&out_dims, &out_strides)],
         block_rows,
-        FOUR_INPUT_LANES,
     )
     .expect("compiles");
     let mut out = vec![0.0];
@@ -1411,7 +1408,7 @@ fn one_group_accumulator_covers_every_output_of_one_traversal() {
         coefficient: 1.0,
     }];
     let indexes: [&[IndexMode]; 3] = [BATCHED, scatter, scatter];
-    let plan = SegPolyPlan::<f64>::compile_with(
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
         &spec(&operations, &paths, &indexes),
         &[layout(&x_dims, &strides)],
         &[
@@ -1419,7 +1416,6 @@ fn one_group_accumulator_covers_every_output_of_one_traversal() {
             layout(&outputs, &out_strides),
         ],
         1,
-        FOUR_INPUT_LANES,
     )
     .expect("compiles");
     // One run of three rows, one row per block: the run sums its three blocks
@@ -1475,12 +1471,11 @@ fn scatter_outputs_group_by_their_declared_slot() {
         coefficient: 1.0,
     }];
     let compile = |indexes: &[&[IndexMode]]| {
-        SegPolyPlan::<f64>::compile_with(
+        SegPolyPlan::<f64>::compile_with_block_rows(
             &spec(&operations, &paths, indexes),
             &[layout(&x_dims, &strides)],
             &[layout(&outputs, &strides), layout(&outputs, &strides)],
             4,
-            FOUR_INPUT_LANES,
         )
     };
     let split = compile(&[BATCHED, slot0, slot1]).expect("compiles");
@@ -1543,12 +1538,11 @@ fn rejects_scratch_below_the_block_floor() {
     let input_dims = [8usize, 1, 1];
     let out_dims = [2usize, 1, 1];
     let strides = [1isize, 1, 1];
-    let plan = SegPolyPlan::<f64>::compile_with(
+    let plan = SegPolyPlan::<f64>::compile_with_block_rows(
         &descriptor,
         &[layout(&input_dims, &strides)],
         &[layout(&out_dims, &strides)],
         1,
-        FOUR_INPUT_LANES,
     )
     .expect("compiles");
     assert_eq!(plan.tile_elems(), 1);
