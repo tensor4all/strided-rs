@@ -305,3 +305,12 @@ Cause of the two small evo2 cells above 3 % (1.15-1.50x, 0.25-0.6 us):
   costs about 0.80 us; 16x12 is about 0.95 us here against 1.10-1.14 us at
   `57da104e`), and the real evo2 cause is still open. It is not caused by the
   moderate fast path.
+
+## Accepted cells
+
+The owner accepted the cells that stay slower than the reference (2027-01-01):
+`norm` f64 16x9 and 16x12 axis 0 stay slower than the reference (1.15-1.50x,
+below 0.6 us absolute; they have fewer than `2 * LANES` elements per slice and
+use the generic bucket reduction, not the flat-lane fast path); the tiny
+2048x2048 cases (1.68x) and one huge 2048x2048 case (1.43x) stay above the 3 %
+band.
