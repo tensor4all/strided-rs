@@ -14,6 +14,7 @@ Per-release worklogs live in `docs/worklogs/`.
   scaled-SiLU candidate shows a temporary-memory win but is below 5 % of the
   complete stage, and the row candidate does not meet the shared time gate; the
   existing compositions remain the public path.
+
 ### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
 
 - Run four-input operations through the run-time dispatched SIMD row that one to

@@ -12,9 +12,12 @@
 //! ```
 //! Env: `SAMPLES` (default 11).
 
+use core::num::NonZeroUsize;
+use core::ops::Range;
 use std::hint::black_box;
 use std::time::Instant;
 
+use strided_basic::execution::SendPtr;
 use strided_basic::{Exec, Pool};
 use strided_nn::activation;
 use strided_nn::{ActivationError, NormError};
@@ -28,6 +31,7 @@ const LENGTHS: [usize; 15] = [
 ];
 const THREADS: [usize; 2] = [1, 4];
 const SI_ROWS: [usize; 2] = [128, 1024];
+const INPUT: usize = 10;
 const HIDDEN: usize = 64;
 const FINAL_WIDTHS: [usize; 2] = [512, 1280];
 
@@ -109,22 +113,76 @@ impl CallerFloat for f64 {
 }
 
 /// Caller-owned column-major matrix product stand-in for the model's GEMM. Both arms run
-/// this identical code, so only the activation arm changes.
-// contraction-kernel-ok: benchmark caller stand-in for the caller's GEMM; not a library kernel.
-fn matmul<T: CallerFloat>(rows: usize, inner: usize, cols: usize, a: &[T], b: &[T], out: &mut [T]) {
-    for v in out.iter_mut() {
-        *v = T::ZERO;
+/// this identical code, so only the activation arm changes. It uses the same runtime SIMD
+/// dispatch and caller `Exec` parallelism as the rest of the benchmark.
+struct MatmulCols<'a, T> {
+    rows: usize,
+    inner: usize,
+    a: &'a [T],
+    b: &'a [T],
+    out: SendPtr<T>,
+    cols: Range<usize>,
+}
+
+impl<T: CallerFloat> pulp::WithSimd for MatmulCols<'_, T> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) {
+        matmul_cols(self.rows, self.inner, self.a, self.b, self.out, self.cols);
     }
-    for j in 0..cols {
-        let out_col = &mut out[j * rows..(j + 1) * rows];
+}
+
+#[inline(always)]
+fn matmul_cols<T: CallerFloat>(
+    rows: usize,
+    inner: usize,
+    a: &[T],
+    b: &[T],
+    out: SendPtr<T>,
+    cols: Range<usize>,
+) {
+    for j in cols {
+        // SAFETY: `out` holds `rows * cols` elements and `j < cols`; `for_ranges` gives
+        // distinct tasks disjoint column ranges.
+        let out_col = unsafe { core::slice::from_raw_parts_mut(out.as_ptr().add(j * rows), rows) };
+        for v in out_col.iter_mut() {
+            *v = T::ZERO;
+        }
         for k in 0..inner {
             let alpha = b[k + inner * j];
             let a_col = &a[k * rows..(k + 1) * rows];
-            for r in 0..rows {
-                out_col[r] = out_col[r].add(alpha.mul(a_col[r]));
+            for (o, &x) in out_col.iter_mut().zip(a_col) {
+                *o = o.add(alpha.mul(x));
             }
         }
     }
+}
+
+// contraction-kernel-ok: benchmark caller stand-in for the caller's GEMM; not a library kernel.
+fn matmul<T: CallerFloat>(
+    rows: usize,
+    inner: usize,
+    cols: usize,
+    a: &[T],
+    b: &[T],
+    out: &mut [T],
+    exec: Exec<'_>,
+) {
+    assert_eq!(a.len(), rows * inner);
+    assert_eq!(b.len(), inner * cols);
+    assert_eq!(out.len(), rows * cols);
+    let out_ptr = SendPtr(out.as_mut_ptr());
+    exec.for_ranges(cols, NonZeroUsize::MIN, |range| {
+        pulp::Arch::new().dispatch(MatmulCols::<T> {
+            rows,
+            inner,
+            a,
+            b,
+            out: out_ptr,
+            cols: range,
+        });
+    });
 }
 
 /// Pack `h` and `h'` as `[2 * rows, in]` column-major for one coupled product.
@@ -211,52 +269,73 @@ macro_rules! complete_grid {
             let mut exec = exec_for(&pool, threads);
             for &rows in &SI_ROWS {
                 let hidden_n = rows * HIDDEN;
-                let h64 = fill(hidden_n, 301 + rows as u64, 1.5);
-                let dh64 = fill(hidden_n, 302 + rows as u64, 0.5);
-                let a64 = fill(HIDDEN * HIDDEN, 303 + rows as u64, 0.25);
+                let h64 = fill(rows * INPUT, 301 + rows as u64, 1.5);
+                let dh64 = fill(rows * INPUT, 302 + rows as u64, 0.5);
+                let w0_64 = fill(INPUT * HIDDEN, 303 + rows as u64, 0.35);
+                let w1_64 = fill(HIDDEN * HIDDEN, 304 + rows as u64, 0.30);
+                let w2_64 = fill(HIDDEN * HIDDEN, 305 + rows as u64, 0.25);
                 let h: Vec<$t> = h64.iter().map(|&v| v as $t).collect();
                 let dh: Vec<$t> = dh64.iter().map(|&v| v as $t).collect();
-                let a: Vec<$t> = a64.iter().map(|&v| v as $t).collect();
+                let w0: Vec<$t> = w0_64.iter().map(|&v| v as $t).collect();
+                let w1: Vec<$t> = w1_64.iter().map(|&v| v as $t).collect();
+                let w2: Vec<$t> = w2_64.iter().map(|&v| v as $t).collect();
                 let scale = 1.25 as $t;
 
                 let mut u = vec![0.0 as $t; hidden_n];
                 let mut du = vec![0.0 as $t; hidden_n];
-                let mut y0 = vec![0.0 as $t; hidden_n];
-                let mut dy0 = vec![0.0 as $t; hidden_n];
+                let mut ya = vec![0.0 as $t; hidden_n];
+                let mut dya = vec![0.0 as $t; hidden_n];
+                let mut yb = vec![0.0 as $t; hidden_n];
+                let mut dyb = vec![0.0 as $t; hidden_n];
+                let mut yc = vec![0.0 as $t; hidden_n];
+                let mut dyc = vec![0.0 as $t; hidden_n];
+                let mut yd = vec![0.0 as $t; hidden_n];
+                let mut dyd = vec![0.0 as $t; hidden_n];
                 let mut deriv = vec![0.0 as $t; hidden_n];
-                let mut y1 = vec![0.0 as $t; hidden_n];
-                let mut dy1 = vec![0.0 as $t; hidden_n];
                 let mut sc0 = vec![0.0 as $t; activation::scratch_len(hidden_n, threads)];
                 let mut sc1 = vec![0.0 as $t; activation::scratch_len(hidden_n, threads)];
                 let mut packed = vec![0.0 as $t; 2 * hidden_n];
                 let mut upacked = vec![0.0 as $t; 2 * hidden_n];
+
+                // Populate the activation inputs before timing ACT.
+                pack(rows, INPUT, &h, &dh, &mut packed);
+                matmul(
+                    2 * rows,
+                    INPUT,
+                    HIDDEN,
+                    &packed[..2 * rows * INPUT],
+                    &w0,
+                    &mut upacked,
+                    exec.reborrow(),
+                );
+                unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
 
                 let act_base_ns = time(|| {
                     $base(
                         black_box(&u),
                         black_box(&du),
                         scale,
-                        &mut y0,
-                        &mut dy0,
+                        &mut ya,
+                        &mut dya,
                         &mut deriv,
                         &mut sc0,
                         exec.reborrow(),
                     )
                     .unwrap();
-                    black_box((&y0, &dy0));
+                    black_box((&ya, &dya));
                 });
                 let act_cand_ns = time(|| {
                     $cand(
                         black_box(&u),
                         black_box(&du),
                         scale,
-                        &mut y1,
-                        &mut dy1,
+                        &mut yc,
+                        &mut dyc,
                         &mut sc1,
                         exec.reborrow(),
                     )
                     .unwrap();
-                    black_box((&y1, &dy1));
+                    black_box((&yc, &dyc));
                 });
                 println!(
                     "ACT {:<3} n={:<6} T={threads} base {:>9.0} ns cand {:>9.0} ns ratio {:.3}",
@@ -268,48 +347,240 @@ macro_rules! complete_grid {
                 );
 
                 for &final_width in &FINAL_WIDTHS {
-                    let b64 = fill(HIDDEN * final_width, 304 + final_width as u64, 0.20);
-                    let b: Vec<$t> = b64.iter().map(|&v| v as $t).collect();
+                    let wf64 = fill(HIDDEN * final_width, 306 + final_width as u64, 0.20);
+                    let wf: Vec<$t> = wf64.iter().map(|&v| v as $t).collect();
                     let mut out = vec![0.0 as $t; rows * final_width];
                     let mut dout = vec![0.0 as $t; rows * final_width];
+
                     let stage_base_ns = time(|| {
-                        pack(rows, HIDDEN, &h, &dh, &mut packed);
-                        matmul(2 * rows, HIDDEN, HIDDEN, &packed, &a, &mut upacked);
+                        pack(rows, INPUT, &h, &dh, &mut packed);
+                        matmul(
+                            2 * rows,
+                            INPUT,
+                            HIDDEN,
+                            &packed[..2 * rows * INPUT],
+                            &w0,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
                         unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
                         $base(
                             &u,
                             &du,
                             scale,
-                            &mut y0,
-                            &mut dy0,
+                            &mut ya,
+                            &mut dya,
                             &mut deriv,
                             &mut sc0,
                             exec.reborrow(),
                         )
                         .unwrap();
-                        matmul(rows, HIDDEN, final_width, &y0, &b, &mut out);
-                        matmul(rows, HIDDEN, final_width, &dy0, &b, &mut dout);
+
+                        pack(rows, HIDDEN, &ya, &dya, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w1,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        $base(
+                            &u,
+                            &du,
+                            scale,
+                            &mut yb,
+                            &mut dyb,
+                            &mut deriv,
+                            &mut sc0,
+                            exec.reborrow(),
+                        )
+                        .unwrap();
+
+                        pack(rows, HIDDEN, &yb, &dyb, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w2,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        $base(
+                            &u,
+                            &du,
+                            scale,
+                            &mut ya,
+                            &mut dya,
+                            &mut deriv,
+                            &mut sc0,
+                            exec.reborrow(),
+                        )
+                        .unwrap();
+
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &ya,
+                            &wf,
+                            &mut out,
+                            exec.reborrow(),
+                        );
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &dya,
+                            &wf,
+                            &mut dout,
+                            exec.reborrow(),
+                        );
                         black_box((&out, &dout));
                     });
                     let stage_cand_ns = time(|| {
-                        pack(rows, HIDDEN, &h, &dh, &mut packed);
-                        matmul(2 * rows, HIDDEN, HIDDEN, &packed, &a, &mut upacked);
+                        pack(rows, INPUT, &h, &dh, &mut packed);
+                        matmul(
+                            2 * rows,
+                            INPUT,
+                            HIDDEN,
+                            &packed[..2 * rows * INPUT],
+                            &w0,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
                         unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
-                        $cand(&u, &du, scale, &mut y1, &mut dy1, &mut sc1, exec.reborrow())
+                        $cand(&u, &du, scale, &mut yc, &mut dyc, &mut sc1, exec.reborrow())
                             .unwrap();
-                        matmul(rows, HIDDEN, final_width, &y1, &b, &mut out);
-                        matmul(rows, HIDDEN, final_width, &dy1, &b, &mut dout);
+
+                        pack(rows, HIDDEN, &yc, &dyc, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w1,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        $cand(&u, &du, scale, &mut yd, &mut dyd, &mut sc1, exec.reborrow())
+                            .unwrap();
+
+                        pack(rows, HIDDEN, &yd, &dyd, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w2,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        $cand(&u, &du, scale, &mut yc, &mut dyc, &mut sc1, exec.reborrow())
+                            .unwrap();
+
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &yc,
+                            &wf,
+                            &mut out,
+                            exec.reborrow(),
+                        );
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &dyc,
+                            &wf,
+                            &mut dout,
+                            exec.reborrow(),
+                        );
                         black_box((&out, &dout));
                     });
+
+                    let matrix_ns = time(|| {
+                        pack(rows, INPUT, &h, &dh, &mut packed);
+                        matmul(
+                            2 * rows,
+                            INPUT,
+                            HIDDEN,
+                            &packed[..2 * rows * INPUT],
+                            &w0,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        pack(rows, HIDDEN, &u, &du, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w1,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        pack(rows, HIDDEN, &u, &du, &mut packed);
+                        matmul(
+                            2 * rows,
+                            HIDDEN,
+                            HIDDEN,
+                            &packed,
+                            &w2,
+                            &mut upacked,
+                            exec.reborrow(),
+                        );
+                        unpack(rows, HIDDEN, &upacked, &mut u, &mut du);
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &u,
+                            &wf,
+                            &mut out,
+                            exec.reborrow(),
+                        );
+                        matmul(
+                            rows,
+                            HIDDEN,
+                            final_width,
+                            &du,
+                            &wf,
+                            &mut dout,
+                            exec.reborrow(),
+                        );
+                        black_box((&out, &dout));
+                    });
+                    let act_total_base = (stage_base_ns - matrix_ns).max(0.0);
+                    let act_total_cand = (stage_cand_ns - matrix_ns).max(0.0);
+                    println!(
+                        "MAT {:<3} rows={:<4} width={:<4} T={threads} matrix {:>11.0} ns",
+                        $name, rows, final_width, matrix_ns
+                    );
                     println!(
                         "STAGE {:<3} rows={:<4} width={:<4} T={threads} base {:>11.0} ns \
-                         cand {:>11.0} ns ratio {:.3}",
+                         cand {:>11.0} ns ratio {:.3} matrix {:>11.0} ns act_base {:>11.0} ns \
+                         act_cand {:>11.0} ns act_share_base {:.3} act_share_cand {:.3}",
                         $name,
                         rows,
                         final_width,
                         stage_base_ns,
                         stage_cand_ns,
-                        stage_cand_ns / stage_base_ns
+                        stage_cand_ns / stage_base_ns,
+                        matrix_ns,
+                        act_total_base,
+                        act_total_cand,
+                        act_total_base / stage_base_ns,
+                        act_total_cand / stage_cand_ns
                     );
                 }
             }

@@ -297,6 +297,8 @@ fn silu_tangent_special_values_and_signed_zero() {
         -1.0,
         1000.0,
         -1000.0,
+        -720.0,
+        -740.0,
     ];
     let du = [
         0.0,
@@ -306,6 +308,8 @@ fn silu_tangent_special_values_and_signed_zero() {
         f64::INFINITY,
         f64::NEG_INFINITY,
         f64::NAN,
+        0.0,
+        0.0,
         0.0,
         0.0,
     ];
@@ -367,8 +371,8 @@ fn silu_tangent_special_values_and_tails_f32() {
         -1.0,
         1000.0,
         -1000.0,
-        -720.0,
-        -740.0,
+        -88.0,
+        -103.0,
     ];
     let du = [
         0.0f32,

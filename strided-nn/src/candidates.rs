@@ -131,10 +131,24 @@ trait CandidateFloat:
     ) -> Result<(), ActivationError>;
     fn scale_row(alpha: Self, src: &[Self], dst: &mut [Self]);
     fn dot_row(x: &[Self], y: &[Self]) -> Self;
+    /// Fused row scale and reduction at one runtime SIMD level, keeping the fixed lane
+    /// reduction order of `strided_basic::conj_dot`. `bm` and `rho` cover the rows `r0..r1`.
+    #[allow(clippy::too_many_arguments)]
+    fn process_rows_simd<S: pulp::Simd, const K: usize>(
+        simd: S,
+        z: &[Self],
+        bar_z: &[Self],
+        inv: &[Self],
+        bm: &mut [Self],
+        rho: &mut [Self],
+        width: usize,
+        r0: usize,
+        r1: usize,
+    );
 }
 
 macro_rules! candidate_float {
-    ($t:ident, $silu:ident) => {
+    ($t:ident, $silu:ident, $simd_fn:ident) => {
         impl CandidateFloat for $t {
             const ZERO: Self = 0.0;
             const ONE: Self = 1.0;
@@ -161,12 +175,27 @@ macro_rules! candidate_float {
             fn dot_row(x: &[Self], y: &[Self]) -> Self {
                 strided_basic::conj_dot(x, y).expect("row lengths were validated")
             }
+
+            #[inline(always)]
+            fn process_rows_simd<S: pulp::Simd, const K: usize>(
+                simd: S,
+                z: &[Self],
+                bar_z: &[Self],
+                inv: &[Self],
+                bm: &mut [Self],
+                rho: &mut [Self],
+                width: usize,
+                r0: usize,
+                r1: usize,
+            ) {
+                $simd_fn::<S, K>(simd, z, bar_z, inv, bm, rho, width, r0, r1)
+            }
         }
     };
 }
 
-candidate_float!(f32, silu_forward_f32);
-candidate_float!(f64, silu_forward_f64);
+candidate_float!(f32, silu_forward_f32, process_rows_simd_f32);
+candidate_float!(f64, silu_forward_f64, process_rows_simd_f64);
 
 // ------------------------------------------------------------------------- G1
 
@@ -270,17 +299,46 @@ fn silu_tangent_baseline_impl<T: CandidateFloat>(
     dy: &mut [T],
     deriv: &mut [T],
     scratch: &mut [T],
-    exec: Exec<'_>,
+    mut exec: Exec<'_>,
 ) -> Result<(), ActivationError> {
     check_activation("y", u.len(), y.len())?;
     check_activation("dy", u.len(), dy.len())?;
     check_activation("du", u.len(), du.len())?;
     check_activation("deriv", u.len(), deriv.len())?;
-    T::silu_forward(u, y, Some(deriv), scratch, exec)?;
-    for (((o, g), &d), &dv) in y.iter_mut().zip(dy.iter_mut()).zip(deriv.iter()).zip(du) {
-        *o = *o * scale;
-        *g = d * (scale * dv);
+    T::silu_forward(u, y, Some(deriv), scratch, exec.reborrow())?;
+    if u.is_empty() {
+        return Ok(());
     }
+    let per = activation::scratch_len(u.len(), 1);
+    let chunks = u.len().div_ceil(per);
+    let y_ptr = SendPtr(y.as_mut_ptr());
+    let dy_ptr = SendPtr(dy.as_mut_ptr());
+    for_unit_ranges(
+        chunks,
+        u.len(),
+        KernelClass::Map,
+        exec,
+        usize::MAX,
+        |c0, c1| {
+            for c in c0..c1 {
+                let lo = c * per;
+                let n = per.min(u.len() - lo);
+                // SAFETY: `y` and `dy` have `u.len()` elements (checked), `lo + n <= u.len()`,
+                // and each chunk belongs to exactly one task.
+                let yc = unsafe { span_mut(y_ptr, lo, n) };
+                let dyc = unsafe { span_mut(dy_ptr, lo, n) };
+                for (((o, g), &d), &dv) in yc
+                    .iter_mut()
+                    .zip(dyc.iter_mut())
+                    .zip(&deriv[lo..lo + n])
+                    .zip(&du[lo..lo + n])
+                {
+                    *o = *o * scale;
+                    *g = d * (scale * dv);
+                }
+            }
+        },
+    );
     Ok(())
 }
 
@@ -335,14 +393,18 @@ fn row_scale_reduce_impl<T: CandidateFloat, const K: usize>(
         exec,
         usize::MAX,
         |r0, r1| {
+            // SAFETY: validation fixed `bar_m` to `rows * width` and `bar_rho` to `rows`;
+            // `for_unit_ranges` gives distinct tasks disjoint row ranges.
+            let bm = unsafe { span_mut(bm_ptr, r0 * width, (r1 - r0) * width) };
+            let rho = unsafe { span_mut(rho_ptr, r0, r1 - r0) };
             // One runtime SIMD dispatch per task, matching the existing strided-basic
             // primitives' target-feature context while keeping the exact lane order.
             pulp::Arch::new().dispatch(RowBatch::<T, K> {
                 z,
                 bar_z,
                 inv,
-                bm_ptr,
-                rho_ptr,
+                bm,
+                rho,
                 width,
                 r0,
                 r1,
@@ -356,8 +418,8 @@ struct RowBatch<'a, T, const K: usize> {
     z: &'a [T],
     bar_z: &'a [T],
     inv: &'a [T],
-    bm_ptr: SendPtr<T>,
-    rho_ptr: SendPtr<T>,
+    bm: &'a mut [T],
+    rho: &'a mut [T],
     width: usize,
     r0: usize,
     r1: usize,
@@ -367,68 +429,103 @@ impl<T: CandidateFloat, const K: usize> pulp::WithSimd for RowBatch<'_, T, K> {
     type Output = ();
 
     #[inline(always)]
-    fn with_simd<S: pulp::Simd>(self, _simd: S) {
-        process_rows::<T, K>(
-            self.z,
-            self.bar_z,
-            self.inv,
-            self.bm_ptr,
-            self.rho_ptr,
-            self.width,
-            self.r0,
-            self.r1,
+    fn with_simd<S: pulp::Simd>(self, simd: S) {
+        T::process_rows_simd::<S, K>(
+            simd, self.z, self.bar_z, self.inv, self.bm, self.rho, self.width, self.r0, self.r1,
         );
     }
 }
 
-#[inline(always)]
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::needless_range_loop)] // fixed K lanes index both the slice and the accumulator array
-fn process_rows<T: CandidateFloat, const K: usize>(
-    z: &[T],
-    bar_z: &[T],
-    inv: &[T],
-    bm_ptr: SendPtr<T>,
-    rho_ptr: SendPtr<T>,
-    width: usize,
-    r0: usize,
-    r1: usize,
-) {
-    for (r, &inv_r) in inv.iter().enumerate().take(r1).skip(r0) {
-        let span = r * width..(r + 1) * width;
-        // SAFETY: `bar_m` and `bar_rho` have `rows * width` / `rows` elements (checked)
-        // and `r < rows`; distinct rows belong to distinct tasks.
-        let bm = unsafe { span_mut(bm_ptr, r * width, width) };
-        let out = unsafe { span_mut(rho_ptr, r, 1) };
-        let zr = &z[span.clone()];
-        let bz = &bar_z[span];
-        let mut acc = [T::ZERO; K];
-        let full = width - width % K;
-        let mut off = 0;
-        while off < full {
-            for j in 0..K {
-                let i = off + j;
-                // Same operation order as `axpby(inv, bar_z, 0, bar_m)` then
-                // `conj_dot(bar_m, z)`; the K lanes and left-to-right combine match
-                // `strided_basic::conj_dot`'s fixed order.
-                let bm_v = inv_r * bz[i];
-                bm[i] = bm_v;
-                acc[j] = acc[j] + bm_v * zr[i];
+/// Fused row loop at one SIMD level. Every chunk of `K` elements is processed in lane
+/// groups of `S::F32_LANES` (2 groups on AVX2, 1 on AVX-512), preserving the fixed
+/// `acc[i % K]` reduction order of `strided_basic::conj_dot` and its left-to-right combine.
+macro_rules! simd_process_rows {
+    ($name:ident, $t:ty, $splat:ident, $mul:ident, $add:ident, $as_simd:ident, $as_mut:ident,
+     $max_groups:expr) => {
+        #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
+        fn $name<S: pulp::Simd, const K: usize>(
+            simd: S,
+            z: &[$t],
+            bar_z: &[$t],
+            inv: &[$t],
+            bm: &mut [$t],
+            rho: &mut [$t],
+            width: usize,
+            r0: usize,
+            r1: usize,
+        ) {
+            for (off, &inv_r) in inv[r0..r1].iter().enumerate() {
+                let r = r0 + off;
+                let span = r * width..(r + 1) * width;
+                let row = off * width..(off + 1) * width;
+                let bm = &mut bm[row];
+                let zr = &z[span.clone()];
+                let bz = &bar_z[span];
+                let inv_v = simd.$splat(inv_r);
+                let mut acc = [simd.$splat(0.0 as $t); $max_groups];
+                let (bz_chunks, bz_tail) = bz.as_chunks::<K>();
+                let (z_chunks, z_tail) = zr.as_chunks::<K>();
+                let (bm_chunks, bm_tail) = bm.as_chunks_mut::<K>();
+                for ((bc, zc), mc) in bz_chunks.iter().zip(z_chunks).zip(bm_chunks.iter_mut()) {
+                    let (bcs, _) = S::$as_simd(bc);
+                    let (zcs, _) = S::$as_simd(zc);
+                    let (mcs, _) = S::$as_mut(mc);
+                    for (((a, &bv), &zv), mv) in
+                        acc.iter_mut().zip(bcs).zip(zcs).zip(mcs.iter_mut())
+                    {
+                        let bm_v = simd.$mul(inv_v, bv);
+                        *mv = bm_v;
+                        *a = simd.$add(*a, simd.$mul(bm_v, zv));
+                    }
+                }
+                let mut lanes = [0.0 as $t; K];
+                {
+                    let (lanes_v, _) = S::$as_mut(&mut lanes);
+                    for (dst, &src) in lanes_v.iter_mut().zip(acc.iter()) {
+                        *dst = src;
+                    }
+                }
+                for (j, ((&bv, &zv), mv)) in bz_tail
+                    .iter()
+                    .zip(z_tail)
+                    .zip(bm_tail.iter_mut())
+                    .enumerate()
+                {
+                    let bm_v = inv_r * bv;
+                    *mv = bm_v;
+                    lanes[j] += bm_v * zv;
+                }
+                let mut sum = lanes[0];
+                for &value in &lanes[1..] {
+                    sum += value;
+                }
+                rho[off] = -sum;
             }
-            off += K;
         }
-        for (j, i) in (full..width).enumerate() {
-            let bm_v = inv_r * bz[i];
-            bm[i] = bm_v;
-            acc[j] = acc[j] + bm_v * zr[i];
-        }
-        let mut sum = acc[0];
-        for &value in &acc[1..] {
-            sum = sum + value;
-        }
-        out[0] = -sum;
-    }
+    };
 }
+
+simd_process_rows!(
+    process_rows_simd_f32,
+    f32,
+    splat_f32s,
+    mul_f32s,
+    add_f32s,
+    as_simd_f32s,
+    as_mut_simd_f32s,
+    16
+);
+simd_process_rows!(
+    process_rows_simd_f64,
+    f64,
+    splat_f64s,
+    mul_f64s,
+    add_f64s,
+    as_simd_f64s,
+    as_mut_simd_f64s,
+    8
+);
 
 #[allow(clippy::too_many_arguments)]
 fn row_scale_reduce_baseline_impl<T: CandidateFloat>(
