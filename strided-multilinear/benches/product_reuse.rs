@@ -31,16 +31,14 @@
 mod product_reuse;
 
 use std::alloc::{GlobalAlloc, Layout as AllocLayout, System};
-use std::cell::Cell;
 use std::hint::black_box;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use strided_basic::{Exec, Pool};
 use strided_multilinear::lane_width;
 
-use product_reuse::control::{
-    convert_major_to_interleaved, get_or_compile_control, ControlCache,
-};
+use product_reuse::control::{convert_major_to_interleaved, get_or_compile_control, ControlCache};
 use product_reuse::fixtures::{
     minimal_collision_problem, mp0b3_problem, no_reuse_problem, non_mace_poly_problem, Graph,
     Problem,
@@ -51,18 +49,26 @@ use product_reuse::oracle::{
 use product_reuse::ordered::{OrderedCache, OrderedConfig, OrderedDispatch, ReuseMode};
 use product_reuse::reassoc::{ReassocCache, ReassocConfig, ReassocDispatch, ReassocStrategy};
 
-// ---- Thread-local zero-overhead-on-steady-state allocation counter ----------
+// ---- Process-wide allocation counter across all participating threads -------
 
-thread_local! {
-    static THREAD_ALLOCS: Cell<usize> = const { Cell::new(0) };
-}
+static COUNTING_ACTIVE: AtomicBool = AtomicBool::new(false);
+static GLOBAL_ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
 struct CountingAllocator;
 
 unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: AllocLayout) -> *mut u8 {
-        let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
+        if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+            GLOBAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn alloc_zeroed(&self, layout: AllocLayout) -> *mut u8 {
+        if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+            GLOBAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: AllocLayout) {
@@ -70,7 +76,9 @@ unsafe impl GlobalAlloc for CountingAllocator {
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: AllocLayout, new_size: usize) -> *mut u8 {
-        let _ = THREAD_ALLOCS.try_with(|c| c.set(c.get() + 1));
+        if COUNTING_ACTIVE.load(Ordering::Relaxed) {
+            GLOBAL_ALLOCS.fetch_add(1, Ordering::Relaxed);
+        }
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }
@@ -78,11 +86,15 @@ unsafe impl GlobalAlloc for CountingAllocator {
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
-fn count_allocs<R>(f: impl FnOnce() -> R) -> (R, usize) {
-    let before = THREAD_ALLOCS.with(Cell::get);
+/// Counts heap allocations across all threads in the process during `f`.
+/// Inactive during timed loops so steady-state timing incurs no atomic RMWs.
+fn count_allocs_all_threads<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    GLOBAL_ALLOCS.store(0, Ordering::SeqCst);
+    COUNTING_ACTIVE.store(true, Ordering::SeqCst);
     let out = f();
-    let after = THREAD_ALLOCS.with(Cell::get);
-    (out, after - before)
+    COUNTING_ACTIVE.store(false, Ordering::SeqCst);
+    let count = GLOBAL_ALLOCS.load(Ordering::SeqCst);
+    (out, count)
 }
 
 // ---- Paired timing and bootstrap CI (seed 234, 10,000 resamples) ------------
@@ -99,13 +111,16 @@ struct TimingStats {
     q3_us: f64,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct PairedResult {
     ctrl: TimingStats,
     cand: TimingStats,
     ratio_median: f64,
     ratio_ci_lo: f64,
     ratio_ci_hi: f64,
+    ctrl_samples_us: Vec<f64>,
+    cand_samples_us: Vec<f64>,
+    ratios: Vec<f64>,
 }
 
 fn summarize(samples: &[f64]) -> TimingStats {
@@ -191,10 +206,13 @@ fn measure_paired(
         ratio_median,
         ratio_ci_lo,
         ratio_ci_hi,
+        ctrl_samples_us: ctrl_us,
+        cand_samples_us: cand_us,
+        ratios,
     }
 }
 
-fn measure_single(mut call: impl FnMut(), samples: usize) -> TimingStats {
+fn measure_single(mut call: impl FnMut(), samples: usize) -> (TimingStats, Vec<f64>) {
     call();
     let mut times = Vec::with_capacity(samples);
     for _ in 0..samples {
@@ -206,15 +224,83 @@ fn measure_single(mut call: impl FnMut(), samples: usize) -> TimingStats {
         }
         times.push(start.elapsed().as_secs_f64() * 1e6 / f64::from(iters));
     }
-    summarize(&times)
+    let stats = summarize(&times);
+    (stats, times)
 }
 
-fn exec_for<'a>(pool: &'a Pool, workers: usize) -> Exec<'a> {
+fn exec_for<'a>(pool: Option<&'a Pool>, workers: usize) -> Exec<'a> {
     if workers <= 1 {
         Exec::serial()
     } else {
-        Exec::new(pool, workers).expect("pool token")
+        Exec::new(pool.expect("pool required for workers > 1"), workers).expect("pool token")
     }
+}
+
+fn format_samples(xs: &[f64], decimals: usize) -> String {
+    let parts: Vec<String> = xs.iter().map(|v| format!("{v:.decimals$}")).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+fn print_host_state(tag: &str) {
+    let cpus_allowed = std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("Cpus_allowed_list:"))
+                .map(|l| l.trim().to_string())
+        })
+        .unwrap_or_else(|| "Cpus_allowed_list: unavailable".to_string());
+    let smt = std::fs::read_to_string("/sys/devices/system/cpu/smt/active")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "n/a".to_string());
+    let gov = std::fs::read_to_string("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "n/a".to_string());
+    let no_turbo = std::fs::read_to_string("/sys/devices/system/cpu/intel_pstate/no_turbo")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "n/a".to_string());
+    let loadavg = std::fs::read_to_string("/proc/loadavg")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "n/a".to_string());
+    println!(
+        "host_state[{tag}]: {cpus_allowed} | smt_active={smt} | governor={gov} | intel_no_turbo={no_turbo} | loadavg=\"{loadavg}\""
+    );
+}
+
+fn measure_reference_cell<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
+    prob: &Problem<T>,
+    workers: usize,
+    pool: Option<&Pool>,
+    samples: usize,
+) -> (TimingStats, Vec<f64>) {
+    let map_ids = prob.map_ids();
+    let e = prob.graph.num_edges();
+    let mut ctrl_cache = ControlCache::<T>::new();
+    let mut out_ctrl = vec![vec![T::zero(); prob.outputs[0].data.len()]];
+    prob.with_call(
+        &mut out_ctrl,
+        |spec, in_l, out_l, in_v, out_v_ctrl, topos| {
+            let ctrl = get_or_compile_control(&mut ctrl_cache, spec, in_l, out_l, &map_ids)
+                .expect("ref ctrl")
+                .clone();
+            let mut s_ctrl = vec![T::zero(); ctrl.scratch_len(workers, e)];
+            let mut exec = exec_for(pool, workers);
+            measure_single(
+                || {
+                    ctrl.execute_into(
+                        out_v_ctrl,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut s_ctrl,
+                        black_box(exec.reborrow()),
+                    )
+                    .expect("ref ctrl exec");
+                },
+                samples,
+            )
+        },
+    )
 }
 
 // ---- Candidate preselection on tuning matrix --------------------------------
@@ -565,7 +651,7 @@ fn preselect_candidates<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
 fn run_held_out_case<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
     prob: &Problem<T>,
     workers: usize,
-    pool: &Pool,
+    pool: Option<&Pool>,
     ord_cfg: OrderedConfig,
     rea_cfg: ReassocConfig,
     samples: usize,
@@ -596,161 +682,204 @@ fn run_held_out_case<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
         rea_meta,
         ref64,
         abs_sum,
-    ) = prob.with_call(&mut out_ctrl, |spec, in_l, out_l, in_v, out_v_ctrl, topos| {
-        // Compile once, then verify cache hit on second lookup.
-        let ctrl = get_or_compile_control(&mut ctrl_cache, spec, in_l, out_l, &map_ids)
-            .expect("ctrl")
-            .clone();
-        let _ = get_or_compile_control(&mut ctrl_cache, spec, in_l, out_l, &map_ids).expect("hit");
+    ) = prob.with_call(
+        &mut out_ctrl,
+        |spec, in_l, out_l, in_v, out_v_ctrl, topos| {
+            // Compile once, then verify cache hit on second lookup.
+            let ctrl = get_or_compile_control(&mut ctrl_cache, spec, in_l, out_l, &map_ids)
+                .expect("ctrl")
+                .clone();
+            let _ =
+                get_or_compile_control(&mut ctrl_cache, spec, in_l, out_l, &map_ids).expect("hit");
 
-        let ord = ord_cache
-            .get_or_compile(spec, in_l, out_l, &map_ids)
-            .expect("ord")
-            .clone();
-        let _ = ord_cache
-            .get_or_compile(spec, in_l, out_l, &map_ids)
-            .expect("hit");
+            let ord = ord_cache
+                .get_or_compile(spec, in_l, out_l, &map_ids)
+                .expect("ord")
+                .clone();
+            let _ = ord_cache
+                .get_or_compile(spec, in_l, out_l, &map_ids)
+                .expect("hit");
 
-        let rea = rea_cache
-            .get_or_compile(spec, in_l, out_l, &map_ids)
-            .expect("rea")
-            .clone();
-        let _ = rea_cache
-            .get_or_compile(spec, in_l, out_l, &map_ids)
-            .expect("hit");
+            let rea = rea_cache
+                .get_or_compile(spec, in_l, out_l, &map_ids)
+                .expect("rea")
+                .clone();
+            let _ = rea_cache
+                .get_or_compile(spec, in_l, out_l, &map_ids)
+                .expect("hit");
 
-        let mut s_ctrl = vec![T::zero(); ctrl.scratch_len(workers, e)];
-        let mut s_ord = vec![T::zero(); ord.scratch_len(workers, e)];
-        let mut s_rea = vec![T::zero(); rea.scratch_len(workers, e)];
+            let mut s_ctrl = vec![T::zero(); ctrl.scratch_len(workers, e)];
+            let mut s_ord = vec![T::zero(); ord.scratch_len(workers, e)];
+            let mut s_rea = vec![T::zero(); rea.scratch_len(workers, e)];
 
-        let mut out_v_ord = [strided_basic::RawStridedMut::new(
-            &mut out_ord[0],
-            &prob.outputs[0].dims,
-            &prob.outputs[0].strides,
-            0,
-        )
-        .expect("ord out")];
-        let mut out_v_rea = [strided_basic::RawStridedMut::new(
-            &mut out_rea[0],
-            &prob.outputs[0].dims,
-            &prob.outputs[0].strides,
-            0,
-        )
-        .expect("rea out")];
+            let mut out_v_ord = [strided_basic::RawStridedMut::new(
+                &mut out_ord[0],
+                &prob.outputs[0].dims,
+                &prob.outputs[0].strides,
+                0,
+            )
+            .expect("ord out")];
+            let mut out_v_rea = [strided_basic::RawStridedMut::new(
+                &mut out_rea[0],
+                &prob.outputs[0].dims,
+                &prob.outputs[0].strides,
+                0,
+            )
+            .expect("rea out")];
 
-        // Count allocations on serial steady-state replay (must be 0 for all 3).
-        let (_, alloc_ctrl) = count_allocs(|| {
-            ctrl.execute_into(out_v_ctrl, in_v, spec.indexes, topos, &mut s_ctrl, Exec::serial())
+            // Reuse one root Exec token across warmup, allocation check, and timing
+            // so dev-dependency `threadteam/ledger` root registration does not run
+            // inside the steady-state replay window.
+            let mut exec_ctrl = exec_for(pool, workers);
+            let mut exec_ord = exec_for(pool, workers);
+            let mut exec_rea = exec_for(pool, workers);
+
+            // Warm up with the exact timed worker configuration, then count heap
+            // allocations across all threads in the process on steady-state replay.
+            ctrl.execute_into(
+                out_v_ctrl,
+                in_v,
+                spec.indexes,
+                topos,
+                &mut s_ctrl,
+                exec_ctrl.reborrow(),
+            )
+            .expect("ctrl warmup");
+            let (_, alloc_ctrl) = count_allocs_all_threads(|| {
+                ctrl.execute_into(
+                    out_v_ctrl,
+                    in_v,
+                    spec.indexes,
+                    topos,
+                    &mut s_ctrl,
+                    exec_ctrl.reborrow(),
+                )
                 .expect("ctrl");
-        });
-        let (_, alloc_ord) = count_allocs(|| {
+            });
             ord.execute_into(
                 &mut out_v_ord,
                 in_v,
                 spec.indexes,
                 topos,
                 &mut s_ord,
-                Exec::serial(),
+                exec_ord.reborrow(),
             )
-            .expect("ord");
-        });
-        let (_, alloc_rea) = count_allocs(|| {
-            rea.execute_into(
-                &mut out_v_rea,
-                in_v,
-                spec.indexes,
-                topos,
-                &mut s_rea,
-                Exec::serial(),
-            )
-            .expect("rea");
-        });
-
-        // Paired measurements at requested worker count.
-        let paired_ord = measure_paired(
-            || {
-                let mut exec = exec_for(pool, workers);
-                ctrl.execute_into(
-                    out_v_ctrl,
-                    in_v,
-                    spec.indexes,
-                    topos,
-                    &mut s_ctrl,
-                    black_box(exec.reborrow()),
-                )
-                .expect("ctrl");
-            },
-            || {
-                let mut exec = exec_for(pool, workers);
+            .expect("ord warmup");
+            let (_, alloc_ord) = count_allocs_all_threads(|| {
                 ord.execute_into(
                     &mut out_v_ord,
                     in_v,
                     spec.indexes,
                     topos,
                     &mut s_ord,
-                    black_box(exec.reborrow()),
+                    exec_ord.reborrow(),
                 )
                 .expect("ord");
-            },
-            samples,
-        );
-
-        let paired_rea = measure_paired(
-            || {
-                let mut exec = exec_for(pool, workers);
-                ctrl.execute_into(
-                    out_v_ctrl,
-                    in_v,
-                    spec.indexes,
-                    topos,
-                    &mut s_ctrl,
-                    black_box(exec.reborrow()),
-                )
-                .expect("ctrl");
-            },
-            || {
-                let mut exec = exec_for(pool, workers);
+            });
+            rea.execute_into(
+                &mut out_v_rea,
+                in_v,
+                spec.indexes,
+                topos,
+                &mut s_rea,
+                exec_rea.reborrow(),
+            )
+            .expect("rea warmup");
+            let (_, alloc_rea) = count_allocs_all_threads(|| {
                 rea.execute_into(
                     &mut out_v_rea,
                     in_v,
                     spec.indexes,
                     topos,
                     &mut s_rea,
-                    black_box(exec.reborrow()),
+                    exec_rea.reborrow(),
                 )
                 .expect("rea");
-            },
-            samples,
-        );
+            });
 
-        let (ref64, abs_sum) = eval_f64_reference(spec, in_v, prob.outputs[0].dims, topos, None);
-        (
-            paired_ord,
-            paired_rea,
-            alloc_ctrl,
-            alloc_ord,
-            alloc_rea,
-            (ctrl.plan_bytes, ctrl.scratch_bytes_per_worker(e)),
+            // Paired measurements at requested worker count.
+            let paired_ord = measure_paired(
+                || {
+                    ctrl.execute_into(
+                        out_v_ctrl,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut s_ctrl,
+                        black_box(exec_ctrl.reborrow()),
+                    )
+                    .expect("ctrl");
+                },
+                || {
+                    ord.execute_into(
+                        &mut out_v_ord,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut s_ord,
+                        black_box(exec_ord.reborrow()),
+                    )
+                    .expect("ord");
+                },
+                samples,
+            );
+
+            let paired_rea = measure_paired(
+                || {
+                    ctrl.execute_into(
+                        out_v_ctrl,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut s_ctrl,
+                        black_box(exec_ctrl.reborrow()),
+                    )
+                    .expect("ctrl");
+                },
+                || {
+                    rea.execute_into(
+                        &mut out_v_rea,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut s_rea,
+                        black_box(exec_rea.reborrow()),
+                    )
+                    .expect("rea");
+                },
+                samples,
+            );
+
+            let (ref64, abs_sum) =
+                eval_f64_reference(spec, in_v, prob.outputs[0].dims, topos, None);
             (
-                ord.plan_bytes,
-                ord.scratch_bytes_per_worker(e),
-                ord.num_shared_prefixes,
-                ord.num_prefix_reuses,
-            ),
-            (
-                rea.plan_bytes,
-                rea.scratch_bytes_per_worker(e),
-                rea.counts,
-                rea.uses_fast_path(),
-            ),
-            ref64,
-            abs_sum,
-        )
-    });
+                paired_ord,
+                paired_rea,
+                alloc_ctrl,
+                alloc_ord,
+                alloc_rea,
+                (ctrl.plan_bytes, ctrl.scratch_bytes_per_worker(e)),
+                (
+                    ord.plan_bytes,
+                    ord.scratch_bytes_per_worker(e),
+                    ord.num_shared_prefixes,
+                    ord.num_prefix_reuses,
+                ),
+                (
+                    rea.plan_bytes,
+                    rea.scratch_bytes_per_worker(e),
+                    rea.counts,
+                    rea.uses_fast_path(),
+                ),
+                ref64,
+                abs_sum,
+            )
+        },
+    );
 
     // Receiver layout conversion timed separately (outside replay).
     let mut interleaved = vec![T::zero(); out_ctrl[0].len()];
-    let conv_stats = measure_single(
+    let (conv_stats, _conv_samples) = measure_single(
         || {
             convert_major_to_interleaved(
                 black_box(&out_ctrl[0]),
@@ -830,18 +959,231 @@ fn run_held_out_case<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
         err_rea.rel_l2,
         err_rea.gate_passed,
     );
-}
-
-fn run_suite<T: ScalarElem + OrderedDispatch + ReassocDispatch>(pool: &Pool, samples: usize) {
-    let (ord_cfg, rea_cfg) = preselect_candidates::<T>(samples.min(8));
-
     println!(
-        "\n=== Stage 2: Held-out comparison ({}) ===",
-        T::NAME
+        "   raw_ord_ctrl_us(AB/BA): {}",
+        format_samples(&paired_ord.ctrl_samples_us, 1)
     );
     println!(
-        "{:<26} {:>9} {:>9} {:>20} | {:>9} {:>20} | {:>13} | allocs",
-        "case", "ctrl us", "ord us", "ord/ctrl [95% CI]", "rea us", "rea/ctrl [95% CI]", "recv conv"
+        "   raw_ord_cand_us(AB/BA): {}",
+        format_samples(&paired_ord.cand_samples_us, 1)
+    );
+    println!(
+        "   raw_ord_ratios:         {}",
+        format_samples(&paired_ord.ratios, 4)
+    );
+    println!(
+        "   raw_rea_ctrl_us(AB/BA): {}",
+        format_samples(&paired_rea.ctrl_samples_us, 1)
+    );
+    println!(
+        "   raw_rea_cand_us(AB/BA): {}",
+        format_samples(&paired_rea.cand_samples_us, 1)
+    );
+    println!(
+        "   raw_rea_ratios:         {}",
+        format_samples(&paired_rea.ratios, 4)
+    );
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StageSelect {
+    Stage1,
+    Stage2,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkerSelect {
+    One,
+    Four,
+    All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DtypeSelect {
+    F32,
+    F64,
+    All,
+}
+
+struct CliOpts {
+    samples: usize,
+    stage: StageSelect,
+    workers: WorkerSelect,
+    dtype: DtypeSelect,
+    ord_cfg_override: Option<OrderedConfig>,
+    rea_cfg_override: Option<ReassocConfig>,
+}
+
+fn parse_ord_cfg(s: &str) -> OrderedConfig {
+    let parts: Vec<&str> = s.split(':').collect();
+    let mode = match parts.first().copied() {
+        Some("imm") => ReuseMode::Immediate,
+        Some("bnd") => ReuseMode::BoundedScratch,
+        _ => panic!("invalid --ord-cfg {s:?}; expected <imm|bnd>:<e1|e2>[:o1|o2|o4]"),
+    };
+    let edge_tile = match parts.get(1).copied() {
+        Some("e1") => 1,
+        Some("e2") => 2,
+        _ => panic!("invalid edge_tile in --ord-cfg {s:?}"),
+    };
+    let out_tile = match parts.get(2).copied() {
+        None | Some("o1") => 1,
+        Some("o2") => 2,
+        Some("o4") => 4,
+        _ => panic!("invalid out_tile in --ord-cfg {s:?}"),
+    };
+    OrderedConfig {
+        edge_tile,
+        out_tile,
+        reuse_mode: mode,
+    }
+}
+
+fn parse_rea_cfg(s: &str) -> ReassocConfig {
+    let parts: Vec<&str> = s.split(':').collect();
+    let strategy = match parts.first().copied() {
+        Some("scalar") => ReassocStrategy::ScalarGroupOnly,
+        Some("bnd") => ReassocStrategy::BoundedScratchTile,
+        Some("reg") => ReassocStrategy::RegisterReuse,
+        _ => panic!("invalid --rea-cfg {s:?}; expected <scalar|bnd|reg>:<e1|e2>[:o1|o2|o4]"),
+    };
+    let edge_tile = match parts.get(1).copied() {
+        Some("e1") => 1,
+        Some("e2") => 2,
+        _ => panic!("invalid edge_tile in --rea-cfg {s:?}"),
+    };
+    let out_tile = match parts.get(2).copied() {
+        None | Some("o1") => 1,
+        Some("o2") => 2,
+        Some("o4") => 4,
+        _ => panic!("invalid out_tile in --rea-cfg {s:?}"),
+    };
+    ReassocConfig {
+        strategy,
+        edge_tile,
+        out_tile,
+        allow_no_reuse: false,
+    }
+}
+
+fn parse_cli() -> CliOpts {
+    let mut opts = CliOpts {
+        samples: PAIRED_SAMPLES,
+        stage: StageSelect::All,
+        workers: WorkerSelect::All,
+        dtype: DtypeSelect::All,
+        ord_cfg_override: None,
+        rea_cfg_override: None,
+    };
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--quick" => opts.samples = 6,
+            "--samples" => {
+                i += 1;
+                opts.samples = args[i].parse().expect("valid --samples");
+            }
+            "--stage" => {
+                i += 1;
+                opts.stage = match args[i].as_str() {
+                    "1" => StageSelect::Stage1,
+                    "2" => StageSelect::Stage2,
+                    "all" => StageSelect::All,
+                    other => panic!("invalid --stage {other:?}; expected 1|2|all"),
+                };
+            }
+            "--workers" => {
+                i += 1;
+                opts.workers = match args[i].as_str() {
+                    "1" => WorkerSelect::One,
+                    "4" => WorkerSelect::Four,
+                    "all" => WorkerSelect::All,
+                    other => panic!("invalid --workers {other:?}; expected 1|4|all"),
+                };
+            }
+            "--dtype" => {
+                i += 1;
+                opts.dtype = match args[i].as_str() {
+                    "f32" => DtypeSelect::F32,
+                    "f64" => DtypeSelect::F64,
+                    "all" => DtypeSelect::All,
+                    other => panic!("invalid --dtype {other:?}; expected f32|f64|all"),
+                };
+            }
+            "--ord-cfg" => {
+                i += 1;
+                opts.ord_cfg_override = Some(parse_ord_cfg(&args[i]));
+            }
+            "--rea-cfg" => {
+                i += 1;
+                opts.rea_cfg_override = Some(parse_rea_cfg(&args[i]));
+            }
+            "--bench" => {}
+            other => panic!("unknown arg {other:?}"),
+        }
+        i += 1;
+    }
+    opts
+}
+
+fn default_stage1_configs<T: ScalarElem>() -> (OrderedConfig, ReassocConfig) {
+    let ord = OrderedConfig {
+        edge_tile: if T::NAME == "f64" { 2 } else { 1 },
+        out_tile: 1,
+        reuse_mode: ReuseMode::BoundedScratch,
+    };
+    let rea = ReassocConfig {
+        strategy: ReassocStrategy::BoundedScratchTile,
+        edge_tile: 2,
+        out_tile: 1,
+        allow_no_reuse: false,
+    };
+    (ord, rea)
+}
+
+fn run_suite<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
+    pool: Option<&Pool>,
+    opts: &CliOpts,
+) {
+    let (ord_cfg, rea_cfg) = match opts.stage {
+        StageSelect::Stage1 => {
+            let _ = preselect_candidates::<T>(opts.samples.min(8));
+            return;
+        }
+        StageSelect::All => preselect_candidates::<T>(opts.samples.min(8)),
+        StageSelect::Stage2 => {
+            let (def_ord, def_rea) = default_stage1_configs::<T>();
+            (
+                opts.ord_cfg_override.unwrap_or(def_ord),
+                opts.rea_cfg_override.unwrap_or(def_rea),
+            )
+        }
+    };
+
+    let worker_list: &[usize] = match opts.workers {
+        WorkerSelect::One => &[1],
+        WorkerSelect::Four => &[4],
+        WorkerSelect::All => &[1, 4],
+    };
+
+    println!(
+        "\n=== Stage 2: Held-out comparison ({}, ord={:?}, rea={:?}, workers={:?}) ===",
+        T::NAME,
+        ord_cfg,
+        rea_cfg,
+        worker_list,
+    );
+    println!(
+        "{:<26} {:>9} {:>9} {:>20} | {:>9} {:>20} | {:>13} | allocs(w)",
+        "case",
+        "ctrl us",
+        "ord us",
+        "ord/ctrl [95% CI]",
+        "rea us",
+        "rea/ctrl [95% CI]",
+        "recv conv"
     );
 
     // Held-out graphs (independent of tuning graph).
@@ -855,27 +1197,61 @@ fn run_suite<T: ScalarElem + OrderedDispatch + ReassocDispatch>(pool: &Pool, sam
     let p_no_reuse = no_reuse_problem::<T>(g_small, 128, 504);
     let p_collision = minimal_collision_problem::<T>(g_mixed, 129, 505, false, false);
 
-    for workers in [1usize, 4] {
-        run_held_out_case(&p_mp_small, workers, pool, ord_cfg, rea_cfg, samples);
-        run_held_out_case(&p_mp_large, workers, pool, ord_cfg, rea_cfg, samples);
-        run_held_out_case(&p_non_mace, workers, pool, ord_cfg, rea_cfg, samples);
+    let ref_workers = worker_list[0];
+    let (ref_pre_stats, ref_pre_samples) =
+        measure_reference_cell(&p_mp_small, ref_workers, pool, opts.samples);
+    println!(
+        "ref_preflight ({}/w{} mp0b3-Si128 ctrl): median={:.1}us Q1={:.1} Q3={:.1} samples={}",
+        T::NAME,
+        ref_workers,
+        ref_pre_stats.median_us,
+        ref_pre_stats.q1_us,
+        ref_pre_stats.q3_us,
+        format_samples(&ref_pre_samples, 1),
+    );
+
+    for &workers in worker_list {
+        run_held_out_case(&p_mp_small, workers, pool, ord_cfg, rea_cfg, opts.samples);
+        run_held_out_case(&p_mp_large, workers, pool, ord_cfg, rea_cfg, opts.samples);
+        run_held_out_case(&p_non_mace, workers, pool, ord_cfg, rea_cfg, opts.samples);
+        if workers == 1 {
+            run_held_out_case(&p_no_reuse, 1, pool, ord_cfg, rea_cfg, opts.samples);
+            run_held_out_case(&p_collision, 1, pool, ord_cfg, rea_cfg, opts.samples);
+        }
     }
-    run_held_out_case(&p_no_reuse, 1, pool, ord_cfg, rea_cfg, samples);
-    run_held_out_case(&p_collision, 1, pool, ord_cfg, rea_cfg, samples);
+
+    let (ref_post_stats, ref_post_samples) =
+        measure_reference_cell(&p_mp_small, ref_workers, pool, opts.samples);
+    let drift_pct =
+        (ref_post_stats.median_us - ref_pre_stats.median_us) / ref_pre_stats.median_us * 100.0;
+    println!(
+        "ref_postflight ({}/w{} mp0b3-Si128 ctrl): median={:.1}us Q1={:.1} Q3={:.1} drift={:+.2}% (gate<=10%: {}) samples={}",
+        T::NAME,
+        ref_workers,
+        ref_post_stats.median_us,
+        ref_post_stats.q1_us,
+        ref_post_stats.q3_us,
+        drift_pct,
+        drift_pct.abs() <= 10.0,
+        format_samples(&ref_post_samples, 1),
+    );
 }
 
 fn main() {
-    let quick = std::env::args().any(|a| a == "--quick");
-    let samples = if quick { 6 } else { PAIRED_SAMPLES };
+    let opts = parse_cli();
 
     println!(
-        "strided-multilinear #667 product-reuse comparator | lane_width: f32={} f64={} | paired_samples={} | bootstrap={} (seed={})",
+        "strided-multilinear #667 product-reuse comparator | lane_width: f32={} f64={} | paired_samples={} | bootstrap={} (seed={}) | stage={:?} | workers={:?} | dtype={:?}",
         lane_width::<f32>(),
         lane_width::<f64>(),
-        samples,
+        opts.samples,
         BOOTSTRAP_RESAMPLES,
         BOOTSTRAP_SEED,
+        opts.stage,
+        opts.workers,
+        opts.dtype,
     );
+    print_host_state("start");
 
     if let Ok(data_dir) = std::env::var("DATA") {
         let json_path = std::path::Path::new(&data_dir).join("models/mp0b.e3rs/mace_lite.json");
@@ -888,7 +1264,19 @@ fn main() {
         println!("DATA env not set: using pure-math SO(3) MP-0b3 structural fixture (86/76/22).");
     }
 
-    let pool = Pool::builder().threads(4).build().expect("4-thread pool");
-    run_suite::<f32>(&pool, samples);
-    run_suite::<f64>(&pool, samples);
+    let need_pool = opts.stage != StageSelect::Stage1
+        && matches!(opts.workers, WorkerSelect::Four | WorkerSelect::All);
+    let pool = if need_pool {
+        Some(Pool::builder().threads(4).build().expect("4-thread pool"))
+    } else {
+        None
+    };
+
+    if matches!(opts.dtype, DtypeSelect::F32 | DtypeSelect::All) {
+        run_suite::<f32>(pool.as_ref(), &opts);
+    }
+    if matches!(opts.dtype, DtypeSelect::F64 | DtypeSelect::All) {
+        run_suite::<f64>(pool.as_ref(), &opts);
+    }
+    print_host_state("end");
 }

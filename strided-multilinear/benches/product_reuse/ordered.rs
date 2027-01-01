@@ -31,7 +31,9 @@ use std::mem::size_of;
 
 use pulp::{Simd, WithSimd};
 use strided_basic::{Exec, RawStridedMut, RawStridedRef, RunIndex};
-use strided_multilinear::{lane_width, IndexMode, Layout, SegPolyError, Spec, BLOCK_ROWS, MAX_INPUTS};
+use strided_multilinear::{
+    lane_width, IndexMode, Layout, SegPolyError, Spec, BLOCK_ROWS, MAX_INPUTS,
+};
 
 use super::control::ControlPlan;
 use super::key::{DType, LogicalIndexMode, MapId, PlanCache, PlanKey, StrideClass};
@@ -238,7 +240,10 @@ impl<T: ScalarElem + OrderedDispatch> OrderedPlan<T> {
         map_ids: &[Option<MapId>],
         config: OrderedConfig,
     ) -> Result<Self, SegPolyError> {
-        assert!(matches!(config.edge_tile, 1 | 2), "edge_tile must be 1 or 2");
+        assert!(
+            matches!(config.edge_tile, 1 | 2),
+            "edge_tile must be 1 or 2"
+        );
         assert!(
             matches!(config.out_tile, 1 | 2 | 4),
             "out_tile must be 1, 2, or 4"
@@ -246,49 +251,54 @@ impl<T: ScalarElem + OrderedDispatch> OrderedPlan<T> {
         let fallback = ControlPlan::compile(spec, inputs, outputs)?;
         let fast = try_build_fast::<T>(spec, inputs, outputs, map_ids, config);
 
-        let (plan_bytes, num_unique_coeffs, num_shared_prefixes, num_prefix_reuses, num_packed_segs) =
-            if let Some(ref f) = fast {
-                let imm_bytes: usize = f
-                    .immediate_tiles
-                    .iter()
-                    .map(|t| {
-                        size_of::<ImmediateTile>()
-                            + t.packed_segs.len() * size_of::<PackedSeg>()
-                            + t.prefixes.len() * size_of::<SharedPrefix>()
-                            + t.paths.len() * size_of::<OrderedPath>()
-                    })
-                    .sum();
-                let bnd_bytes = size_of::<BoundedSchedule>()
-                    + f.bounded.packed_segs.len() * size_of::<PackedSeg>()
-                    + f.bounded.prefixes.len() * size_of::<SharedPrefix>()
-                    + (f.bounded.out_starts.len() + f.bounded.out_ends.len()) * size_of::<u32>()
-                    + f.bounded.out_paths.len() * size_of::<OrderedPath>();
-                let bytes = size_of::<Self>()
-                    + fallback.plan_bytes
-                    + f.unique_coeffs.len() * size_of::<T>()
-                    + match config.reuse_mode {
-                        ReuseMode::Immediate => imm_bytes,
-                        ReuseMode::BoundedScratch => bnd_bytes,
-                    };
-                let (shared, packed) = match config.reuse_mode {
-                    ReuseMode::Immediate => (
-                        f.immediate_tiles.iter().map(|t| t.prefixes.len()).sum(),
-                        f.immediate_tiles.iter().map(|t| t.packed_segs.len()).sum(),
-                    ),
-                    ReuseMode::BoundedScratch => {
-                        (f.bounded.prefixes.len(), f.bounded.packed_segs.len())
-                    }
+        let (
+            plan_bytes,
+            num_unique_coeffs,
+            num_shared_prefixes,
+            num_prefix_reuses,
+            num_packed_segs,
+        ) = if let Some(ref f) = fast {
+            let imm_bytes: usize = f
+                .immediate_tiles
+                .iter()
+                .map(|t| {
+                    size_of::<ImmediateTile>()
+                        + t.packed_segs.len() * size_of::<PackedSeg>()
+                        + t.prefixes.len() * size_of::<SharedPrefix>()
+                        + t.paths.len() * size_of::<OrderedPath>()
+                })
+                .sum();
+            let bnd_bytes = size_of::<BoundedSchedule>()
+                + f.bounded.packed_segs.len() * size_of::<PackedSeg>()
+                + f.bounded.prefixes.len() * size_of::<SharedPrefix>()
+                + (f.bounded.out_starts.len() + f.bounded.out_ends.len()) * size_of::<u32>()
+                + f.bounded.out_paths.len() * size_of::<OrderedPath>();
+            let bytes = size_of::<Self>()
+                + fallback.plan_bytes
+                + f.unique_coeffs.len() * size_of::<T>()
+                + match config.reuse_mode {
+                    ReuseMode::Immediate => imm_bytes,
+                    ReuseMode::BoundedScratch => bnd_bytes,
                 };
-                (
-                    bytes,
-                    f.unique_coeffs.len(),
-                    shared,
-                    f.num_prefix_reuses,
-                    packed,
-                )
-            } else {
-                (size_of::<Self>() + fallback.plan_bytes, 0, 0, 0, 0)
+            let (shared, packed) = match config.reuse_mode {
+                ReuseMode::Immediate => (
+                    f.immediate_tiles.iter().map(|t| t.prefixes.len()).sum(),
+                    f.immediate_tiles.iter().map(|t| t.packed_segs.len()).sum(),
+                ),
+                ReuseMode::BoundedScratch => {
+                    (f.bounded.prefixes.len(), f.bounded.packed_segs.len())
+                }
             };
+            (
+                bytes,
+                f.unique_coeffs.len(),
+                shared,
+                f.num_prefix_reuses,
+                packed,
+            )
+        } else {
+            (size_of::<Self>() + fallback.plan_bytes, 0, 0, 0, 0)
+        };
 
         Ok(Self {
             config,
@@ -612,8 +622,9 @@ impl<T: ScalarElem + OrderedDispatch> OrderedCache<T> {
     ) -> Result<&OrderedPlan<T>, SegPolyError> {
         let key = PlanKey::from_spec::<T>(spec, inputs, outputs, map_ids);
         let config = self.config;
-        self.inner
-            .get_or_compile(key, || OrderedPlan::compile(spec, inputs, outputs, map_ids, config))
+        self.inner.get_or_compile(key, || {
+            OrderedPlan::compile(spec, inputs, outputs, map_ids, config)
+        })
     }
 
     pub fn stats(&self) -> super::key::CacheStats {

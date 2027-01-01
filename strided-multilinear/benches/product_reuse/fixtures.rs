@@ -85,7 +85,9 @@ impl Graph {
         let alt_map: Vec<i32> = pairs
             .iter()
             .enumerate()
-            .map(|(e, &(s, r))| ((s.wrapping_mul(7) + r.wrapping_mul(3) + e + 1) % num_nodes) as i32)
+            .map(|(e, &(s, r))| {
+                ((s.wrapping_mul(7) + r.wrapping_mul(3) + e + 1) % num_nodes) as i32
+            })
             .collect();
         let runs_receiver = RunIndex::from_dest(&receivers, num_nodes).expect("valid receivers");
         Self {

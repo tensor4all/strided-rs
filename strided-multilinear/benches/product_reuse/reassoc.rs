@@ -246,7 +246,10 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
         map_ids: &[Option<MapId>],
         config: ReassocConfig,
     ) -> Result<Self, SegPolyError> {
-        assert!(matches!(config.edge_tile, 1 | 2), "edge_tile must be 1 or 2");
+        assert!(
+            matches!(config.edge_tile, 1 | 2),
+            "edge_tile must be 1 or 2"
+        );
         assert!(
             matches!(config.out_tile, 1 | 2 | 4),
             "out_tile must be 1, 2, or 4"
@@ -596,8 +599,9 @@ impl<T: ScalarElem + ReassocDispatch> ReassocCache<T> {
     ) -> Result<&ReassocPlan<T>, SegPolyError> {
         let key = PlanKey::from_spec::<T>(spec, inputs, outputs, map_ids);
         let config = self.config;
-        self.inner
-            .get_or_compile(key, || ReassocPlan::compile(spec, inputs, outputs, map_ids, config))
+        self.inner.get_or_compile(key, || {
+            ReassocPlan::compile(spec, inputs, outputs, map_ids, config)
+        })
     }
 
     pub fn stats(&self) -> super::key::CacheStats {
@@ -1234,8 +1238,12 @@ macro_rules! impl_reassoc_simd {
                                         .add($ch_start)
                                 }
                             };
-                            let av = S::$as_simd(unsafe { core::slice::from_raw_parts(a_ptr, lanes) }).0[0];
-                            let bv = S::$as_simd(unsafe { core::slice::from_raw_parts(b_ptr, lanes) }).0[0];
+                            let av =
+                                S::$as_simd(unsafe { core::slice::from_raw_parts(a_ptr, lanes) }).0
+                                    [0];
+                            let bv =
+                                S::$as_simd(unsafe { core::slice::from_raw_parts(b_ptr, lanes) }).0
+                                    [0];
                             let dv = S::$as_mut_simd(
                                 &mut $dst_pairs[pid * pair_row..pid * pair_row + lanes],
                             )
@@ -1364,8 +1372,9 @@ macro_rules! impl_reassoc_simd {
                                     if us == ue {
                                         continue;
                                     }
-                                    let dst_ptr =
-                                        unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                    let dst_ptr = unsafe {
+                                        acc_base.offset(o as isize * acc_s1).add(ch_start)
+                                    };
                                     let dh = S::$as_mut_simd(unsafe {
                                         core::slice::from_raw_parts_mut(dst_ptr, chunk_elems)
                                     })
@@ -1416,8 +1425,9 @@ macro_rules! impl_reassoc_simd {
                                     if us == ue {
                                         continue;
                                     }
-                                    let dst_ptr =
-                                        unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                    let dst_ptr = unsafe {
+                                        acc_base.offset(o as isize * acc_s1).add(ch_start)
+                                    };
                                     let dh = S::$as_mut_simd(unsafe {
                                         core::slice::from_raw_parts_mut(dst_ptr, lanes)
                                     })
@@ -1453,9 +1463,9 @@ macro_rules! impl_reassoc_simd {
                                         } else {
                                             let ab = pair.a_buf as usize;
                                             unsafe {
-                                                *w.in_ptrs[ab]
-                                                    .0
-                                                    .offset(rows0[ab] + pair.a_seg_off + lane as isize)
+                                                *w.in_ptrs[ab].0.offset(
+                                                    rows0[ab] + pair.a_seg_off + lane as isize,
+                                                )
                                             }
                                         };
                                         let b0 = if pair.b_packed != u16::MAX {
@@ -1463,9 +1473,9 @@ macro_rules! impl_reassoc_simd {
                                         } else {
                                             let bb = pair.b_buf as usize;
                                             unsafe {
-                                                *w.in_ptrs[bb]
-                                                    .0
-                                                    .offset(rows0[bb] + pair.b_seg_off + lane as isize)
+                                                *w.in_ptrs[bb].0.offset(
+                                                    rows0[bb] + pair.b_seg_off + lane as isize,
+                                                )
                                             }
                                         };
                                         pbuf0[pid] = a0 * b0;
@@ -1475,9 +1485,9 @@ macro_rules! impl_reassoc_simd {
                                         } else {
                                             let ab = pair.a_buf as usize;
                                             unsafe {
-                                                *w.in_ptrs[ab]
-                                                    .0
-                                                    .offset(rows1[ab] + pair.a_seg_off + lane as isize)
+                                                *w.in_ptrs[ab].0.offset(
+                                                    rows1[ab] + pair.a_seg_off + lane as isize,
+                                                )
                                             }
                                         };
                                         let b1 = if pair.b_packed != u16::MAX {
@@ -1485,9 +1495,9 @@ macro_rules! impl_reassoc_simd {
                                         } else {
                                             let bb = pair.b_buf as usize;
                                             unsafe {
-                                                *w.in_ptrs[bb]
-                                                    .0
-                                                    .offset(rows1[bb] + pair.b_seg_off + lane as isize)
+                                                *w.in_ptrs[bb].0.offset(
+                                                    rows1[bb] + pair.b_seg_off + lane as isize,
+                                                )
                                             }
                                         };
                                         pbuf1[pid] = a1 * b1;
@@ -1597,10 +1607,9 @@ macro_rules! impl_reassoc_simd {
                                     let pid = u_item.pair_id as usize;
                                     let tid = u_item.triple_id as usize;
                                     let sv0 = simd.$splat(unsafe { *sc0.get_unchecked(tid) });
-                                    let v0 = S::$as_simd(
-                                        &pbuf0[pid * pair_row..pid * pair_row + lanes],
-                                    )
-                                    .0[0];
+                                    let v0 =
+                                        S::$as_simd(&pbuf0[pid * pair_row..pid * pair_row + lanes])
+                                            .0[0];
                                     acc = simd.$mul_add(sv0, v0, acc);
                                 }
                                 dh[0] = acc;
@@ -1774,10 +1783,8 @@ macro_rules! impl_reassoc_simd {
 
                     for pair in &tile.pairs {
                         if REUSE {
-                            let a0 =
-                                load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows0, 0);
-                            let b0 =
-                                load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows0, 0);
+                            let a0 = load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows0, 0);
+                            let b0 = load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows0, 0);
                             let v0: [S::$vec_ty; V] =
                                 core::array::from_fn(|k| simd.$mul(a0[k], b0[k]));
 
@@ -2190,8 +2197,8 @@ macro_rules! impl_reassoc_simd {
                                             }
                                         };
                                         let v = a * b;
-                                        for u_entry in
-                                            &tile.uses[pair.use_start as usize..pair.use_end as usize]
+                                        for u_entry in &tile.uses
+                                            [pair.use_start as usize..pair.use_end as usize]
                                         {
                                             let sc = unsafe {
                                                 $eval_scalar(
@@ -2267,17 +2274,15 @@ macro_rules! impl_reassoc_simd {
                         (4, 2) => arch.dispatch($reg_worker::<4, 2, 2, true> { w }),
                         _ => unreachable!(),
                     },
-                    ReassocStrategy::ScalarGroupOnly => {
-                        match (config.out_tile, config.edge_tile) {
-                            (1, 1) => arch.dispatch($reg_worker::<1, 8, 1, false> { w }),
-                            (1, 2) => arch.dispatch($reg_worker::<1, 8, 2, false> { w }),
-                            (2, 1) => arch.dispatch($reg_worker::<2, 4, 1, false> { w }),
-                            (2, 2) => arch.dispatch($reg_worker::<2, 4, 2, false> { w }),
-                            (4, 1) => arch.dispatch($reg_worker::<4, 2, 1, false> { w }),
-                            (4, 2) => arch.dispatch($reg_worker::<4, 2, 2, false> { w }),
-                            _ => unreachable!(),
-                        }
-                    }
+                    ReassocStrategy::ScalarGroupOnly => match (config.out_tile, config.edge_tile) {
+                        (1, 1) => arch.dispatch($reg_worker::<1, 8, 1, false> { w }),
+                        (1, 2) => arch.dispatch($reg_worker::<1, 8, 2, false> { w }),
+                        (2, 1) => arch.dispatch($reg_worker::<2, 4, 1, false> { w }),
+                        (2, 2) => arch.dispatch($reg_worker::<2, 4, 2, false> { w }),
+                        (4, 1) => arch.dispatch($reg_worker::<4, 2, 1, false> { w }),
+                        (4, 2) => arch.dispatch($reg_worker::<4, 2, 2, false> { w }),
+                        _ => unreachable!(),
+                    },
                 }
             }
         }

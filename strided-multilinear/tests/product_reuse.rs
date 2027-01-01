@@ -25,7 +25,9 @@ use product_reuse::key::{MapId, PlanKey};
 use product_reuse::oracle::{
     assert_bitwise_eq, check_against_f64_ref, eval_exact_oracle, eval_f64_reference, ScalarElem,
 };
-use product_reuse::ordered::{OrderedCache, OrderedConfig, OrderedDispatch, OrderedPlan, ReuseMode};
+use product_reuse::ordered::{
+    OrderedCache, OrderedConfig, OrderedDispatch, OrderedPlan, ReuseMode,
+};
 use product_reuse::reassoc::{
     ReassocCache, ReassocConfig, ReassocDispatch, ReassocPlan, ReassocStrategy,
 };
@@ -83,11 +85,25 @@ fn check_problem_all_treatments<T: ScalarElem + OrderedDispatch + ReassocDispatc
                     .expect("ctrl compile");
                 let mut scratch = vec![T::zero(); ctrl.scratch_len(1, e.max(1))];
                 if into {
-                    ctrl.execute_into(out_v_ctrl, in_v, spec.indexes, topos, &mut scratch, Exec::serial())
-                        .expect("ctrl into");
+                    ctrl.execute_into(
+                        out_v_ctrl,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut scratch,
+                        Exec::serial(),
+                    )
+                    .expect("ctrl into");
                 } else {
-                    ctrl.execute_acc(out_v_ctrl, in_v, spec.indexes, topos, &mut scratch, Exec::serial())
-                        .expect("ctrl acc");
+                    ctrl.execute_acc(
+                        out_v_ctrl,
+                        in_v,
+                        spec.indexes,
+                        topos,
+                        &mut scratch,
+                        Exec::serial(),
+                    )
+                    .expect("ctrl acc");
                 }
                 if check_oracle {
                     let mut out_v_or = [RawStridedMut::new(
@@ -338,8 +354,9 @@ fn mp0b3_so3_counts_are_86_76_22() {
     let map_ids = prob.map_ids();
     let mut out = vec![vec![0.0f32; prob.outputs[0].data.len()]];
     prob.with_call(&mut out, |spec, in_l, out_l, _, _, _| {
-        let plan = ReassocPlan::<f32>::compile(spec, in_l, out_l, &map_ids, ReassocConfig::default())
-            .expect("compiles");
+        let plan =
+            ReassocPlan::<f32>::compile(spec, in_l, out_l, &map_ids, ReassocConfig::default())
+                .expect("compiles");
         assert!(plan.uses_fast_path());
         assert_eq!(plan.counts.raw_paths, 86);
         assert_eq!(plan.counts.triples, 76);
@@ -370,10 +387,22 @@ fn focused_matrix_mp0b3_f32_and_f64() {
         } else {
             (&ord_cfgs[4..], &rea_cfgs[2..])
         };
-        let p32 = mp0b3_problem::<f32>(&format!("mp0b3-C{c}"), graph.clone(), c, 10 + c as u64, false);
+        let p32 = mp0b3_problem::<f32>(
+            &format!("mp0b3-C{c}"),
+            graph.clone(),
+            c,
+            10 + c as u64,
+            false,
+        );
         check_problem_all_treatments(&p32, &pool, &[1, 4], o_slice, r_slice, c <= 32);
 
-        let p64 = mp0b3_problem::<f64>(&format!("mp0b3-C{c}"), graph.clone(), c, 20 + c as u64, false);
+        let p64 = mp0b3_problem::<f64>(
+            &format!("mp0b3-C{c}"),
+            graph.clone(),
+            c,
+            20 + c as u64,
+            false,
+        );
         check_problem_all_treatments(&p64, &pool, &[1, 4], o_slice, r_slice, c <= 32);
     }
 
@@ -524,8 +553,15 @@ fn nonfinite_inputs_preserve_exact_ordered_and_never_multiply_missing_by_zero() 
         let mut cache = ControlCache::<f64>::new();
         let ctrl = get_or_compile_control(&mut cache, spec, in_l, out_l, &map_ids).unwrap();
         let mut scratch = vec![0.0f64; ctrl.scratch_len(1, e)];
-        ctrl.execute_into(out_v, in_v, spec.indexes, topos, &mut scratch, Exec::serial())
-            .unwrap();
+        ctrl.execute_into(
+            out_v,
+            in_v,
+            spec.indexes,
+            topos,
+            &mut scratch,
+            Exec::serial(),
+        )
+        .unwrap();
     });
 
     for cfg in all_ordered_configs() {
@@ -574,8 +610,15 @@ fn nonfinite_inputs_preserve_exact_ordered_and_never_multiply_missing_by_zero() 
         mp.with_call(&mut out_rea, |spec, in_l, out_l, in_v, out_v, topos| {
             let plan = ReassocPlan::<f32>::compile(spec, in_l, out_l, &map_ids_mp, cfg).unwrap();
             let mut scratch = vec![0.0f32; plan.scratch_len(1, mp.graph.num_edges())];
-            plan.execute_into(out_v, in_v, spec.indexes, topos, &mut scratch, Exec::serial())
-                .unwrap();
+            plan.execute_into(
+                out_v,
+                in_v,
+                spec.indexes,
+                topos,
+                &mut scratch,
+                Exec::serial(),
+            )
+            .unwrap();
         });
         // Check receiver 0 (empty -> all 0.0, finite) and receiver 1..3 output segment 0 (finite!).
         let c = mp.channels;
@@ -613,35 +656,50 @@ fn plan_key_cache_reuse_live_gather_and_invalidation() {
         let mut o_ctrl = [vec![0.0f32; prob.outputs[0].data.len()]];
         let mut o_ord = [vec![0.0f32; prob.outputs[0].data.len()]];
         let mut o_rea = [vec![0.0f32; prob.outputs[0].data.len()]];
-        let (ref64, abs_sum) = prob.with_call(&mut o_ctrl, |spec, in_l, out_l, in_v, out_v, topos| {
-            let ctrl = get_or_compile_control(cc, spec, in_l, out_l, &map_ids).unwrap();
-            let ord = oc.get_or_compile(spec, in_l, out_l, &map_ids).unwrap();
-            let rea = rc.get_or_compile(spec, in_l, out_l, &map_ids).unwrap();
-            let mut sc = vec![0.0f32; ctrl.scratch_len(1, e)];
-            let mut so = vec![0.0f32; ord.scratch_len(1, e)];
-            let mut sr = vec![0.0f32; rea.scratch_len(1, e)];
-            ctrl.execute_into(out_v, in_v, spec.indexes, topos, &mut sc, Exec::serial())
+        let (ref64, abs_sum) =
+            prob.with_call(&mut o_ctrl, |spec, in_l, out_l, in_v, out_v, topos| {
+                let ctrl = get_or_compile_control(cc, spec, in_l, out_l, &map_ids).unwrap();
+                let ord = oc.get_or_compile(spec, in_l, out_l, &map_ids).unwrap();
+                let rea = rc.get_or_compile(spec, in_l, out_l, &map_ids).unwrap();
+                let mut sc = vec![0.0f32; ctrl.scratch_len(1, e)];
+                let mut so = vec![0.0f32; ord.scratch_len(1, e)];
+                let mut sr = vec![0.0f32; rea.scratch_len(1, e)];
+                ctrl.execute_into(out_v, in_v, spec.indexes, topos, &mut sc, Exec::serial())
+                    .unwrap();
+                let mut ov_ord = [RawStridedMut::new(
+                    &mut o_ord[0],
+                    &prob.outputs[0].dims,
+                    &prob.outputs[0].strides,
+                    0,
+                )
+                .unwrap()];
+                let mut ov_rea = [RawStridedMut::new(
+                    &mut o_rea[0],
+                    &prob.outputs[0].dims,
+                    &prob.outputs[0].strides,
+                    0,
+                )
+                .unwrap()];
+                ord.execute_into(
+                    &mut ov_ord,
+                    in_v,
+                    spec.indexes,
+                    topos,
+                    &mut so,
+                    Exec::serial(),
+                )
                 .unwrap();
-            let mut ov_ord = [RawStridedMut::new(
-                &mut o_ord[0],
-                &prob.outputs[0].dims,
-                &prob.outputs[0].strides,
-                0,
-            )
-            .unwrap()];
-            let mut ov_rea = [RawStridedMut::new(
-                &mut o_rea[0],
-                &prob.outputs[0].dims,
-                &prob.outputs[0].strides,
-                0,
-            )
-            .unwrap()];
-            ord.execute_into(&mut ov_ord, in_v, spec.indexes, topos, &mut so, Exec::serial())
+                rea.execute_into(
+                    &mut ov_rea,
+                    in_v,
+                    spec.indexes,
+                    topos,
+                    &mut sr,
+                    Exec::serial(),
+                )
                 .unwrap();
-            rea.execute_into(&mut ov_rea, in_v, spec.indexes, topos, &mut sr, Exec::serial())
-                .unwrap();
-            eval_f64_reference(spec, in_v, prob.outputs[0].dims, topos, None)
-        });
+                eval_f64_reference(spec, in_v, prob.outputs[0].dims, topos, None)
+            });
         assert_bitwise_eq("cached-ordered", &o_ord[0], &o_ctrl[0]);
         let rep = check_against_f64_ref(&o_rea[0], &ref64, abs_sum);
         assert!(rep.gate_passed, "cached-reassoc failed gate: {rep:?}");
@@ -682,17 +740,33 @@ fn plan_key_cache_reuse_live_gather_and_invalidation() {
 
     let mut p_map = p1.clone();
     p_map.inputs[1].map_id = Some(MapId(99));
-    assert_ne!(k_base, key_of(&p_map), "different MapId must change PlanKey");
+    assert_ne!(
+        k_base,
+        key_of(&p_map),
+        "different MapId must change PlanKey"
+    );
 
     let p_c64 = mp0b3_problem::<f32>("c64", p1.graph.clone(), 64, 1, false);
-    assert_ne!(k_base, key_of(&p_c64), "different channel width must change PlanKey");
+    assert_ne!(
+        k_base,
+        key_of(&p_c64),
+        "different channel width must change PlanKey"
+    );
 
     let p_strided = mp0b3_problem::<f32>("strided", p1.graph.clone(), 32, 1, true);
-    assert_ne!(k_base, key_of(&p_strided), "different stride class must change PlanKey");
+    assert_ne!(
+        k_base,
+        key_of(&p_strided),
+        "different stride class must change PlanKey"
+    );
 
     let mut p_out_seg = p1.clone();
     p_out_seg.ops[0].path_segments[0][3] = 1;
-    assert_ne!(k_base, key_of(&p_out_seg), "different output segment must change PlanKey");
+    assert_ne!(
+        k_base,
+        key_of(&p_out_seg),
+        "different output segment must change PlanKey"
+    );
 
     // Signed zero coefficient bits: `+0.0` vs `-0.0` must produce distinct keys!
     let mut p_pos0 = p1.clone();

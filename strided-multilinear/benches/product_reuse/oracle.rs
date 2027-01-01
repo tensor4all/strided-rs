@@ -297,9 +297,8 @@ pub fn eval_exact_oracle<T: ScalarElem>(
             } else {
                 for s in 0..out_segs {
                     for l in 0..u {
-                        let off = dest_row as isize * out_s0
-                            + s as isize * out_s1
-                            + l as isize * out_s2;
+                        let off =
+                            dest_row as isize * out_s0 + s as isize * out_s1 + l as isize * out_s2;
                         acc[s * u + l] = unsafe { *out_view.ptr().offset(off) };
                     }
                 }
@@ -319,9 +318,8 @@ pub fn eval_exact_oracle<T: ScalarElem>(
             } else {
                 for s in 0..out_segs {
                     for l in 0..u {
-                        let off = dest_row as isize * out_s0
-                            + s as isize * out_s1
-                            + l as isize * out_s2;
+                        let off =
+                            dest_row as isize * out_s0 + s as isize * out_s1 + l as isize * out_s2;
                         unsafe { *out_view.as_mut_ptr().offset(off) = acc[s * u + l] };
                     }
                 }
