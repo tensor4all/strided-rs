@@ -40,13 +40,17 @@ Per-release worklogs live in `docs/worklogs/`.
 
 - LayerNorm input VJP accumulates the three reduction sums (`mean(g)`,
   `mean(g * xhat)`, `mean(xhat)`) in one pass on contiguous long rows, tiled
-  long rows, and the split path; fused `norm_silu` and short rows use
-  `lane_sum3`. RMSNorm keeps its single sum. Results are bitwise unchanged.
-- Five `f64` rows stay 5-6 % slower than `main` and are accepted: 16384-element
-  rows at 1, 4 and 8 threads (1.053-1.055) and 1M-element rows at 4 and 8
-  threads (1.052 and 1.058). Faster elsewhere: short rows 0.73 (`f32`) / 0.87
-  (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows 0.75/0.68/0.74 at 1/4/8
-  threads, `f64` 1M rows 0.89 at 1 thread.
+  long rows, and the split path; contiguous norm, fused `norm_silu` and short
+  contiguous rows use `lane_sum3`, and short tiled rows accumulate per-column
+  sums in one pass. RMSNorm keeps its single sum. #646's semantics and #641's
+  large-offset accuracy are preserved (no test or tolerance loosened), and
+  results stay bitwise identical across thread counts (serial vs split) and
+  between fused `norm_silu` and composed norm + silu.
+- Five `f64` rows stay 5-6 % slower than the pre-#656 two-pass baseline and are
+  accepted: 16384-element rows at 1, 4 and 8 threads (1.053-1.055) and
+  1M-element rows at 4 and 8 threads (1.052 and 1.058). Faster elsewhere:
+  short rows 0.73 (`f32`) / 0.87 (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows
+  0.75/0.68/0.74 at 1/4/8 threads, `f64` 1M rows 0.89 at 1 thread.
 
 ## 0.19.6
 
