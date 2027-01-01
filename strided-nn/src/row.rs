@@ -71,7 +71,10 @@
 //!   changes the speed only: the loops are auto-vectorized, which keeps the order of every
 //!   floating-point operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
-//!   reduction over `inner`) into caller scratch, combined in ascending chunk order.
+//!   reduction over `inner`). A single chunk (`outer <= PARAM_CHUNK`) splits across threads by
+//!   parameter entry directly into the outputs (no scratch); multiple chunks split by outer
+//!   chunk—and by parameter entry when fewer chunks than workers exist—into caller scratch, then
+//!   combine partials in ascending chunk order.
 //!
 //! # Scratch
 //!

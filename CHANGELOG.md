@@ -6,6 +6,18 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
+### `strided-nn`: split `norm_row_vjp_params` by parameter entry (strided-rs#644)
+
+- Split the `norm_row_vjp_params` summing pass across threads by parameter entry (`axis_len`)
+  when a call has fewer `PARAM_CHUNK` outer chunks than workers, covering single-chunk shapes
+  such as `[1024, 1024]` axis 1 (`outer = 1`), `[262144, 4]` axis 0 (`outer = 4`), and single
+  long rows.
+- Single-chunk calls (`outer <= PARAM_CHUNK`) write directly into `dweight` / `dbias` with no
+  scratch (`norm_row_scratch_len` returns `0` for `NormEntry::VjpParams` when
+  `outer <= PARAM_CHUNK`). Multi-chunk calls (`outer > PARAM_CHUNK`) keep the fixed
+  `PARAM_CHUNK` outer chunk boundaries and merge chunk partials in ascending chunk order, so
+  results remain bit-identical across thread counts.
+
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
 - Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`

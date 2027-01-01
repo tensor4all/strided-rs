@@ -90,8 +90,14 @@ fn vjp_par<T: F>(
     dy: &[T],
     exec: Exec<'_>,
 ) -> (Vec<T>, Vec<T>) {
+    let budget = exec.budget().get();
     let (mut dw, mut db) = (vec![T::f(9.0); s.axis_len], vec![T::f(9.0); s.axis_len]);
-    let mut scratch = uninit::<T>(norm_row_scratch_len::<T>(spec, s, NormEntry::VjpParams, 1));
+    let mut scratch = uninit::<T>(norm_row_scratch_len::<T>(
+        spec,
+        s,
+        NormEntry::VjpParams,
+        budget,
+    ));
     let stats = NormStatsRef {
         mean: Some(&f.mean),
         inv: &f.inv,
@@ -946,6 +952,219 @@ fn long_row_split_threshold_boundary_f64() {
     long_row_split_threshold_boundary::<f64>();
 }
 
+/// Bitwise (`to_bits()`) thread-count invariance across `Exec::serial()`, 1, 2, 4 and 8 threads
+/// for `norm_row_vjp_params` across single-chunk (`outer <= PARAM_CHUNK`), few-chunk
+/// (`1 < chunks < budget`), and many-chunk shapes, contiguous and tiled, LayerNorm and RMSNorm,
+/// and every `(dweight, dbias)` output combination.
+fn param_vjp_bitwise_thread_invariance<T: F>() {
+    let pool1 = zero_cost_pool(1);
+    let pool8 = zero_cost_pool(8);
+    let shapes = [
+        (shape(1, 16, 16), false),         // 16x16 axis 0 (single chunk, < COLUMN_BLOCK)
+        (shape(16, 16, 1), true),          // 16x16 axis 1 (single chunk, tiled)
+        (shape(128, 128, 1), true),        // tiled single chunk (mirrors 1024x1024 axis 1)
+        (shape(1, 4096, 4), true),         // contiguous single chunk (mirrors 262144x4 axis 0)
+        (shape(1, 8192, 1), true),         // single long row (mirrors 1048576x1 axis 0)
+        (shape(1, 256, 200), true),        // 2 chunks (< 8 threads), contiguous
+        (shape(1, 300, 300), true),        // 3 chunks (< 8 threads), non-power-of-two width
+        (shape(16, 64, 200), true),        // 2 chunks (< 8 threads), tiled
+        (shape(1, 128, 1024), true),       // 8 chunks (>= 8 threads), contiguous
+    ];
+    for (s, expect_fanout) in shapes {
+        let len = s.inner * s.axis_len * s.outer;
+        let rows = s.inner * s.outer;
+        let x = conv::<T>(&rand(len, (len as u64) ^ 0x6441, 2.5));
+        let dy = conv::<T>(&rand(len, (len as u64) ^ 0x6442, 1.2));
+        let mean = conv::<T>(&rand(rows, (rows as u64) ^ 0x6443, 0.5));
+        let inv: Vec<T> = rand(rows, (rows as u64) ^ 0x6444, 0.5)
+            .into_iter()
+            .map(|v| T::f(1.0 + v.abs()))
+            .collect();
+        let stats = NormStatsRef {
+            mean: Some(&mean),
+            inv: &inv,
+        };
+        let run = |spec: NormRow, want_w: bool, want_b: bool, exec: Exec<'_>| -> (Vec<T>, Vec<T>) {
+            let budget = exec.budget().get();
+            let mut dw = vec![T::f(9.0); s.axis_len];
+            let mut db = vec![T::f(9.0); s.axis_len];
+            let mut sc = uninit::<T>(norm_row_scratch_len::<T>(
+                spec,
+                s,
+                NormEntry::VjpParams,
+                budget,
+            ));
+            norm_row_vjp_params(
+                spec,
+                s,
+                &x,
+                stats,
+                &dy,
+                want_w.then_some(&mut dw[..]),
+                want_b.then_some(&mut db[..]),
+                &mut sc,
+                exec,
+            )
+            .unwrap();
+            (dw, db)
+        };
+        for spec in [LN, RMS] {
+            for (want_w, want_b) in [(true, true), (true, false), (false, true)] {
+                let (dw_ser, db_ser) = run(spec, want_w, want_b, Exec::serial());
+                // 1-thread pool must stay serial (zero pool installs) and match bits.
+                let e1 = Exec::new(&pool1, 1).unwrap();
+                let root1 = e1.ledger_root().unwrap();
+                let (dw1, db1) = run(spec, want_w, want_b, e1);
+                assert_eq!(
+                    threadteam::ledger::installs(root1),
+                    0,
+                    "param vjp width==1 must not fan out for {s:?} {spec:?}"
+                );
+                let tag = format!("{s:?} {spec:?} w={want_w} b={want_b}");
+                if want_w {
+                    assert_bits_eq(&dw1, &dw_ser, &format!("w1 dw {tag}"));
+                }
+                if want_b {
+                    assert_bits_eq(&db1, &db_ser, &format!("w1 db {tag}"));
+                }
+                for nt in [2usize, 4, 8] {
+                    let exec = Exec::new(&pool8, nt).unwrap();
+                    let root = exec.ledger_root().unwrap();
+                    let (dwn, dbn) = run(spec, want_w, want_b, exec);
+                    if expect_fanout {
+                        assert!(
+                            threadteam::ledger::installs(root) > 0,
+                            "param vjp {tag} nt={nt} must fan out"
+                        );
+                    }
+                    if want_w {
+                        assert_bits_eq(&dwn, &dw_ser, &format!("nt={nt} dw {tag}"));
+                    }
+                    if want_b {
+                        assert_bits_eq(&dbn, &db_ser, &format!("nt={nt} db {tag}"));
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn param_vjp_bitwise_thread_invariance_f32() {
+    param_vjp_bitwise_thread_invariance::<f32>();
+}
+
+#[test]
+fn param_vjp_bitwise_thread_invariance_f64() {
+    param_vjp_bitwise_thread_invariance::<f64>();
+}
+
+/// Confirm the issue #644 shapes (`[1024, 1024]` axis 1, `[262144, 4]` axis 0, and a long
+/// single row) fan out in `norm_row_vjp_params` and match `Exec::serial()` bit for bit.
+#[test]
+fn param_vjp_single_chunk_large_shapes_fan_out_and_match_serial_bits() {
+    let pool = zero_cost_pool(8);
+    for s in [
+        shape(1024, 1024, 1),  // [1024, 1024] axis 1 (outer = 1)
+        shape(1, 262_144, 4),  // [262144, 4] axis 0 (outer = 4)
+        shape(1, 262_144, 1),  // long single row (outer = 1)
+    ] {
+        let len = s.inner * s.axis_len * s.outer;
+        let rows = s.inner * s.outer;
+        let x = conv::<f32>(&rand(len, (len as u64) ^ 0x644a, 2.0));
+        let dy = conv::<f32>(&rand(len, (len as u64) ^ 0x644b, 1.0));
+        let mean = conv::<f32>(&rand(rows, (rows as u64) ^ 0x644c, 0.3));
+        let inv: Vec<f32> = rand(rows, (rows as u64) ^ 0x644d, 0.5)
+            .into_iter()
+            .map(|v| (1.0 + v.abs()) as f32)
+            .collect();
+        let f = Fwd {
+            y: Vec::new(),
+            mean,
+            inv,
+        };
+        assert_eq!(
+            norm_row_scratch_len::<f32>(LN, s, NormEntry::VjpParams, 8),
+            0
+        );
+        for spec in [LN, RMS] {
+            let (dw1, db1) = vjp_par(spec, s, &x, &f, &dy, Exec::serial());
+            let exec = Exec::new(&pool, 8).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let (dw8, db8) = vjp_par(spec, s, &x, &f, &dy, exec);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "param vjp {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&dw8, &dw1, &format!("large dw {s:?} {spec:?}"));
+            assert_bits_eq(&db8, &db1, &format!("large db {s:?} {spec:?}"));
+        }
+    }
+}
+
+/// Negative zero (`-0.0`) inputs stay bitwise identical across 1 and 4 threads (both single-chunk
+/// direct output and multi-chunk scratch merge), and match `norm::layer_norm_vjp_params_f64`.
+#[test]
+fn param_vjp_negative_zero_bitwise() {
+    let pool = zero_cost_pool(4);
+    for s in [
+        shape(1, 130, 1),
+        shape(1, 130, 4),
+        shape(1, 130, PARAM_CHUNK + 2),
+        shape(16, 16, 1),
+        shape(16, 16, PARAM_CHUNK + 2),
+    ] {
+        let len = s.inner * s.axis_len * s.outer;
+        let rows = s.inner * s.outer;
+        let x = vec![-0.0_f64; len];
+        let dy = vec![-0.0_f64; len];
+        let f = Fwd {
+            y: Vec::new(),
+            mean: vec![0.0_f64; rows],
+            inv: vec![1.0_f64; rows],
+        };
+        for spec in [LN, RMS] {
+            let (dw1, db1) = vjp_par(spec, s, &x, &f, &dy, Exec::serial());
+            let exec = Exec::new(&pool, 4).unwrap();
+            let (dw4, db4) = vjp_par(spec, s, &x, &f, &dy, exec);
+            assert_bits_eq(&dw4, &dw1, &format!("-0.0 dw {s:?} {spec:?}"));
+            assert_bits_eq(&db4, &db1, &format!("-0.0 db {s:?} {spec:?}"));
+            // Every sum starts from `+0.0`, so `-0.0` sums normalize to `+0.0`.
+            assert!(dw1.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
+            assert!(db1.iter().all(|v| v.to_bits() == 0.0_f64.to_bits()));
+        }
+    }
+}
+
+/// `norm_row_scratch_len` for `NormEntry::VjpParams`: zero for `outer <= PARAM_CHUNK`, and
+/// `2 * ceil(outer / PARAM_CHUNK) * axis_len` for `outer > PARAM_CHUNK`.
+#[test]
+fn param_vjp_scratch_len_boundary() {
+    for outer in [0, 1, 4, PARAM_CHUNK - 1, PARAM_CHUNK] {
+        let s = shape(4, 17, outer);
+        assert_eq!(
+            norm_row_scratch_len::<f32>(LN, s, NormEntry::VjpParams, 8),
+            0,
+            "outer={outer}"
+        );
+        assert_eq!(
+            norm_row_scratch_len::<f64>(RMS, s, NormEntry::VjpParams, 1),
+            0,
+            "outer={outer}"
+        );
+    }
+    let s2 = shape(4, 17, PARAM_CHUNK + 1);
+    assert_eq!(
+        norm_row_scratch_len::<f32>(LN, s2, NormEntry::VjpParams, 8),
+        2 * 2 * 17
+    );
+    let s3 = shape(1, 8, 300);
+    assert_eq!(
+        norm_row_scratch_len::<f64>(RMS, s3, NormEntry::VjpParams, 4),
+        3 * 8 * 2
+    );
+}
+
 // -------------------------------------------------------------------------- errors
 
 #[test]
@@ -1009,9 +1228,51 @@ fn errors_and_empty_calls() {
         Ok(())
     );
     let mut dw = [0.0; 3];
+    // Single chunk (`outer <= PARAM_CHUNK`) needs no scratch.
+    assert_eq!(
+        norm_row_scratch_len::<f64>(RMS, s, NormEntry::VjpParams, 1),
+        0
+    );
     assert_eq!(
         norm_row_vjp_params(RMS, s, &x, st, &x, Some(&mut dw), None, &mut sc[..0], ex()),
-        Err(NormError::ScratchTooSmall { need: 3, got: 0 })
+        Ok(())
+    );
+    // Multiple chunks (`outer > PARAM_CHUNK`) require `chunks * axis_len * planes` scratch.
+    let s_multi = shape(1, 3, PARAM_CHUNK + 1);
+    let x_multi = vec![0.5; 3 * (PARAM_CHUNK + 1)];
+    let inv_multi = vec![1.0; PARAM_CHUNK + 1];
+    let st_multi = NormStatsRef {
+        mean: None,
+        inv: &inv_multi,
+    };
+    let mut db_multi = [0.0; 3];
+    assert_eq!(
+        norm_row_vjp_params(
+            RMS,
+            s_multi,
+            &x_multi,
+            st_multi,
+            &x_multi,
+            Some(&mut dw),
+            None,
+            &mut sc[..5],
+            ex()
+        ),
+        Err(NormError::ScratchTooSmall { need: 6, got: 5 })
+    );
+    assert_eq!(
+        norm_row_vjp_params(
+            RMS,
+            s_multi,
+            &x_multi,
+            st_multi,
+            &x_multi,
+            Some(&mut dw),
+            Some(&mut db_multi),
+            &mut sc[..11],
+            ex()
+        ),
+        Err(NormError::ScratchTooSmall { need: 12, got: 11 })
     );
     assert!(matches!(
         norm_row_forward(
