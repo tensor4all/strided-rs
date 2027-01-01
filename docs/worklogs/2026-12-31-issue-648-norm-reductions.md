@@ -305,3 +305,14 @@ Cause of the two small evo2 cells above 3 % (1.15-1.50x, 0.25-0.6 us):
   costs about 0.80 us; 16x12 is about 0.95 us here against 1.10-1.14 us at
   `57da104e`), and the real evo2 cause is still open. It is not caused by the
   moderate fast path.
+
+## Accepted cells
+
+The owner accepted the cells that stay slower than the reference (2027-01-01):
+f64 16x9 and 16x12 axis 0 (1.15-1.50x, below 0.6 us), plus `norm` 2048x2048
+with all values tiny (1.68x) and `norm` 2048x2048 with one huge value (1.43x,
+from the scaled-bucket fallback), which stay above the 3 % band. The paths for
+the two small column-major cells are described above: 16x9 stays on the
+`outputs` path with nine separate 16-element scalar bucket folds (below
+`2 * LANES`), while 16x12 takes `short_block` and its four-output
+moderate-range fast path; the real evo2 cause for 16x12 is still open.
