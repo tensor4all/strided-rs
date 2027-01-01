@@ -36,41 +36,44 @@ fused multiply-add each fail them.
 
 ## Measurements
 
-Diagnostic only: 2027-01-01, i9-13900HX, one pinned performance core, other jobs
-running on every core, Rust 1.100.0, baseline target with AVX2 selected at run time.
-Reference `c00eff2`, candidate `4d7e31b`, serial, order A B B A, lower of the two
-process medians. `cargo bench --profile release -p strided-multilinear --bench
-four_inputs` on each commit reproduces the rows; the bench file is copied into the
-reference. All 58 outputs were the same bits.
+Diagnostic only: 2027-01-01, i9-13900HX, one pinned performance core that was idle
+before the run (load average 4 on 24 cores, no governor or boost control), Rust
+1.100.0, baseline target with AVX2 selected at run time. Reference `c00eff2`,
+candidate `4d7e31b`, serial, order A B B A, lower of the two process medians.
+`cargo bench --profile release -p strided-multilinear --bench four_inputs` on each
+commit reproduces the rows; the bench file is copied into the reference. All 59
+outputs were the same bits.
 
 | Row | Reference (us) | Candidate (us) | Ratio |
 | --- | ---: | ---: | ---: |
-| cubic, 367 terms, f32 | 15247 | 1132 | 0.074 |
-| distance, direct, f32 | 163654 | 11560 | 0.071 |
-| distance, three inputs then dot, f32 | 12992 | 12955 | 0.997 |
-| arity 4, dense, 128 lanes, f32 / f64 | 688 / 726 | 81 / 198 | 0.12 / 0.27 |
-| arity 4, one lane, f32 / f64 | 29.1 / 28.8 | 8.9 / 9.0 | 0.31 / 0.31 |
-| arity 4, packed, f32 / f64 | 719 / 810 | 293 / 489 | 0.41 / 0.60 |
-| arity 4, packed sparse, f32 / f64 | 27.2 / 31.6 | 29.4 / 33.7 | 1.08 / 1.07 |
-| arities 1 to 3, 32 rows | | | 0.97 to 1.14 |
-| arity 5, 12 rows | | | 0.96 to 1.05 |
+| cubic, 367 terms, f32 | 15219 | 1126 | 0.074 |
+| distance, direct, f32 | 163469 | 10913 | 0.067 |
+| distance, three inputs then dot, f32 | 12439 | 12433 | 1.000 |
+| arity 4, dense, 128 lanes, f32 / f64 | 685 / 725 | 84 / 198 | 0.12 / 0.27 |
+| arity 4, one lane, f32 / f64 | 28.9 / 28.7 | 8.9 / 8.9 | 0.31 / 0.31 |
+| arity 4, packed, f32 / f64 | 724 / 803 | 303 / 493 | 0.42 / 0.61 |
+| arity 4, packed sparse, f32 / f64 | 26.9 / 31.0 | 29.2 / 33.6 | 1.09 / 1.08 |
+| arities 1 to 3, 32 rows | | | 0.95 to 1.14, median 1.01 |
+| arity 5, 12 rows | | | 0.97 to 1.07, median 1.03 |
 
 The direct distance form needs 512 B of temporaries where the composed form needs
-28.8 MiB, at about the same time. That is its case; it is not a speedup over the
-composed form.
+28.8 MiB, and takes 12 % less time here. The gain over the best existing route is the
+memory; the 15x is against the scalar four-input route only.
 
-The arity 1 to 3 row bodies have the same instruction counts as before. The scalar
-loop is unchanged too, but its rows read 2 to 5 % slower in both runs, which code
-placement in the larger `accumulate_output` would explain; this host was too busy to
-settle it.
+The arity 1 to 3 row bodies have the same instruction counts as before, and the
+scalar loop is unchanged in the source. Its rows (arity 5 and the gated sparse case)
+still read a few percent slower. Moving that loop out of line scattered the arity 5
+rows over 0.89 to 1.09 instead of removing the drift, which suggests code placement;
+the attempt was dropped.
 
 ## Code generation
 
 The four-input rows keep eight accumulator vectors in registers with no vector
 spill on AVX2, AVX-512 and NEON, and hold no fused multiply-add. No AVX2 body holds
-an EVEX-only operand, which `scripts/check-runtime-simd-dispatch.py` now checks. The
-text section of the benchmark binary grows by 219 KB (961 to 1180 KB), for 64 more
-bodies.
+an EVEX-only operand, which `scripts/check-runtime-simd-dispatch.py` now checks. The text
+section of the benchmark binary grows by 219 KB (961 to 1180 KB), for 64 more AVX2
+and AVX-512 bodies, and an uncached release build of the crate alone goes from 5.1 s
+to 11.5 s.
 
 ## Not verified
 
