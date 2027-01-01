@@ -3,9 +3,10 @@
 //! It runs one representative arithmetic body of each runtime-dispatched SIMD
 //! path: a `map_into` square root (the path tenferro's `sqrt` takes), a
 //! `zip_map2_into` sum, the contiguous-slice BLAS-1 kernels (`axpby`,
-//! `conj_dot`, `squared_norm` for all four dtypes), a chunk-replayed fused
-//! chain, the four-input fused `sqrt`/`rsqrt` specialization, both softmax
-//! dtypes and the `f32`/`f64` softmax row entries. A
+//! `conj_dot`, `squared_norm` for all four dtypes), the norm-reduction full
+//! and sweep kernels, a chunk-replayed fused chain, the four-input fused
+//! `sqrt`/`rsqrt` specialization, both softmax dtypes and the `f32`/`f64`
+//! softmax row entries. A
 //! baseline release build (no `-C target-cpu`) must hold AVX2 and AVX-512
 //! versions of each body; the script checks that in the disassembly. Running the
 //! binary checks only the results.
@@ -13,9 +14,9 @@
 use num_complex::{Complex32, Complex64};
 use strided_fused::{fused_elementwise_into, FusedInst, FusedOp, FusedPlan};
 use strided_kernel::{
-    axpby, conj_dot, map_into, reduce, reduce_axis_into, squared_norm, zip_map2_into,
-    ErasedRawStridedMut, ErasedRawStridedRef, ErasedReducePlan, Exec, KernelDType, ReduceOp,
-    StridedView, StridedViewMut,
+    abs_sum, axpby, conj_dot, map_into, norm, reduce, reduce_axis_into, squared_norm,
+    zip_map2_into, ErasedRawStridedMut, ErasedRawStridedRef, ErasedReducePlan, Exec, KernelDType,
+    ReduceOp, StridedView, StridedViewMut,
 };
 
 #[inline(always)]
@@ -387,6 +388,29 @@ fn main() {
     let mat_dims = [64usize, 64];
     let mat_strides = [1isize, 64];
     let mat_view = StridedView::<f64>::new(&x, &mat_dims, &mat_strides, 0).unwrap();
+
+    // Norm reductions: full contiguous leaves (`FoldSlice` / `FoldSliceFast`)
+    // and partial sweep / outputs paths (`SweepRun` / `FoldSliceFast`).
+    let full_abs = abs_sum(&mat_view, &[0, 1], Exec::serial()).unwrap();
+    assert_eq!(full_abs.data()[0], x.iter().map(|v| v.abs()).sum::<f64>());
+    let axis1_abs = abs_sum(&mat_view, &[1], Exec::serial()).unwrap();
+    assert_eq!(
+        axis1_abs.data()[3],
+        (0..64).map(|j| x[3 + j * 64].abs()).sum::<f64>()
+    );
+    let full_norm = norm(&mat_view, &[0, 1], Exec::serial()).unwrap();
+    assert!((full_norm.data()[0] - x.iter().map(|v| v * v).sum::<f64>().sqrt()).abs() < 1e-9);
+    let axis0_norm = norm(&mat_view, &[0], Exec::serial()).unwrap();
+    assert!(axis0_norm.data()[3] > 0.0 && axis0_norm.data()[3].is_finite());
+    // A tiny value triggers the full-reduction per-leaf bucket fallback
+    // (`FoldSlice`).
+    let tiny: Vec<f64> = (0..n)
+        .map(|index| if index == 0 { 1e-200 } else { 1.0 })
+        .collect();
+    let tiny_view = StridedView::<f64>::new(&tiny, &[n], &[1], 0).unwrap();
+    let tiny_norm = norm(&tiny_view, &[0], Exec::serial()).unwrap();
+    assert!(tiny_norm.data()[0] > 0.0 && tiny_norm.data()[0].is_finite());
+
     let typed_all_max = reduce(
         &mat_view,
         |v| v,

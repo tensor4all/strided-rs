@@ -81,8 +81,8 @@ A caller that wants its own thread budget builds a `Pool`, mints
 ## State of the code
 
 - The typed entries of `strided-basic` and `strided-perm` that can fan out are
-  pinned by type in `strided-basic/tests/threading_contract.rs`: 48 entries, of
-  which 47 take the token last and one (`parallel_map_reduce`) takes it second.
+  pinned by type in `strided-basic/tests/threading_contract.rs`: 53 entries, of
+  which 52 take the token last and one (`parallel_map_reduce`) takes it second.
   An entry that drops its token stops compiling. The pinned list is:
   - element-wise: `map_into`, `map_into_uninit_with_kernel`, `zip_map2_into`,
     `zip_map3_into`, `zip_map4_into`, `mul_into`, `mul_into_uninit`,
@@ -90,7 +90,8 @@ A caller that wants its own thread budget builds a `Pool`, mints
     `compare_into_uninit`, `batched_outer_product_into`,
     `batched_outer_product_into_uninit`;
   - in-place update: `map_update_into`, `zip_update2_into`, `zip_update3_into`;
-  - reduction: `reduce`, `zip_reduce`, `reduce_axis`, `reduce_axis_into`, `sum`;
+  - reduction: `reduce`, `zip_reduce`, `reduce_axis`, `reduce_axis_into`, `sum`,
+    `norm`, `norm_into`, `abs_sum`, `abs_sum_into`, `squared_norm_into`;
   - copy and scale: `copy_into`, `copy_into_col_major`, `copy_into_uninit`,
     `copy_scale_into`, `copy_conj_into`,
     `copy_transpose_scale_into`, and `strided-perm`'s `copy_into`,
@@ -123,7 +124,7 @@ A caller that wants its own thread budget builds a `Pool`, mints
 - `strided-basic/tests/threading_contract.rs` — a serial token never justifies a
   second worker for any kernel class; the two observed entries (`map_into`,
   `zip_map2_into`) run on the calling thread under `Exec::serial()` and off it
-  under a pooled token (when the `parallel` feature is on); and the 48 entries
+  under a pooled token (when the `parallel` feature is on); and the 53 entries
   above are pinned by their types.
 - `strided-basic/tests/copy_into_col_major_policy.rs` — `copy_into_col_major`
   must use the token it is handed: a large permutation copy under a four-slot
