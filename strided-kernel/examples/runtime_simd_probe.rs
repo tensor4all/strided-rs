@@ -498,43 +498,52 @@ fn probe_rows(like: &[f32]) {
     let n = like.len();
     let zeros = vec![0.0f32; n];
     let ones = vec![1.0f32; n];
-    // Contiguous rows, then tiled rows.
+    // Contiguous rows, then tiled rows, plain and log.
     for (inner, outer) in [(1, 64), (64, 1)] {
         let shape = AxisShape {
             inner,
             axis_len: 64,
             outer,
         };
-        let spec = SoftmaxRow { log: false };
-        let mut y = vec![MaybeUninit::<f32>::uninit(); n];
-        let mut scratch = vec![MaybeUninit::uninit(); 4 * n];
-        softmax_row_forward(
-            spec,
-            shape,
-            &zeros,
-            None,
-            &mut y,
-            &mut scratch,
-            Exec::serial(),
-        )
-        .unwrap();
-        // SAFETY: the forward wrote every element.
-        let y: Vec<f32> = y.iter().map(|v| unsafe { v.assume_init() }).collect();
-        assert_eq!(y[n - 1], 1.0 / 64.0);
-        let mut dx = vec![MaybeUninit::<f32>::uninit(); n];
-        softmax_row_vjp(
-            spec,
-            shape,
-            &y,
-            None,
-            &ones,
-            &mut dx,
-            &mut scratch,
-            Exec::serial(),
-        )
-        .unwrap();
-        // SAFETY: the VJP wrote every element.
-        assert_eq!(unsafe { dx[n - 1].assume_init() }, 0.0);
+        for log in [false, true] {
+            let spec = SoftmaxRow { log };
+            let mut y = vec![MaybeUninit::<f32>::uninit(); n];
+            let mut scratch = vec![MaybeUninit::uninit(); 4 * n];
+            softmax_row_forward(
+                spec,
+                shape,
+                &zeros,
+                None,
+                &mut y,
+                &mut scratch,
+                Exec::serial(),
+            )
+            .unwrap();
+            // SAFETY: the forward wrote every element.
+            let y: Vec<f32> = y.iter().map(|v| unsafe { v.assume_init() }).collect();
+            if !log {
+                assert_eq!(y[n - 1], 1.0 / 64.0);
+            }
+            let mut dx = vec![MaybeUninit::<f32>::uninit(); n];
+            softmax_row_vjp(
+                spec,
+                shape,
+                &y,
+                None,
+                &ones,
+                &mut dx,
+                &mut scratch,
+                Exec::serial(),
+            )
+            .unwrap();
+            // SAFETY: the VJP wrote every element.
+            let last_dx = unsafe { dx[n - 1].assume_init() };
+            if log {
+                assert!(last_dx.abs() < 1e-5);
+            } else {
+                assert_eq!(last_dx, 0.0);
+            }
+        }
     }
 }
 
