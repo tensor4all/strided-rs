@@ -1784,7 +1784,7 @@ fn long_row_split_threshold_boundary_f64() {
 // -------------------------------------- log VJP strip boundaries & dispatch-on/off identity
 
 /// Log-softmax VJP strip-mining (`LOG_VJP_EXP_BYTES`) and short-row batching
-/// (`LOG_VJP_BATCH_BYTES`) keep exact bitwise thread-count invariance across 1, 4, and 8
+/// (`LOG_VJP_BATCH_BYTES`) keep exact bitwise thread-count invariance across 1, 2, 4, and 8
 /// threads, monotonic scratch lengths, clean 1-region fallback, and special-value handling
 /// across strip boundaries (including `1024 x 1024` axis 0 and axis 1).
 fn log_vjp_strip_boundaries_and_thread_invariance<T: F>() {
@@ -1845,7 +1845,7 @@ fn log_vjp_strip_boundaries_and_thread_invariance<T: F>() {
         ] {
             let y = fwd(LOG, s, &x, mask, Exec::serial(), 1);
             let dx1 = vjp(LOG, s, &y, mask, &dy, Exec::serial(), 1);
-            for nt in [4usize, 8] {
+            for nt in [2usize, 4, 8] {
                 let exec = Exec::new(&pool, nt).unwrap();
                 let dxn = vjp(LOG, s, &y, mask, &dy, exec, nt);
                 assert_bits_eq(&dxn, &dx1, &format!("strip {s:?} mask={mname} nt={nt}"));
@@ -1986,4 +1986,40 @@ fn vjp_dispatch_on_matches_dispatch_off_bits_f32() {
 #[test]
 fn vjp_dispatch_on_matches_dispatch_off_bits_f64() {
     vjp_dispatch_on_matches_dispatch_off_bits::<f64>();
+}
+
+/// Split-row tiled forward with a column block wider than `LOG_VJP_EXP_BYTES` (`1 KiB`) and
+/// fewer tiled units than threads (`1281 x (split + 5)` `f64` at 10 threads: `block = 144`
+/// `f64` = `1152 B > 1 KiB`, `units = 9 < 10`) must size its staging buffer with
+/// `tiled_stage_len` (never `tiled_vjp_stage_len`) and match 1-thread results bit for bit for
+/// both plain and log softmax.
+#[test]
+fn split_tiled_forward_wide_block_matches_serial_bits_f64() {
+    let split = split_min_elems::<f64>();
+    let s = shape(1281, split + 5, 1);
+    let sched = Schedule::of::<f64>(s, 10);
+    assert!(
+        sched.block > super::super::softmax::log_vjp_exp_elems::<f64>(),
+        "test must exercise block > 1 KiB (got {})",
+        sched.block
+    );
+    assert!(
+        sched.units < 10,
+        "test must trigger split-tiled forward (units {} < 10)",
+        sched.units
+    );
+    let total = s.inner * s.axis_len * s.outer;
+    let x = rand(total, 0x6641, 6.0);
+    let pool = zero_cost_pool(10);
+    for spec in [PLAIN, LOG] {
+        let y1 = fwd(spec, s, &x, None, Exec::serial(), 1);
+        let exec = Exec::new(&pool, 10).unwrap();
+        let root = exec.ledger_root().unwrap();
+        let y10 = fwd(spec, s, &x, None, exec, 10);
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "split tiled fwd {s:?} {spec:?} must fan out"
+        );
+        assert_bits_eq(&y10, &y1, &format!("split tiled wide block {s:?} {spec:?}"));
+    }
 }

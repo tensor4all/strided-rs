@@ -22,10 +22,11 @@ const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 /// between `exp` and the subtract-multiply apply loop.
 const LOG_VJP_EXP_BYTES: usize = 1024;
 
-/// Maximum staging batch in bytes when combining multiple very short rows into one `exp` call
-/// during the log-softmax VJP (`2 KiB`: `256` `f64` or `512` `f32` elements). Amortizes `exp`
-/// dispatch overhead on narrow shapes (such as `16 x 16` or narrow-`inner` tiled rows) while
-/// staying well inside L1D.
+/// Maximum staging batch in bytes when combining multiple very short contiguous rows or
+/// consecutive `j` rows of a narrow-`inner` long tiled row (`axis_len > chunk_elems`) into one
+/// `exp` call during the log-softmax VJP (`2 KiB`: `256` `f64` or `512` `f32` elements).
+/// Amortizes `exp` dispatch overhead on narrow shapes (such as `16 x 16` contiguous or
+/// narrow-`inner` long tiled rows) while staying well inside L1D.
 const LOG_VJP_BATCH_BYTES: usize = 2048;
 
 /// Per-task staging stride in bytes for contiguous log-softmax VJP (`4 KiB`: one page per
@@ -90,10 +91,9 @@ fn tiled_vjp_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
 
 /// Per-task `exp` staging buffer stride for a contiguous log-softmax VJP.
 fn contiguous_vjp_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
-    let c = chunk_elems::<T>();
     let exp_cap = log_vjp_exp_elems::<T>();
     let stride = log_vjp_task_stride_elems::<T>();
-    if shape.axis_len > c || shape.axis_len >= exp_cap {
+    if shape.axis_len >= exp_cap {
         stride
     } else {
         let span = s.blocks.min(shape.outer) * shape.axis_len;
@@ -782,7 +782,7 @@ fn split_tiled_forward<T: Real>(
     let outer = shape.outer;
     let chunks = n.div_ceil(c);
     let rows = outer * inner;
-    let stage = tiled_vjp_stage_len::<T>(shape, sched);
+    let stage = tiled_stage_len::<T>(shape, sched);
     let total_units = sched.units * chunks;
     let p_slots = wide_len::<T>(chunks * rows);
     let r_slots = wide_len::<T>(rows);
@@ -1482,6 +1482,113 @@ fn tiled_forward<'m, T: Real>(
 
 // ---------------------------------------------------------------------------- VJP
 
+/// Run the split-row VJP path when `exec`, shape, and `scratch` qualify; returns `true` when
+/// handled so the caller skips whole-unit dispatch.
+#[allow(clippy::too_many_arguments)]
+fn try_split_vjp<T: RowFloat>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    sched: &Schedule,
+    len: usize,
+    y: &[T],
+    mask: Option<MaskRef<'_>>,
+    dy: &[T],
+    dx: &mut [MaybeUninit<T>],
+    scratch: &mut [MaybeUninit<T>],
+    dispatch: bool,
+    mut exec: Exec<'_>,
+) -> bool {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    if exec.is_serial() || n <= c || n <= split_min_elems::<T>() {
+        return false;
+    }
+    // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
+    // log VJP is dominated by its `exp` pass (`Transcendental`).
+    let est = if spec.log {
+        KernelClass::Transcendental.estimate(len)
+    } else {
+        KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
+    };
+    let width = split_width(&exec, est, 2);
+    if sched.units >= width {
+        return false;
+    }
+    let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, sched);
+    let min_need = if stage == 0 {
+        fixed
+    } else {
+        fixed.saturating_add(2usize.saturating_mul(stage))
+    };
+    if scratch.len() < min_need {
+        return false;
+    }
+    let task_cap = (scratch.len() - fixed)
+        .checked_div(stage)
+        .unwrap_or(usize::MAX);
+    let chunks = n.div_ceil(c);
+    let total_units = sched.units * chunks;
+    let eff_width = width.min(task_cap).min(total_units);
+    if eff_width <= sched.units {
+        return false;
+    }
+    if shape.inner == 1 {
+        split_contiguous_vjp(
+            spec,
+            shape,
+            y,
+            mask,
+            dy,
+            dx,
+            scratch,
+            eff_width,
+            dispatch,
+            exec.reborrow(),
+        );
+    } else {
+        split_tiled_vjp(
+            spec,
+            shape,
+            sched,
+            y,
+            mask,
+            dy,
+            dx,
+            scratch,
+            eff_width,
+            dispatch,
+            exec.reborrow(),
+        );
+    }
+    true
+}
+
+/// Dispatch one whole tiled VJP unit (short or long).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn run_tiled_vjp_unit<T: Real>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    sched: &Schedule,
+    u: usize,
+    y: &[T],
+    dy: &[T],
+    mask: Option<MaskRef<'_>>,
+    dx_ptr: SendPtr<MaybeUninit<T>>,
+    tmp: &mut [MaybeUninit<T>],
+) {
+    let unit = TiledUnit::new(shape, sched, u);
+    let ob = match &mask {
+        None => 0,
+        Some(m) => m.outer.at(unit.slab),
+    };
+    if shape.axis_len > chunk_elems::<T>() {
+        tiled_long_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
+    } else {
+        tiled_short_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
+    }
+}
+
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
@@ -1512,7 +1619,6 @@ pub fn softmax_row_vjp<T: RowFloat>(
     if len == 0 {
         return Ok(());
     }
-    let c = chunk_elems::<T>();
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
     let class = if spec.log {
@@ -1520,62 +1626,20 @@ pub fn softmax_row_vjp<T: RowFloat>(
     } else {
         KernelClass::Reduce
     };
-    if !exec.is_serial() && n > c && n > split_min_elems::<T>() {
-        // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
-        // log VJP is dominated by its `exp` pass (`Transcendental`).
-        let est = if spec.log {
-            KernelClass::Transcendental.estimate(len)
-        } else {
-            KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
-        };
-        let width = split_width(&exec, est, 2);
-        if sched.units < width {
-            let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
-            let min_need = if stage == 0 {
-                fixed
-            } else {
-                fixed.saturating_add(2usize.saturating_mul(stage))
-            };
-            if scratch.len() >= min_need {
-                let task_cap = (scratch.len() - fixed)
-                    .checked_div(stage)
-                    .unwrap_or(usize::MAX);
-                let chunks = n.div_ceil(c);
-                let total_units = sched.units * chunks;
-                let eff_width = width.min(task_cap).min(total_units);
-                if eff_width > sched.units {
-                    if shape.inner == 1 {
-                        split_contiguous_vjp(
-                            spec,
-                            shape,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            true,
-                            exec.reborrow(),
-                        );
-                    } else {
-                        split_tiled_vjp(
-                            spec,
-                            shape,
-                            &sched,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            true,
-                            exec.reborrow(),
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-        }
+    if try_split_vjp(
+        spec,
+        shape,
+        &sched,
+        len,
+        y,
+        mask,
+        dy,
+        dx,
+        scratch,
+        true,
+        exec.reborrow(),
+    ) {
+        return Ok(());
     }
     let per = per_task::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
     let dx_ptr = SendPtr(dx.as_mut_ptr());
@@ -1640,34 +1704,17 @@ pub fn softmax_row_vjp<T: RowFloat>(
                 // SAFETY: as in the forward.
                 let tmp = unsafe { slots(s_ptr, task * per, per) };
                 for u in u0..u1 {
-                    let unit = TiledUnit::new(shape, &sched, u);
-                    let ob = match &mask {
-                        None => 0,
-                        Some(m) => m.outer.at(unit.slab),
-                    };
-                    if n > c {
-                        tiled_long_vjp(
-                            SoftmaxRow { log: false },
-                            &unit,
-                            y,
-                            dy,
-                            mask,
-                            ob,
-                            dx_ptr,
-                            tmp,
-                        );
-                    } else {
-                        tiled_short_vjp(
-                            SoftmaxRow { log: false },
-                            &unit,
-                            y,
-                            dy,
-                            mask,
-                            ob,
-                            dx_ptr,
-                            tmp,
-                        );
-                    }
+                    run_tiled_vjp_unit(
+                        SoftmaxRow { log: false },
+                        shape,
+                        &sched,
+                        u,
+                        y,
+                        dy,
+                        mask,
+                        dx_ptr,
+                        tmp,
+                    );
                 }
             },
         ),
@@ -1684,34 +1731,17 @@ pub fn softmax_row_vjp<T: RowFloat>(
                 // SAFETY: as in the forward.
                 let tmp = unsafe { slots(s_ptr, task * per, per) };
                 for u in u0..u1 {
-                    let unit = TiledUnit::new(shape, &sched, u);
-                    let ob = match &mask {
-                        None => 0,
-                        Some(m) => m.outer.at(unit.slab),
-                    };
-                    if n > c {
-                        tiled_long_vjp(
-                            SoftmaxRow { log: true },
-                            &unit,
-                            y,
-                            dy,
-                            mask,
-                            ob,
-                            dx_ptr,
-                            tmp,
-                        );
-                    } else {
-                        tiled_short_vjp(
-                            SoftmaxRow { log: true },
-                            &unit,
-                            y,
-                            dy,
-                            mask,
-                            ob,
-                            dx_ptr,
-                            tmp,
-                        );
-                    }
+                    run_tiled_vjp_unit(
+                        SoftmaxRow { log: true },
+                        shape,
+                        &sched,
+                        u,
+                        y,
+                        dy,
+                        mask,
+                        dx_ptr,
+                        tmp,
+                    );
                 }
             },
         ),
@@ -2706,7 +2736,6 @@ pub(super) fn softmax_row_vjp_undispatched<T: RowFloat>(
     if len == 0 {
         return Ok(());
     }
-    let c = chunk_elems::<T>();
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
     let class = if spec.log {
@@ -2714,60 +2743,20 @@ pub(super) fn softmax_row_vjp_undispatched<T: RowFloat>(
     } else {
         KernelClass::Reduce
     };
-    if !exec.is_serial() && n > c && n > split_min_elems::<T>() {
-        let est = if spec.log {
-            KernelClass::Transcendental.estimate(len)
-        } else {
-            KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
-        };
-        let width = split_width(&exec, est, 2);
-        if sched.units < width {
-            let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
-            let min_need = if stage == 0 {
-                fixed
-            } else {
-                fixed.saturating_add(2usize.saturating_mul(stage))
-            };
-            if scratch.len() >= min_need {
-                let task_cap = (scratch.len() - fixed)
-                    .checked_div(stage)
-                    .unwrap_or(usize::MAX);
-                let chunks = n.div_ceil(c);
-                let total_units = sched.units * chunks;
-                let eff_width = width.min(task_cap).min(total_units);
-                if eff_width > sched.units {
-                    if shape.inner == 1 {
-                        split_contiguous_vjp(
-                            spec,
-                            shape,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            false,
-                            exec.reborrow(),
-                        );
-                    } else {
-                        split_tiled_vjp(
-                            spec,
-                            shape,
-                            &sched,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            false,
-                            exec.reborrow(),
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-        }
+    if try_split_vjp(
+        spec,
+        shape,
+        &sched,
+        len,
+        y,
+        mask,
+        dy,
+        dx,
+        scratch,
+        false,
+        exec.reborrow(),
+    ) {
+        return Ok(());
     }
     let per = per_task::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
     let dx_ptr = SendPtr(dx.as_mut_ptr());
@@ -2797,16 +2786,7 @@ pub(super) fn softmax_row_vjp_undispatched<T: RowFloat>(
                         contiguous_vjp_plain(n, r0, yg, dyg, dxg, |o| row_seg(&mask, o, n));
                     }
                 } else {
-                    let unit = TiledUnit::new(shape, &sched, u);
-                    let ob = match &mask {
-                        None => 0,
-                        Some(m) => m.outer.at(unit.slab),
-                    };
-                    if n > c {
-                        tiled_long_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
-                    } else {
-                        tiled_short_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
-                    }
+                    run_tiled_vjp_unit(spec, shape, &sched, u, y, dy, mask, dx_ptr, tmp);
                 }
             }
         },
