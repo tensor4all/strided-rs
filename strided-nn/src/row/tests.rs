@@ -21,6 +21,7 @@ mod softmax;
 pub(super) trait F: RowFloat + Copy + PartialEq + core::fmt::Debug {
     fn f(v: f64) -> Self;
     fn to(self) -> f64;
+    fn bits(self) -> u64;
 }
 impl F for f32 {
     fn f(v: f64) -> Self {
@@ -29,6 +30,9 @@ impl F for f32 {
     fn to(self) -> f64 {
         f64::from(self)
     }
+    fn bits(self) -> u64 {
+        u64::from(self.to_bits())
+    }
 }
 impl F for f64 {
     fn f(v: f64) -> Self {
@@ -36,6 +40,23 @@ impl F for f64 {
     }
     fn to(self) -> f64 {
         self
+    }
+    fn bits(self) -> u64 {
+        self.to_bits()
+    }
+}
+
+/// Assert two slices are bitwise identical via `to_bits()`.
+pub(super) fn assert_bits_eq<T: F>(got: &[T], want: &[T], ctx: &str) {
+    assert_eq!(got.len(), want.len(), "{ctx}: length mismatch");
+    for (k, (&g, &w)) in got.iter().zip(want).enumerate() {
+        assert_eq!(
+            g.bits(),
+            w.bits(),
+            "{ctx}: elem {k} differs ({g:?} [0x{:x}] vs {w:?} [0x{:x}])",
+            g.bits(),
+            w.bits()
+        );
     }
 }
 
@@ -100,4 +121,20 @@ pub(super) fn both_execs(mut f: impl FnMut(Exec<'_>, usize)) {
     f(Exec::serial(), 1);
     let pool = threadteam::Pool::builder().threads(4).build().unwrap();
     f(Exec::new(&pool, 4).unwrap(), 4);
+}
+
+/// A `threads`-worker pool with zero dispatch cost so small, fast regression tests always
+/// exercise the multi-thread split-row path at the requested budget.
+pub(super) fn zero_cost_pool(threads: usize) -> threadteam::Pool {
+    use threadteam::{DispatchCosts, DispatchKind, HostClass, WidthCosts};
+    let zero = WidthCosts::flat(core::time::Duration::ZERO);
+    let costs = DispatchCosts::for_class(HostClass::Generic)
+        .with(DispatchKind::Team, zero)
+        .with(DispatchKind::InPool, zero)
+        .with(DispatchKind::Outside, zero);
+    threadteam::Pool::builder()
+        .threads(threads)
+        .dispatch_costs(costs)
+        .build()
+        .unwrap()
 }

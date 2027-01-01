@@ -4,6 +4,24 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
+## Unreleased
+
+### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+
+- Add `CastFrom`, `cast_into` / `cast_into_uninit`, the dtype-erased one-shot
+  `erased_cast_into` / `erased_cast_into_uninit` entries, and
+  `validate_real_cast_to_i32` / `validate_real_cast_to_i64` over the shared
+  explicit-cast table. Refused values return the new `CastError`: a structured
+  `RefusedValue` carrying the `f64` value for float/complex sources,
+  `RefusedInt` carrying the exact `i64` value for integer sources, both with
+  source/target dtype labels, plus a `Strided(StridedError)` wrapper.
+  `StridedError` gains no variant, so the next release stays compatible with
+  0.19.6.
+- Real and complex values cast to `i32` or `i64` are range-checked by a fold
+  over contiguous runs, split through the execution token, before any write.
+- `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
+  the float casts, and nothing is written.
+
 ## 0.19.6
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.6

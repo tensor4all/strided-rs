@@ -1372,3 +1372,411 @@ fn batched_logs_match_single_rows_f32() {
 fn batched_logs_match_single_rows_f64() {
     batched_logs_match_single_rows::<f64>();
 }
+
+// --------------------------------------------------- long-row chunk split bitwise invariance
+
+/// Bitwise (exact `to_bits()`) thread-count invariance across 1, 2, 4 and 8 threads on fixed
+/// inputs for single long contiguous rows, few long contiguous rows (`outer < threads`), and
+/// narrow / wide tiled long rows, covering plain, log, masked-dense and masked-strided forms,
+/// forward and VJP.
+fn long_row_bitwise_thread_invariance<T: F>() {
+    let split = split_min_elems::<T>();
+    let pool = zero_cost_pool(8);
+    let shapes = [
+        // Single long contiguous row above the split threshold (non-multiple of chunk size).
+        shape(1, split + 13, 1),
+        // Fewer long contiguous rows than threads (mirrors 262144x4 at 8 threads).
+        shape(1, split + 7, 3),
+        // Narrow-inner tiled long row (mirrors 4x262144 axis 1 at 8 threads).
+        shape(4, split + 11, 1),
+    ];
+    for s in shapes {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(n, (n as u64) ^ 0x51a7, 6.0));
+        let dy = conv::<T>(&rand(n, (n as u64) ^ 0x9b3d, 1.5));
+        let dense_bits: Vec<u8> = (0..n).map(|k| u8::from(k % 7 != 3)).collect();
+        let dense_mask = MaskRef {
+            data: &dense_bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        let strided_bits: Vec<u8> = dense_bits.iter().flat_map(|&b| [b, 1 - b]).collect();
+        let strided_mask = MaskRef {
+            data: &strided_bits,
+            inner: Map::Linear(2),
+            axis_stride: 2 * s.inner,
+            outer: Map::Linear(2 * s.inner * s.axis_len),
+        };
+        let masks: [(&str, Option<MaskRef<'_>>); 3] = [
+            ("none", None),
+            ("dense", Some(dense_mask)),
+            ("strided", Some(strided_mask)),
+        ];
+        for spec in [PLAIN, LOG] {
+            for (mname, mask) in masks {
+                let y1 = fwd(spec, s, &x, mask, Exec::serial(), 1);
+                let dx1 = vjp(spec, s, &y1, mask, &dy, Exec::serial(), 1);
+                for nt in [2usize, 4, 8] {
+                    let mut exec = Exec::new(&pool, nt).unwrap();
+                    let root = exec.ledger_root().unwrap();
+                    let yn = fwd(spec, s, &x, mask, exec.reborrow(), nt);
+                    let after_fwd = threadteam::ledger::installs(root);
+                    assert!(
+                        after_fwd > 0,
+                        "fwd {s:?} {spec:?} mask={mname} nt={nt} must fan out"
+                    );
+                    assert_bits_eq(
+                        &yn,
+                        &y1,
+                        &format!("fwd {s:?} {spec:?} mask={mname} nt={nt}"),
+                    );
+                    let dxn = vjp(spec, s, &y1, mask, &dy, exec, nt);
+                    assert!(
+                        threadteam::ledger::installs(root) > after_fwd,
+                        "vjp {s:?} {spec:?} mask={mname} nt={nt} must fan out"
+                    );
+                    assert_bits_eq(
+                        &dxn,
+                        &dx1,
+                        &format!("vjp {s:?} {spec:?} mask={mname} nt={nt}"),
+                    );
+                }
+            }
+        }
+    }
+    // Wider tiled long row (`inner > narrow_floor`, `sched.units < 8`) exercises the non-batched
+    // split-tiled path for both `f32` (`inner = 129`) and `f64` (`inner = 65`).
+    let wide_inner = (512 / core::mem::size_of::<T>()).max(16) + 1;
+    let s = shape(wide_inner, split + 5, 1);
+    let n = s.inner * s.axis_len * s.outer;
+    let x = conv::<T>(&rand(n, 0x3333, 5.0));
+    let dy = conv::<T>(&rand(n, 0x4444, 1.0));
+    let bits: Vec<u8> = (0..n).map(|k| u8::from(k % 5 != 2)).collect();
+    let mask = MaskRef {
+        data: &bits,
+        inner: Map::Linear(1),
+        axis_stride: s.inner,
+        outer: Map::Linear(s.inner * s.axis_len),
+    };
+    for spec in [PLAIN, LOG] {
+        for m in [None, Some(mask)] {
+            let y1 = fwd(spec, s, &x, m, Exec::serial(), 1);
+            let dx1 = vjp(spec, s, &y1, m, &dy, Exec::serial(), 1);
+            let mut exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, m, exec.reborrow(), 4);
+            let after_fwd = threadteam::ledger::installs(root);
+            assert!(after_fwd > 0, "wide tiled fwd {s:?} {spec:?} must fan out");
+            assert_bits_eq(&y4, &y1, &format!("wide tiled fwd {s:?} {spec:?}"));
+            let dx4 = vjp(spec, s, &y1, m, &dy, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > after_fwd,
+                "wide tiled vjp {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&dx4, &dx1, &format!("wide tiled vjp {s:?} {spec:?}"));
+        }
+    }
+}
+
+#[test]
+fn long_row_bitwise_thread_invariance_f32() {
+    long_row_bitwise_thread_invariance::<f32>();
+}
+
+#[test]
+fn long_row_bitwise_thread_invariance_f64() {
+    long_row_bitwise_thread_invariance::<f64>();
+}
+
+/// Confirm that a single long contiguous row and a narrow-inner tiled long row actually fan out
+/// across threads on a multi-thread `Exec` (observed via `threadteam::ledger::installs`), while
+/// producing bit-identical results to 1 thread.
+#[test]
+fn single_long_row_fans_out_and_matches_serial_bits() {
+    let pool = zero_cost_pool(4);
+    for s in [shape(1, 262_144, 1), shape(4, 65_536, 1)] {
+        let n = s.inner * s.axis_len * s.outer;
+        let x = rand(n, 42, 5.0);
+        let dy = rand(n, 43, 1.0);
+        for spec in [PLAIN, LOG] {
+            let y1 = fwd(spec, s, &x, None, Exec::serial(), 1);
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, None, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "fwd {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&y4, &y1, &format!("fanout fwd {s:?} {spec:?}"));
+
+            let dx1 = vjp(spec, s, &y1, None, &dy, Exec::serial(), 1);
+            let exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let dx4 = vjp(spec, s, &y1, None, &dy, exec, 4);
+            assert!(
+                threadteam::ledger::installs(root) > 0,
+                "vjp {s:?} {spec:?} must fan out"
+            );
+            assert_bits_eq(&dx4, &dx1, &format!("fanout vjp {s:?} {spec:?}"));
+        }
+    }
+}
+
+/// Special values (`-0.0` vs `+0.0`, `NaN`, `-inf`, masked-out `NaN`/`+inf`) across chunk
+/// boundaries produce identical bits at 1 and 4 threads on contiguous and tiled long rows.
+#[test]
+fn long_row_special_values_bitwise_thread_invariance() {
+    let c = chunk_elems::<f64>();
+    let n = split_min_elems::<f64>() + 5;
+    let pool = zero_cost_pool(4);
+    for s in [shape(1, n, 1), shape(3, n, 1)] {
+        let total = s.inner * s.axis_len * s.outer;
+        // Case 1: signed zero max (`-0.0` in chunk 0, `+0.0` in chunk 1), rest `-inf`.
+        let mut x_zero = vec![f64::NEG_INFINITY; total];
+        for i in 0..s.inner {
+            x_zero[idx(s, i, 0, 0)] = -0.0;
+            x_zero[idx(s, i, c, 0)] = 0.0;
+        }
+        // Case 2: kept `NaN` in chunk 1.
+        let mut x_nan = rand(total, 77, 3.0);
+        x_nan[idx(s, 0, c + 1, 0)] = f64::NAN;
+        // Case 3: all `-inf`.
+        let x_ninf = vec![f64::NEG_INFINITY; total];
+        // Case 4: masked-out `NaN` and `+inf` across chunks.
+        let mut x_masked = rand(total, 88, 3.0);
+        let mut bits = vec![1u8; total];
+        for i in 0..s.inner {
+            let p0 = idx(s, i, 3, 0);
+            let p1 = idx(s, i, c + 2, 0);
+            x_masked[p0] = f64::NAN;
+            x_masked[p1] = f64::INFINITY;
+            bits[p0] = 0;
+            bits[p1] = 0;
+        }
+        let m = MaskRef {
+            data: &bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        let dy = rand(total, 99, 1.0);
+        for (name, x, mask) in [
+            ("signed_zero", &x_zero, None),
+            ("nan", &x_nan, None),
+            ("all_ninf", &x_ninf, None),
+            ("masked_nan_inf", &x_masked, Some(m)),
+        ] {
+            for spec in [PLAIN, LOG] {
+                let y1 = fwd(spec, s, x, mask, Exec::serial(), 1);
+                let mut exec = Exec::new(&pool, 4).unwrap();
+                let y4 = fwd(spec, s, x, mask, exec.reborrow(), 4);
+                assert_bits_eq(&y4, &y1, &format!("{name} fwd {s:?} {spec:?}"));
+                let dx1 = vjp(spec, s, &y1, mask, &dy, Exec::serial(), 1);
+                let dx4 = vjp(spec, s, &y1, mask, &dy, exec, 4);
+                assert_bits_eq(&dx4, &dx1, &format!("{name} vjp {s:?} {spec:?}"));
+            }
+        }
+    }
+}
+
+/// Scratch length is monotonic in `budget`, a `budget = 8` buffer serves `Exec::serial()`, and a
+/// `budget = 1` buffer caps an 8-thread `Exec` cleanly to whole-unit mode with identical bits.
+#[test]
+fn long_row_scratch_budget_monotonicity_and_fallback() {
+    let c = chunk_elems::<f64>();
+    let split = split_min_elems::<f64>();
+    let pool = threadteam::Pool::builder().threads(8).build().unwrap();
+    for s in [
+        shape(1, split + 3, 1),
+        shape(1, split + 3, 3),
+        shape(4, split + 3, 1),
+        shape(256, c + 3, 1),
+    ] {
+        let total = s.inner * s.axis_len * s.outer;
+        let x = rand(total, 101, 4.0);
+        let dy = rand(total, 102, 1.0);
+        for spec in [PLAIN, LOG] {
+            for entry in [SoftmaxEntry::Forward, SoftmaxEntry::Vjp] {
+                let mut prev = 0;
+                for b in [1usize, 2, 4, 8] {
+                    let need = softmax_row_scratch_len::<f64>(spec, s, entry, b);
+                    assert!(
+                        need >= prev,
+                        "non-monotonic scratch for {s:?} {spec:?} {entry:?}: b={b} got {need} < {prev}"
+                    );
+                    prev = need;
+                }
+            }
+            // `budget = 8` scratch works with serial `Exec`.
+            let mut y_ser = uninit::<f64>(total);
+            let mut sc8 = uninit::<f64>(softmax_row_scratch_len::<f64>(
+                spec,
+                s,
+                SoftmaxEntry::Forward,
+                8,
+            ));
+            softmax_row_forward(spec, s, &x, None, &mut y_ser, &mut sc8, Exec::serial()).unwrap();
+            let y_ser = unsafe { assume(&y_ser) };
+
+            // `budget = 1` scratch works with 8-thread `Exec` (fallback) and matches bits.
+            let mut y_fb = uninit::<f64>(total);
+            let mut sc1 = uninit::<f64>(softmax_row_scratch_len::<f64>(
+                spec,
+                s,
+                SoftmaxEntry::Forward,
+                1,
+            ));
+            let mut exec = Exec::new(&pool, 8).unwrap();
+            softmax_row_forward(spec, s, &x, None, &mut y_fb, &mut sc1, exec.reborrow()).unwrap();
+            let y_fb = unsafe { assume(&y_fb) };
+            assert_bits_eq(&y_fb, &y_ser, &format!("fwd fallback {s:?} {spec:?}"));
+
+            let mut dx_ser = uninit::<f64>(total);
+            let mut sv8 = uninit::<f64>(softmax_row_scratch_len::<f64>(
+                spec,
+                s,
+                SoftmaxEntry::Vjp,
+                8,
+            ));
+            softmax_row_vjp(
+                spec,
+                s,
+                &y_ser,
+                None,
+                &dy,
+                &mut dx_ser,
+                &mut sv8,
+                Exec::serial(),
+            )
+            .unwrap();
+            let dx_ser = unsafe { assume(&dx_ser) };
+
+            let mut dx_fb = uninit::<f64>(total);
+            let mut sv1 = uninit::<f64>(softmax_row_scratch_len::<f64>(
+                spec,
+                s,
+                SoftmaxEntry::Vjp,
+                1,
+            ));
+            softmax_row_vjp(spec, s, &y_ser, None, &dy, &mut dx_fb, &mut sv1, exec).unwrap();
+            let dx_fb = unsafe { assume(&dx_fb) };
+            assert_bits_eq(&dx_fb, &dx_ser, &format!("vjp fallback {s:?} {spec:?}"));
+        }
+    }
+}
+
+/// A 1-thread pool (`width == 1`) stays on the whole-unit long-row softmax path (zero pool
+/// installs) and matches `Exec::serial()` bit-for-bit, and `f32` forward `f64` summation (#649)
+/// preserves small terms identically under 4-thread chunk splitting on contiguous and tiled long
+/// rows.
+#[test]
+fn long_row_softmax_width1_and_f32_wide_sum_split() {
+    let pool1 = zero_cost_pool(1);
+    let pool4 = zero_cost_pool(4);
+    let n = split_min_elems::<f32>() + 1;
+    for s in [shape(1, n, 1), shape(2, n, 1)] {
+        let total = s.inner * s.axis_len * s.outer;
+        let mut x = vec![-17.0f32; total];
+        for i in 0..s.inner {
+            x[idx(s, i, 0, 0)] = 0.0;
+        }
+        let dy = conv::<f32>(&rand(total, 0x9911, 1.0));
+        let sum = 1.0f64 + (s.axis_len - 1) as f64 * (-17.0f64).exp();
+        let want_plain = 1.0 / sum;
+        let want_log = -sum.ln();
+        for spec in [PLAIN, LOG] {
+            let y_ser = fwd(spec, s, &x, None, Exec::serial(), 1);
+            let dx_ser = vjp(spec, s, &y_ser, None, &dy, Exec::serial(), 1);
+
+            let mut e1 = Exec::new(&pool1, 1).unwrap();
+            let root1 = e1.ledger_root().unwrap();
+            let y1 = fwd(spec, s, &x, None, e1.reborrow(), 4);
+            let dx1 = vjp(spec, s, &y_ser, None, &dy, e1, 4);
+            assert_eq!(
+                threadteam::ledger::installs(root1),
+                0,
+                "width==1 softmax must not fan out for {s:?} {spec:?}"
+            );
+            assert_bits_eq(&y1, &y_ser, &format!("w1 sm fwd {s:?} {spec:?}"));
+            assert_bits_eq(&dx1, &dx_ser, &format!("w1 sm vjp {s:?} {spec:?}"));
+
+            let mut e4 = Exec::new(&pool4, 4).unwrap();
+            let root4 = e4.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, None, e4.reborrow(), 4);
+            assert!(
+                threadteam::ledger::installs(root4) > 0,
+                "4-thread split must fan out for {s:?} {spec:?}"
+            );
+            assert_bits_eq(&y4, &y_ser, &format!("w4 sm fwd {s:?} {spec:?}"));
+            let want = if spec.log { want_log } else { want_plain };
+            for i in 0..s.inner {
+                let at = idx(s, i, 0, 0);
+                assert!(
+                    (f64::from(y4[at]) - want).abs() <= 5e-7,
+                    "{s:?} {spec:?} split f32 wide sum lost small terms: {} vs {want}",
+                    y4[at]
+                );
+            }
+            let dx4 = vjp(spec, s, &y_ser, None, &dy, e4, 4);
+            assert_bits_eq(&dx4, &dx_ser, &format!("w4 sm vjp {s:?} {spec:?}"));
+        }
+    }
+}
+
+/// The long-row thread split starts only above `ROW_SPLIT_MIN_BYTES`: at the
+/// threshold the call stays on the whole-unit path (zero pool installs), one
+/// element above it fans out, and both match `Exec::serial()` bit for bit.
+fn long_row_split_threshold_boundary<T: F>() {
+    let split = split_min_elems::<T>();
+    let pool = zero_cost_pool(4);
+    for (n, splits) in [(split, false), (split + 1, true)] {
+        let s = shape(1, n, 1);
+        let x = conv::<T>(&rand(n, 0x661, 4.0));
+        let dy = conv::<T>(&rand(n, 0x662, 1.0));
+        for spec in [PLAIN, LOG] {
+            let y_ser = fwd(spec, s, &x, None, Exec::serial(), 1);
+            let dx_ser = vjp(spec, s, &y_ser, None, &dy, Exec::serial(), 1);
+            let mut exec = Exec::new(&pool, 4).unwrap();
+            let root = exec.ledger_root().unwrap();
+            let y4 = fwd(spec, s, &x, None, exec.reborrow(), 4);
+            let after_fwd = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_fwd > 0,
+                    "fwd {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_fwd, 0,
+                    "fwd {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&y4, &y_ser, &format!("threshold fwd n={n} {spec:?}"));
+            let dx4 = vjp(spec, s, &y_ser, None, &dy, exec, 4);
+            let after_vjp = threadteam::ledger::installs(root);
+            if splits {
+                assert!(
+                    after_vjp > after_fwd,
+                    "vjp {n} {spec:?} must split above the threshold"
+                );
+            } else {
+                assert_eq!(
+                    after_vjp, after_fwd,
+                    "vjp {n} {spec:?} must stay whole-unit at the threshold"
+                );
+            }
+            assert_bits_eq(&dx4, &dx_ser, &format!("threshold vjp n={n} {spec:?}"));
+        }
+    }
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f32() {
+    long_row_split_threshold_boundary::<f32>();
+}
+
+#[test]
+fn long_row_split_threshold_boundary_f64() {
+    long_row_split_threshold_boundary::<f64>();
+}

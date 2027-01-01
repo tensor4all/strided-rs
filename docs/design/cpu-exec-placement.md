@@ -59,7 +59,9 @@ there. This page records only what is specific to the strided crates.
   picks the blocking plan, and the axis minimums (`AXIS_SWEEP_MIN_LEN`,
   `strided-basic/src/reduce_view.rs:26`; `AXIS_RUN_KERNEL_MIN_LEN` and
   `AXIS_OUTPUT_BLOCK_MIN_LEN`, `strided-basic/src/erased/reduce_kernel.rs:31,35`)
-  pick a leaf kernel.
+  pick a leaf kernel. The `strided-nn` long-row split minimum (`ROW_SPLIT_MIN_BYTES`,
+  128 KiB) likewise selects the split-row path over the whole-unit long-row path;
+  the token still decides its width.
 - `sections` is the number of dispatches the entry performs: 1 for a flat entry
   (`for_ranges`: copies, fills, the permutation engine, axis-chunked kernels,
   tiled plan replays),

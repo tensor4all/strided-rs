@@ -30,7 +30,8 @@ depend on one another.
 - Batched outer product (`batched_outer_product_into`,
   `plan_lazy_outer_product` / `LazyOuterProductLayout`)
 - Runtime-selected one-shot entries for callers that have no plan to reuse:
-  `erased_map_into`, `erased_zip_into`, `erased_broadcast_mul_into_uninit`,
+  `erased_map_into`, `erased_zip_into`, `erased_cast_into`,
+  `erased_cast_into_uninit`, `erased_broadcast_mul_into_uninit`,
   `erased_select_into_uninit`, `erased_clamp_into_uninit`,
   `erased_compare_into_uninit`
 - Utility ops (`copy_into`, `add_acc`, `dot`, `sum`, `symmetrize_into`)
