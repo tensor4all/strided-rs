@@ -57,7 +57,7 @@ tensor4all/strided-rs-benchmark-suite#90, and the host governor is `powersave` w
   baseline target release profile, `threadteam` pool width asserted (`1` and `4`).
 - Affinity: benchmark process `taskset -c 0-7`; observing agent process pinned to `8-23` for
   the run. Load average about `1.4`. Date: 2027-01-02 JST.
-- Baseline source `bfd4f4421c82`; candidate code `fcd6abc588e888afed3c4ab6ac0ffca7babb163d`.
+- Baseline source `bfd4f4421c82`; candidate code `04c0224eaccc1ad9fd1ab6a8350ba0c02ee89cb7`.
 - Commands (each run independently, `SAMPLES=11`):
 
 ```text
