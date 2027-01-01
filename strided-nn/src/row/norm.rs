@@ -1906,12 +1906,7 @@ fn accum_param_row<T: Real>(
 /// `(sum_i gr[i] * ((xr[i] - m[i]) * inv[i]), sum_i gr[i])` over eight fixed lanes, identical
 /// in order to two [`crate::real::lane_sum`] calls.
 #[inline(always)]
-fn lane_sum_param_wb_slice<T: Real>(
-    xr: &[T],
-    gr: &[T],
-    mean: Option<&[T]>,
-    inv: &[T],
-) -> (T, T) {
+fn lane_sum_param_wb_slice<T: Real>(xr: &[T], gr: &[T], mean: Option<&[T]>, inv: &[T]) -> (T, T) {
     let (mut aw, mut ab) = ([T::ZERO; 8], [T::ZERO; 8]);
     let (xc, xrem) = xr.as_chunks::<8>();
     let (gc, grem) = gr.as_chunks::<8>();
@@ -1925,8 +1920,7 @@ fn lane_sum_param_wb_slice<T: Real>(
                     ab[k] += g[k];
                 }
             }
-            for (k, (((&x, &g), &m), &iv)) in
-                xrem.iter().zip(grem).zip(mrem).zip(irem).enumerate()
+            for (k, (((&x, &g), &m), &iv)) in xrem.iter().zip(grem).zip(mrem).zip(irem).enumerate()
             {
                 aw[k] += g * ((x - m) * iv);
                 ab[k] += g;
@@ -1965,8 +1959,7 @@ fn lane_sum_param_w_slice<T: Real>(xr: &[T], gr: &[T], mean: Option<&[T]>, inv: 
                     aw[k] += g[k] * ((x[k] - m[k]) * iv[k]);
                 }
             }
-            for (k, (((&x, &g), &m), &iv)) in
-                xrem.iter().zip(grem).zip(mrem).zip(irem).enumerate()
+            for (k, (((&x, &g), &m), &iv)) in xrem.iter().zip(grem).zip(mrem).zip(irem).enumerate()
             {
                 aw[k] += g * ((x - m) * iv);
             }

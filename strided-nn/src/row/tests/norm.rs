@@ -960,15 +960,15 @@ fn param_vjp_bitwise_thread_invariance<T: F>() {
     let pool1 = zero_cost_pool(1);
     let pool8 = zero_cost_pool(8);
     let shapes = [
-        (shape(1, 16, 16), false),         // 16x16 axis 0 (single chunk, < COLUMN_BLOCK)
-        (shape(16, 16, 1), true),          // 16x16 axis 1 (single chunk, tiled)
-        (shape(128, 128, 1), true),        // tiled single chunk (mirrors 1024x1024 axis 1)
-        (shape(1, 4096, 4), true),         // contiguous single chunk (mirrors 262144x4 axis 0)
-        (shape(1, 8192, 1), true),         // single long row (mirrors 1048576x1 axis 0)
-        (shape(1, 256, 200), true),        // 2 chunks (< 8 threads), contiguous
-        (shape(1, 300, 300), true),        // 3 chunks (< 8 threads), non-power-of-two width
-        (shape(16, 64, 200), true),        // 2 chunks (< 8 threads), tiled
-        (shape(1, 128, 1024), true),       // 8 chunks (>= 8 threads), contiguous
+        (shape(1, 16, 16), false),   // 16x16 axis 0 (single chunk, < COLUMN_BLOCK)
+        (shape(16, 16, 1), true),    // 16x16 axis 1 (single chunk, tiled)
+        (shape(128, 128, 1), true),  // tiled single chunk (mirrors 1024x1024 axis 1)
+        (shape(1, 4096, 4), true),   // contiguous single chunk (mirrors 262144x4 axis 0)
+        (shape(1, 8192, 1), true),   // single long row (mirrors 1048576x1 axis 0)
+        (shape(1, 256, 200), true),  // 2 chunks (< 8 threads), contiguous
+        (shape(1, 300, 300), true),  // 3 chunks (< 8 threads), non-power-of-two width
+        (shape(16, 64, 200), true),  // 2 chunks (< 8 threads), tiled
+        (shape(1, 128, 1024), true), // 8 chunks (>= 8 threads), contiguous
     ];
     for (s, expect_fanout) in shapes {
         let len = s.inner * s.axis_len * s.outer;
@@ -1065,9 +1065,9 @@ fn param_vjp_bitwise_thread_invariance_f64() {
 fn param_vjp_single_chunk_large_shapes_fan_out_and_match_serial_bits() {
     let pool = zero_cost_pool(8);
     for s in [
-        shape(1024, 1024, 1),  // [1024, 1024] axis 1 (outer = 1)
-        shape(1, 262_144, 4),  // [262144, 4] axis 0 (outer = 4)
-        shape(1, 262_144, 1),  // long single row (outer = 1)
+        shape(1024, 1024, 1), // [1024, 1024] axis 1 (outer = 1)
+        shape(1, 262_144, 4), // [262144, 4] axis 0 (outer = 4)
+        shape(1, 262_144, 1), // long single row (outer = 1)
     ] {
         let len = s.inner * s.axis_len * s.outer;
         let rows = s.inner * s.outer;
