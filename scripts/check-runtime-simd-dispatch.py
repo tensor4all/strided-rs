@@ -8,12 +8,15 @@ inlined loop body once per SIMD level and picks one at run time
 in release mode with `RUSTFLAGS` cleared, so the build target is the x86-64
 baseline, runs it, and disassembles it. Each check names a dispatched body and one arithmetic
 instruction it must hold: the pulp `V4` version must use it on `zmm` registers
-and the `V3` version on `ymm` registers. A body that pulp calls without
+and the `V3` version on `ymm` registers, without an EVEX-encoded instruction or a
+mask register, which an AVX2 host cannot decode. The encoding is read from the
+instruction bytes: `{evex} vmulps %ymm1,%ymm0,%ymm0` and `vpternlogd` on low
+registers name no register that tells them apart. A body that pulp calls without
 inlining keeps the baseline instructions and fails the check.
 
 Run with `python3 scripts/check-runtime-simd-dispatch.py` on an x86-64 host with
-`objdump`. `--asm FILE` checks an existing `objdump -d --no-show-raw-insn -C`
-listing instead of building.
+`objdump`. `--asm FILE` checks an existing `objdump -d -C --insn-width=15` listing
+instead of building; the listing must hold the instruction bytes.
 """
 
 from __future__ import annotations
@@ -124,6 +127,9 @@ CHECKS = [
     ),
     ("strided_multilinear::simd::RowF64<", "vmulpd"),
     ("strided_multilinear::simd::RowF32<", "vmulps"),
+    # The widest row: four inputs, all of them lane slices.
+    ("strided_multilinear::simd::RowF64<4, 15>", "vmulpd"),
+    ("strided_multilinear::simd::RowF32<4, 15>", "vmulps"),
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
     ("strided_basic::reduce_view::SweepBlock<f64", "vcmpunordpd"),
     ("strided_basic::norm_reduce::FoldSlice<", "vaddpd"),
@@ -153,24 +159,52 @@ CHECKS = [
 
 LEVELS = [("V4", "zmm"), ("V3", "ymm")]
 
+# An AVX-512 instruction by its text: objdump's `{evex}` marker, or a mask register
+# (`kmovw` and its kind are VEX-encoded, so their bytes do not tell).
+AVX512_TEXT = re.compile(r"\{evex\}|%k[0-7]\b")
+
+# The prefixes that may precede EVEX: segment overrides and the address size.
+EVEX_MAY_FOLLOW = {"26", "2e", "36", "3e", "64", "65", "67"}
+
+# `  addr:<tab>bytes<tab>text`, the bytes as two-digit groups.
+INSTRUCTION = re.compile(r"^\s*[0-9a-f]+:\t((?:[0-9a-f]{2} )+)\s*\t(.*)$")
+
 FUNCTION = re.compile(r"^[0-9a-f]+ <(.*)>:$")
 
 
-def parse_functions(listing: str) -> dict[str, list[str]]:
-    """Map each function of an objdump listing to its instruction texts."""
-    functions: dict[str, list[str]] = {}
-    current: list[str] | None = None
+# One instruction: its encoding bytes and its text.
+Instruction = tuple[list[str], str]
+
+
+def parse_functions(listing: str) -> dict[str, list[Instruction]]:
+    """Map each function of an objdump listing to its instructions."""
+    functions: dict[str, list[Instruction]] = {}
+    current: list[Instruction] | None = None
     for line in listing.splitlines():
         match = FUNCTION.match(line)
         if match:
             current = functions.setdefault(match.group(1), [])
             continue
-        if current is not None and "\t" in line:
-            current.append(line.split("\t", 1)[1].strip())
+        if current is None or "\t" not in line:
+            continue
+        match = INSTRUCTION.match(line)
+        if match is None:
+            raise ValueError(f"no instruction bytes in the listing line {line!r}")
+        current.append((match.group(1).split(), match.group(2).strip()))
     return functions
 
 
-def failures(functions: dict[str, list[str]]) -> list[str]:
+def needs_avx512(instruction: Instruction) -> bool:
+    """Whether an AVX2 host cannot decode this instruction.
+
+    In 64-bit code 0x62 as the first byte after the prefixes is always EVEX.
+    """
+    encoding, text = instruction
+    opcode = next((byte for byte in encoding if byte not in EVEX_MAY_FOLLOW), None)
+    return opcode == "62" or AVX512_TEXT.search(text) is not None
+
+
+def failures(functions: dict[str, list[Instruction]]) -> list[str]:
     """Every (body, level) pair whose dispatched version lacks its instruction."""
     missing = []
     for body, instruction in CHECKS:
@@ -183,14 +217,22 @@ def failures(functions: dict[str, list[str]]) -> list[str]:
             found = any(
                 text.startswith(instruction) and register in text
                 for name in candidates
-                for text in functions[name]
+                for _, text in functions[name]
             )
+            if level == "V3":
+                missing += [
+                    f"{name}: a V3 body holds the AVX-512 instruction {entry[1]}"
+                    for name in candidates
+                    for entry in functions[name]
+                    if needs_avx512(entry)
+                ]
             if not found:
                 missing.append(
                     f"{body}: no {level} version uses {instruction} on {register} "
                     f"({len(candidates)} dispatched instances)"
                 )
-    return missing
+    # Two checks may name the same body.
+    return list(dict.fromkeys(missing))
 
 
 def build_probes() -> list[pathlib.Path]:
@@ -244,7 +286,7 @@ def main() -> int:
         for probe in build_probes():
             subprocess.run([str(probe)], check=True)
             listing += subprocess.run(
-                ["objdump", "-d", "--no-show-raw-insn", "-C", str(probe)],
+                ["objdump", "-d", "-C", "--insn-width=15", str(probe)],
                 check=True,
                 stdout=subprocess.PIPE,
                 text=True,

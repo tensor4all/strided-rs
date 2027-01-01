@@ -44,17 +44,23 @@ fn budget_split_is_bitwise_for_a_batched_and_a_shared_output() {
     // A `Batched` output splits by row; a `Shared` output is one unit of 4096
     // rows, so it splits across fixed block partials instead. Both must agree bit
     // for bit with the serial order, at a size where the gate really opens.
+    // Three inputs `w[0] * x[s] * other[s]` with a shared weight, and the same with
+    // `x` repeated as a fourth.
     let (batch, segments, u) = (4096usize, 8usize, 8usize);
-    let paths: Vec<PathSpec> = (0..segments)
-        .map(|segment| PathSpec {
-            segments: vec![segment as u32; 4],
-            coefficient: 1.0 + segment as f64,
-        })
-        .collect();
-    for (name, mode, rows) in [
-        ("batched", Mode::Batched, batch),
-        ("shared", Mode::Shared, 1),
+    let three = vec![0u32, 1, 2, 3];
+    let four = vec![0u32, 1, 2, 1, 3];
+    for (name, mode, rows, buffers) in [
+        ("batched", Mode::Batched, batch, &three),
+        ("shared", Mode::Shared, 1, &three),
+        ("batched, four inputs", Mode::Batched, batch, &four),
+        ("shared, four inputs", Mode::Shared, 1, &four),
     ] {
+        let paths: Vec<PathSpec> = (0..segments)
+            .map(|segment| PathSpec {
+                segments: vec![segment as u32; buffers.len()],
+                coefficient: 1.0 + segment as f64,
+            })
+            .collect();
         let weights = Buffer::dense([1, segments, u], Mode::Shared, payload(segments * u));
         let input = Buffer::dense(
             [batch, segments, u],
@@ -72,10 +78,8 @@ fn budget_split_is_bitwise_for_a_batched_and_a_shared_output() {
             inputs: vec![weights, input, other],
             outputs: vec![output],
             ops: vec![Op {
-                // A degree-2 operation: `w[0] * x[s] * other[s]`, so both inner
-                // operands are batched and the weight is shared.
-                buffers: vec![0, 1, 2, 3],
-                paths: paths.clone(),
+                buffers: buffers.clone(),
+                paths,
             }],
             expected: vec![],
         };

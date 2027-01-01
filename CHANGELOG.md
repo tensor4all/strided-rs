@@ -18,6 +18,17 @@ Per-release worklogs live in `docs/worklogs/`.
   `PARAM_CHUNK` outer chunk boundaries and merge chunk partials in ascending chunk order, so
   results remain bit-identical across thread counts.
 
+### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
+
+- Run four-input operations through the run-time dispatched SIMD row that one to
+  three inputs already used, for `f32` and `f64`, repeated and lane-strided
+  buffers and lane reductions included. Results are the same bits as before, and
+  the public API is unchanged.
+- `scratch_len` grows for a four-input operation with lane-strided inputs: one
+  tile per packed operand occurrence, as for one to three inputs. When
+  those operands hold more than two segments per path, the operation keeps the
+  scalar loop and the old figure.
+
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
 - Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`
@@ -47,6 +58,22 @@ Per-release worklogs live in `docs/worklogs/`.
   over contiguous runs, split through the execution token, before any write.
 - `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
   the float casts, and nothing is written.
+
+### `strided-nn`: one-pass LayerNorm input VJP reduction sums (strided-rs#650)
+
+- LayerNorm input VJP accumulates the three reduction sums (`mean(g)`,
+  `mean(g * xhat)`, `mean(xhat)`) in one pass on contiguous long rows, tiled
+  long rows, and the split path; contiguous norm, fused `norm_silu` and short
+  contiguous rows use `lane_sum3`, and short tiled rows accumulate per-column
+  sums in one pass. RMSNorm keeps its single sum. #646's semantics and #641's
+  large-offset accuracy are preserved (no test or tolerance loosened), and
+  results stay bitwise identical across thread counts (serial vs split) and
+  between fused `norm_silu` and composed norm + silu.
+- Five `f64` rows stay 5-6 % slower than the pre-#656 two-pass baseline and are
+  accepted: 16384-element rows at 1, 4 and 8 threads (1.053-1.055) and
+  1M-element rows at 4 and 8 threads (1.052 and 1.058). Faster elsewhere:
+  short rows 0.73 (`f32`) / 0.87 (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows
+  0.75/0.68/0.74 at 1/4/8 threads, `f64` 1M rows 0.89 at 1 thread.
 
 ## 0.19.6
 

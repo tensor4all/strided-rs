@@ -24,11 +24,20 @@ def load_module():
     return module
 
 
+# Encodings of the synthetic lines: any VEX or legacy one serves, and EVEX.
+VEX = "c5 fc 59 c1"
+EVEX = "62 f1 7c 28 59 c1"
+
+
 def listing(bodies: dict[str, list[str]]) -> str:
+    """An `objdump -d -C --insn-width=15` listing; a text may bring its own bytes."""
     lines = []
     for address, (name, instructions) in enumerate(bodies.items()):
         lines.append(f"{address:016x} <{name}>:")
-        lines += [f"  {address:x}:\t{text}" for text in instructions]
+        for text in instructions:
+            if "\t" not in text:
+                text = f"{VEX} \t{text}"
+            lines.append(f"  {address:x}:\t{text}")
         lines.append("")
     return "\n".join(lines)
 
@@ -64,6 +73,49 @@ def test_the_instruction_must_use_the_level_register(module) -> None:
     )
     missing = module.failures(module.parse_functions(text))
     assert any(body in line and "V4" in line for line in missing), missing
+
+
+def v3_failures(module, line: str) -> list[str]:
+    """What the check says when one V3 body of a passing listing also holds `line`."""
+    body, instruction = next(c for c in module.CHECKS if "RowF32<4, 15>" in c[0])
+    name = f"<pulp::x86::V3>::vectorize::imp::<Impl<{body}<f64>>>"
+    functions = module.parse_functions(full_listing(module))
+    assert any(text.startswith(instruction) for _, text in functions[name])
+    functions[name] += module.parse_functions(listing({name: [line]}))[name]
+    return module.failures(functions)
+
+
+def test_an_evex_encoding_on_low_registers_fails_a_v3_body(module) -> None:
+    # Real objdump 2.42 lines. Without the marker (older objdump), and for an
+    # instruction that has no VEX form, only the bytes tell.
+    for line in [
+        f"{EVEX} \t{{evex}} vmulps %ymm1,%ymm0,%ymm0",
+        f"{EVEX} \tvmulps %ymm1,%ymm0,%ymm0",
+        "62 f3 6d 28 25 d9 01 \tvpternlogd $0x1,%ymm1,%ymm2,%ymm3",
+        "62 b1 7c 28 59 c1 \tvmulps %ymm17,%ymm0,%ymm0",
+        "64 67 62 f1 7c 28 59 07 \t{evex} vmulps %fs:(%edi),%ymm0,%ymm0",
+        "c5 f8 93 c1 \tkmovw  %k1,%eax",
+    ]:
+        found = v3_failures(module, line)
+        assert len(found) == 1 and "AVX-512" in found[0], (line, found)
+
+
+def test_the_marker_alone_fails_a_v3_body(module) -> None:
+    found = v3_failures(module, "{evex} vmulps %ymm1,%ymm0,%ymm0")
+    assert len(found) == 1 and "{evex}" in found[0], found
+
+
+def test_an_evex_byte_past_the_opcode_is_no_evex_encoding(module) -> None:
+    assert v3_failures(module, "c5 fc 59 47 62 \tvmulps 0x62(%rdi),%ymm0,%ymm0") == []
+    assert v3_failures(module, "48 c7 c0 62 00 00 00 \tmov    $0x62,%rax") == []
+
+
+def test_a_listing_without_instruction_bytes_is_rejected(module) -> None:
+    try:
+        module.parse_functions("0000000000000000 <f>:\n   0:\tvmulps %ymm1,%ymm0,%ymm0")
+    except ValueError:
+        return
+    raise AssertionError("a listing without bytes cannot show the encoding")
 
 
 def main() -> int:
