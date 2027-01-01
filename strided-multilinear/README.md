@@ -200,9 +200,9 @@ shared weight; it is a batch reduction and follows the same fixed order.
 
 Building the descriptor from a polynomial (a separate descriptor-lowering crate),
 element-indexed inputs (`REPEATED` / `indexed_linear`), half precision, CUDA, and
-shared partial products for degree 2-3 operands. Operations with four or more
-operands take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`); one to
-three operands run a runtime-dispatched SIMD body.
+shared partial products for degree 2-3 operands. Operations with five or more
+inputs take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`); one to
+four inputs run a runtime-dispatched SIMD body.
 
 ## Divergences from the reference
 

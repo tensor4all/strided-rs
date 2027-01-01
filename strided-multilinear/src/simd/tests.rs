@@ -1,5 +1,5 @@
 //! The dispatched kernel's own contract: every (arity, mask) the executor can
-//! carry, against the scalar statement of `acc[i] = acc[i] + ((c·a_0)·a_1)·a_2`.
+//! carry, against the scalar statement of `acc[i] = acc[i] + ((c·a_0)·a_1)·…`.
 //!
 //! The mask is the only thing the dispatch selects by value, so each arity runs
 //! its whole mask space here; the lane count is 201 so every vector level runs at
@@ -29,12 +29,14 @@ macro_rules! check_arity {
         // Operand lanes differ per lane, and a splat operand is a *single* element
         // at its base, so the two sources carry different values: a mask that
         // selected the wrong source changes the result.
-        let pool: [Vec<$elem>; 3] = [
+        let pool: [Vec<$elem>; 4] = [
             (0..LANES).map(|i| 1.0 + i as $elem).collect(),
             (0..LANES).map(|i| 2.0 - i as $elem * 0.25).collect(),
             (0..LANES).map(|i| 0.5 + i as $elem * 0.125).collect(),
+            (0..LANES).map(|i| -1.5 + i as $elem * 0.0625).collect(),
         ];
-        let splats: [$elem; 3] = core::array::from_fn(|t| -0.5 + t as $elem * 0.25);
+        // Nonzero and distinct, so no mask's product vanishes or repeats another's.
+        let splats: [$elem; 4] = [-0.5, -0.25, 0.375, 0.625];
         let start: Vec<$elem> = (0..LANES).map(|i| i as $elem * 0.5).collect();
         for mask in [$($mask),+] {
             let mut bases = [core::ptr::null::<$elem>(); MAX_INPUTS];
@@ -87,9 +89,21 @@ fn every_mask_matches_the_scalar_order() {
     check_arity!(op_row_f64, f64, 1, [0, 1]);
     check_arity!(op_row_f64, f64, 2, [0, 1, 2, 3]);
     check_arity!(op_row_f64, f64, 3, [0, 1, 2, 3, 4, 5, 6, 7]);
+    check_arity!(
+        op_row_f64,
+        f64,
+        4,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
     check_arity!(op_row_f32, f32, 1, [0, 1]);
     check_arity!(op_row_f32, f32, 2, [0, 1, 2, 3]);
     check_arity!(op_row_f32, f32, 3, [0, 1, 2, 3, 4, 5, 6, 7]);
+    check_arity!(
+        op_row_f32,
+        f32,
+        4,
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    );
 }
 
 #[test]
@@ -159,15 +173,21 @@ fn the_reported_widths_are_real() {
 /// The per-segment mask test above pins the *mask*; this one pins the row loop the
 /// #498 rewrite moved inside the dispatch: the segment order, the path order within
 /// a segment, the per-path offset stride (`arity + 1` across the inputs' entries),
-/// and the two roundings of `((c·a_0)·a_1)·a_2` — payloads and coefficients are
+/// and the separate roundings of `((c·a_0)·a_1)·…` — payloads and coefficients are
 /// deliberately non-dyadic, so an FMA contraction or a re-association changes the
 /// bits and the comparison catches it.
 macro_rules! check_row_order {
-    ($name:ident, $elem:ty, $lanes:literal) => {{
+    ($name:ident, $elem:ty, $arity:literal, $lanes:literal) => {{
         let segments = 2usize;
         let paths = 5usize;
-        let arity = 3usize;
-        let slots = [[1usize, 0, 2], [0, 1, 1], [2, 2, 0], [1, 2, 0], [0, 0, 2]];
+        let arity = $arity as usize;
+        let slots = [
+            [1usize, 0, 2, 1],
+            [0, 1, 1, 2],
+            [2, 2, 0, 0],
+            [1, 2, 0, 2],
+            [0, 0, 2, 1],
+        ];
         let seg_starts: [u32; 2] = [0, 3];
         let seg_ends: [u32; 2] = [3, 5];
         let coefficients: [f64; 5] = [0.1, 0.3, -0.7, 1.0 / 3.0, 2.5e-3];
@@ -178,7 +198,8 @@ macro_rules! check_row_order {
                 .map(|index| ((index as f64 + 1.0).sqrt() * seed + index as f64 * 0.1) as $elem)
                 .collect()
         };
-        let operands: [Vec<$elem>; 3] = [payload(0.37), payload(-0.61), payload(1.13)];
+        let operands: [Vec<$elem>; 4] =
+            [payload(0.37), payload(-0.61), payload(1.13), payload(0.83)];
         // Per path: the three input slots, then the output's own segment offset --
         // the slot the scalar replay shares and the kernel skips.
         let mut offsets = Vec::with_capacity(paths * (arity + 1));
@@ -232,6 +253,8 @@ macro_rules! check_row_order {
 
 #[test]
 fn a_row_visits_every_segment_and_path_at_its_own_offset() {
-    check_row_order!(op_row_f64, f64, 201);
-    check_row_order!(op_row_f32, f32, 201);
+    check_row_order!(op_row_f64, f64, 3, 201);
+    check_row_order!(op_row_f32, f32, 3, 201);
+    check_row_order!(op_row_f64, f64, 4, 201);
+    check_row_order!(op_row_f32, f32, 4, 201);
 }

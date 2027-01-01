@@ -97,6 +97,17 @@ pub const BLOCK_ROWS: usize = 256;
 /// array, so the count is bounded rather than heap-allocated.
 pub const MAX_INPUTS: usize = 16;
 
+/// Most inputs an operation may have and still run through the dispatched lane
+/// kernel. The count is of inputs only: a four-input path holds five segment ids
+/// and five offsets, its output's included.
+///
+/// The one limit behind [`OpPlan::lanes`]. An operation inside it may have packed
+/// inputs, whose offsets are compiled in tile space; one outside it (no input at
+/// all, or more than this) replays the scalar loop on buffer-space offsets. The
+/// replay's arity match and the kernel's mask table in [`crate::simd`] cover
+/// exactly `1..=MAX_LANE_INPUTS`.
+const MAX_LANE_INPUTS: usize = 4;
+
 /// Outputs one plan may have; see [`MAX_INPUTS`].
 pub const MAX_OUTPUTS: usize = 8;
 
@@ -113,7 +124,7 @@ mod sealed {
     pub trait Sealed {
         /// One operation row through the dispatched lane kernel: for each output
         /// segment, for each of its paths, `acc[lane] = acc[lane] + ((c · x_0) ·
-        /// x_1) · x_2`, in plan order. The ISA is resolved once per replay and the
+        /// x_1) · …`, in plan order. The ISA is resolved once per replay and the
         /// path loop runs inside the dispatched body.
         ///
         /// # Safety
@@ -216,8 +227,8 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: arity one to three. Deeper operations take the general scalar
-    /// path in `accumulate`.
+    /// kernel: one to [`MAX_LANE_INPUTS`] inputs. Deeper operations, and one with
+    /// no input, take the general scalar path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
     /// one scalar broadcast over the lane axis rather than `u` lanes.
@@ -603,10 +614,10 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
 
             // The per-segment ranges below are `u32` path indices.
             u32::try_from(op_paths.len()).map_err(|_| StridedError::OffsetOverflow)?;
-            // One accumulator vector per path for arity one to three; deeper
-            // operations keep the general scalar loop, and they are also the ones
-            // that must not have their offsets rewritten (see `tiled` below).
-            let lanes = !op_inputs.is_empty() && op_inputs.len() <= 3;
+            // The lane kernel takes one to `MAX_LANE_INPUTS` inputs; the others
+            // keep the general scalar loop, and they are also the ones that must
+            // not have their offsets rewritten (see `tiled` below).
+            let lanes = (1..=MAX_LANE_INPUTS).contains(&op_inputs.len());
 
             // `sort_paths(-1)`: stable, by the output segment id.
             let mut order: Vec<usize> = (0..op_paths.len()).collect();
@@ -656,6 +667,8 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 if splat[input as usize] {
                     splat_mask |= 1 << position;
                 }
+                // Counted per occurrence, as the replay packs: an operand that
+                // repeats a buffer gets its own tile.
                 if lanes && packed[input as usize] {
                     let tile = dims[input as usize][1]
                         .checked_mul(u)
