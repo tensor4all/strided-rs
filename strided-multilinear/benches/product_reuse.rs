@@ -361,7 +361,7 @@ fn preselect_candidates<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
             let mut ctrl_cache = ControlCache::<T>::new();
             let mut ord_cache = OrderedCache::<T>::new(cfg);
             let mut out_ctrl = vec![vec![T::zero(); prob.outputs[0].data.len()]];
-            let mut out_ord = vec![vec![T::zero(); prob.outputs[0].data.len()]];
+            let mut out_ord = [vec![T::zero(); prob.outputs[0].data.len()]];
 
             let (paired, scratch_w, plan_b) = prob.with_call(
                 &mut out_ctrl,
@@ -456,7 +456,7 @@ fn preselect_candidates<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
             let mut ctrl_cache = ControlCache::<T>::new();
             let mut rea_cache = ReassocCache::<T>::new(cfg);
             let mut out_ctrl = vec![vec![T::zero(); prob.outputs[0].data.len()]];
-            let mut out_rea = vec![vec![T::zero(); prob.outputs[0].data.len()]];
+            let mut out_rea = [vec![T::zero(); prob.outputs[0].data.len()]];
 
             let (paired, scratch_w, plan_b, ref64, abs_sum) = prob.with_call(
                 &mut out_ctrl,
@@ -580,8 +580,8 @@ fn run_held_out_case<T: ScalarElem + OrderedDispatch + ReassocDispatch>(
     let mut rea_cache = ReassocCache::<T>::new(rea_cfg);
 
     let mut out_ctrl = vec![vec![T::zero(); prob.outputs[0].data.len()]];
-    let mut out_ord = vec![vec![T::zero(); prob.outputs[0].data.len()]];
-    let mut out_rea = vec![vec![T::zero(); prob.outputs[0].data.len()]];
+    let mut out_ord = [vec![T::zero(); prob.outputs[0].data.len()]];
+    let mut out_rea = [vec![T::zero(); prob.outputs[0].data.len()]];
 
     let label = format!("{}/{}/w{}", prob.name, T::NAME, workers);
 
@@ -840,8 +840,8 @@ fn run_suite<T: ScalarElem + OrderedDispatch + ReassocDispatch>(pool: &Pool, sam
         T::NAME
     );
     println!(
-        "{:<26} {:>9} {:>9} {:>20} | {:>9} {:>20} | {:>13} | {}",
-        "case", "ctrl us", "ord us", "ord/ctrl [95% CI]", "rea us", "rea/ctrl [95% CI]", "recv conv", "allocs"
+        "{:<26} {:>9} {:>9} {:>20} | {:>9} {:>20} | {:>13} | allocs",
+        "case", "ctrl us", "ord us", "ord/ctrl [95% CI]", "rea us", "rea/ctrl [95% CI]", "recv conv"
     );
 
     // Held-out graphs (independent of tuning graph).

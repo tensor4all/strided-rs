@@ -73,8 +73,8 @@ fn check_problem_all_treatments<T: ScalarElem + OrderedDispatch + ReassocDispatc
         };
 
         // 1) Control baseline (serial) + exact scalar oracle + independent f64 ref.
-        let mut out_ctrl_serial = vec![seed.clone()];
-        let mut out_oracle = vec![seed.clone()];
+        let mut out_ctrl_serial = [seed.clone()];
+        let mut out_oracle = [seed.clone()];
         let (ref64, abs_sum) = prob.with_call(
             &mut out_ctrl_serial,
             |spec, in_l, out_l, in_v, out_v_ctrl, topos| {
@@ -610,9 +610,9 @@ fn plan_key_cache_reuse_live_gather_and_invalidation() {
                       rc: &mut ReassocCache<f32>| {
         let map_ids = prob.map_ids();
         let e = prob.graph.num_edges();
-        let mut o_ctrl = vec![vec![0.0f32; prob.outputs[0].data.len()]];
-        let mut o_ord = vec![vec![0.0f32; prob.outputs[0].data.len()]];
-        let mut o_rea = vec![vec![0.0f32; prob.outputs[0].data.len()]];
+        let mut o_ctrl = [vec![0.0f32; prob.outputs[0].data.len()]];
+        let mut o_ord = [vec![0.0f32; prob.outputs[0].data.len()]];
+        let mut o_rea = [vec![0.0f32; prob.outputs[0].data.len()]];
         let (ref64, abs_sum) = prob.with_call(&mut o_ctrl, |spec, in_l, out_l, in_v, out_v, topos| {
             let ctrl = get_or_compile_control(cc, spec, in_l, out_l, &map_ids).unwrap();
             let ord = oc.get_or_compile(spec, in_l, out_l, &map_ids).unwrap();

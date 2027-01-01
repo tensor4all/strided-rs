@@ -7,19 +7,25 @@
 //! and zero to two scalar/broadcast operands writing a scattered output:
 //! 1. Groups paths into stable, contiguous CSR ranges:
 //!    `(vec_a, vec_b)` -> contiguous `PairUse` slice `(out_seg, term_range)`
-//!    -> contiguous `AngularTerm` slice `(scalar_operands, coeff)`.
+//!    -> contiguous `AngularTerm` slice `(scalar_operands, coeff)`, plus an
+//!    output-indexed view `out_seg -> (pair_id, triple_id)` for register-resident
+//!    output accumulation.
 //! 2. Processes ONLY present terms (never turns missing terms into `0 * x`).
 //! 3. Never materializes `[edges, num_pairs, C]` or a global dense coefficient cube.
 //! 4. Supports three grouped strategies (plus Control raw-paths baseline):
 //!    - `ScalarGroupOnly`: sums `b = Σ a * Y[e, j]` per `(i, k, o)` triple,
 //!      no `(i, k)` product reuse across outputs.
-//!    - `BoundedScratchTile`: computes each unique `(i, k)` product ONCE per
-//!      `(edge, ch_tile)` into a tiny L1-resident per-worker scratch
-//!      `[num_pairs, CH_TILE]` (e.g. `22 * 32 * 4B = 2.8 KiB`), then updates
-//!      L1-resident `[num_out_segs, CH_TILE]` accumulators.
+//!    - `BoundedScratchTile`: single pass over incoming edges per receiver (`E=1`
+//!      or fused `E=2` edge tile with 1-edge remainder); computes scalar factors
+//!      `b[0..num_triples]` once per edge, computes unique `(i, k)` products once
+//!      per `(edge, ch_chunk)` into a tiny L1-resident scratch `[E, num_pairs, 8*V]`
+//!      (~5.5-11 KiB), and updates each output segment with 8 SIMD vectors kept
+//!      in registers across all pairs writing that output (and across both edges
+//!      when `E=2`).
 //!    - `RegisterReuse`: groups co-occurring outputs into tiles of `O_TILE`
-//!      (`1, 2, 4`) kept in SIMD registers; computes each needed `(i, k)` product
-//!      once in registers and immediately updates all `O_TILE` outputs using it.
+//!      (`1, 2, 4`) kept in SIMD registers across the edge loop; computes each
+//!      needed `(i, k)` product in registers and immediately accumulates into all
+//!      outputs in the tile.
 //! 5. Keeps a scalar channel tail (`C % lanes != 0`) and a 1-edge remainder
 //!    (`edges % 2 != 0`).
 //! 6. Falls back to [`ControlPlan`] whenever the grouped shape is unsuitable.
@@ -29,10 +35,10 @@ use std::mem::size_of;
 
 use pulp::{Simd, WithSimd};
 use strided_basic::{Exec, RawStridedMut, RawStridedRef, RunIndex};
-use strided_multilinear::{IndexMode, Layout, SegPolyError, Spec, MAX_INPUTS};
+use strided_multilinear::{lane_width, IndexMode, Layout, SegPolyError, Spec, MAX_INPUTS};
 
 use super::control::ControlPlan;
-use super::key::{DType, LogicalIndexMode, MapId, PlanCache, PlanKey, StrideClass};
+use super::key::{LogicalIndexMode, MapId, PlanCache, PlanKey, StrideClass};
 use super::oracle::ScalarElem;
 
 /// Evaluation strategy for the reassociated grouped expression.
@@ -41,12 +47,13 @@ pub enum ReassocStrategy {
     /// Sum scalar angular factors per `(i, k, o)` triple; do NOT reuse `(i, k)`
     /// lane-vector products across outputs.
     ScalarGroupOnly,
-    /// Compute each unique `(i, k)` lane-vector product ONCE per `(edge, ch_tile)`
-    /// into a bounded L1-resident per-worker scratch `[num_pairs, CH_TILE]`.
+    /// Single pass over edges; compute unique `(i, k)` lane-vector products once
+    /// per `(edge, ch_chunk)` into a tiny bounded L1 scratch `[E, num_pairs, CHUNK]`
+    /// and accumulate each output in 8 SIMD registers.
     BoundedScratchTile,
-    /// Keep `O_TILE` output accumulators in SIMD registers; compute each needed
-    /// `(i, k)` product in registers and immediately accumulate into all outputs
-    /// in the tile that use it.
+    /// Keep `O_TILE` output accumulators in SIMD registers across edges; compute
+    /// each needed `(i, k)` product in registers and immediately accumulate into
+    /// all outputs in the tile that use it.
     RegisterReuse,
 }
 
@@ -66,19 +73,21 @@ pub struct ReassocConfig {
 impl Default for ReassocConfig {
     fn default() -> Self {
         Self {
-            strategy: ReassocStrategy::RegisterReuse,
+            strategy: ReassocStrategy::BoundedScratchTile,
             edge_tile: 2,
-            out_tile: 4,
+            out_tile: 1,
             allow_no_reuse: false,
         }
     }
 }
 
-/// Bounded channel tile width (elements) for `BoundedScratchTile` (128 B/row).
-const SCRATCH_CH_F32: usize = 32;
-const SCRATCH_CH_F64: usize = 16;
+/// Vectors kept in registers per output segment in `BoundedScratchTile`.
+const CHUNK_VECS: usize = 8;
 const MAX_SIMD_LANES: usize = 16;
-const MAX_CH_VECS: usize = 4;
+const MAX_CH_VECS: usize = 8;
+/// Max channel chunk width in elements (`8 * 16 = 128` for AVX-512 f32,
+/// `8 * 8 = 64` for AVX2 f32, `8 * 4 = 32` for AVX2 f64).
+const MAX_CHUNK_ELEMS: usize = CHUNK_VECS * MAX_SIMD_LANES;
 
 #[derive(Clone, Copy)]
 struct SyncPtr<T>(*mut T);
@@ -128,6 +137,13 @@ struct PairUse {
     out_seg: u32,
     term_start: u32,
     term_end: u32,
+}
+
+/// Output-indexed entry: output `o` accumulates `scalars[triple_id] * pair_buf[pair_id]`.
+#[derive(Clone, Copy, Debug)]
+struct OutUse {
+    pair_id: u16,
+    triple_id: u32,
 }
 
 /// One unique `(vec_a, vec_b)` vector product pair with a contiguous range of
@@ -201,6 +217,11 @@ struct FastReassoc<T> {
     terms: Vec<AngularTerm<T>>,
     uses: Vec<PairUse>,
     pairs: Vec<VecPair>,
+    /// Output-indexed CSR for single-pass register-resident output accumulation:
+    /// `out_use_starts[o]..out_use_ends[o]` slices `out_uses`.
+    out_use_starts: Vec<u32>,
+    out_use_ends: Vec<u32>,
+    out_uses: Vec<OutUse>,
     global_packed: Vec<PackedSeg>,
     reg_tiles: Vec<RegTile>,
     inactive_outputs: Vec<u32>,
@@ -249,6 +270,8 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
                 + f.terms.len() * size_of::<AngularTerm<T>>()
                 + f.uses.len() * size_of::<PairUse>()
                 + f.pairs.len() * size_of::<VecPair>()
+                + (f.out_use_starts.len() + f.out_use_ends.len()) * size_of::<u32>()
+                + f.out_uses.len() * size_of::<OutUse>()
                 + f.global_packed.len() * size_of::<PackedSeg>()
                 + f.inactive_outputs.len() * size_of::<u32>()
                 + reg_bytes
@@ -275,7 +298,6 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
         };
         match self.config.strategy {
             ReassocStrategy::ScalarGroupOnly | ReassocStrategy::RegisterReuse => {
-                // Up to 2 edges * max_tile_packed * max_chunk_lanes.
                 let chunk_lanes = MAX_CH_VECS * MAX_SIMD_LANES;
                 self.config
                     .edge_tile
@@ -283,13 +305,18 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
                     .saturating_mul(chunk_lanes)
             }
             ReassocStrategy::BoundedScratchTile => {
-                let ch_tile = match T::DTYPE {
-                    DType::F32 => SCRATCH_CH_F32,
-                    DType::F64 => SCRATCH_CH_F64,
-                };
-                // `[out_segs, ch_tile]` + `[num_pairs, ch_tile]` + `[global_packed, ch_tile]`
-                // (never `[edges, num_pairs, C]`!).
-                (f.out_segs + f.pairs.len() + f.global_packed.len()).saturating_mul(ch_tile)
+                // Single-pass bounded L1 scratch per worker:
+                // - `acc_tile`: `[out_segs, u]` ONLY when output is non-unit-stride (`!out_lane_unit`);
+                //   0 when output lanes are contiguous (accumulates directly in receiver row in L1)!
+                // - `pair_buf`: `[E, num_pairs, CHUNK_VECS * lane_width::<T>()]` (~11 KiB on AVX2!)
+                // - `pack_buf`: `[E, global_packed, u]` (packed ONCE per edge!)
+                // - `scalars`:  `[E, num_triples]` (computed ONCE per edge!)
+                let acc_elems = if f.out_lane_unit { 0 } else { f.out_segs * f.u };
+                let chunk_elems = (CHUNK_VECS * lane_width::<T>()).max(1);
+                let pair_elems = self.config.edge_tile * f.pairs.len() * chunk_elems;
+                let pack_elems = self.config.edge_tile * f.global_packed.len() * f.u;
+                let scalar_elems = self.config.edge_tile * f.uses.len();
+                acc_elems + pair_elems + pack_elems + scalar_elems
             }
         }
     }
@@ -332,6 +359,7 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
         self.execute(outputs, inputs, indexes, topologies, scratch, exec, false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn execute(
         &self,
         outputs: &mut [RawStridedMut<'_, T>],
@@ -379,7 +407,6 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
             };
         }
 
-        // Validate live gather indices (always read fresh at replay).
         let mut in_ptrs = [SyncConstPtr(core::ptr::null::<T>()); MAX_INPUTS];
         let mut in_idx = [RowIdx::Batched; MAX_INPUTS];
         for b in 0..fast.num_inputs {
@@ -455,17 +482,15 @@ impl<T: ScalarElem + ReassocDispatch> ReassocPlan<T> {
         }
 
         let per_worker = self.worker_scratch_elems();
-        let max_workers = if per_worker == 0 {
-            exec.budget().get()
-        } else {
-            let fit = scratch.len() / per_worker;
-            if fit == 0 {
+        let max_workers = match scratch.len().checked_div(per_worker) {
+            None => exec.budget().get(),
+            Some(0) => {
                 return Err(SegPolyError::ScratchTooSmall {
                     need: per_worker,
                     got: scratch.len(),
                 });
             }
-            fit.min(exec.budget().get())
+            Some(fit) => fit.min(exec.budget().get()),
         };
         let width = if exec.is_serial() {
             1
@@ -580,8 +605,6 @@ impl<T: ScalarElem + ReassocDispatch> ReassocCache<T> {
     }
 }
 
-/// Analyze `spec` and construct stable contiguous CSR ranges
-/// `(vec_a, vec_b) -> output -> angular terms` if suitable.
 fn try_build_reassoc<T: ScalarElem>(
     spec: &Spec<'_>,
     inputs: &[Layout<'_>],
@@ -621,9 +644,6 @@ fn try_build_reassoc<T: ScalarElem>(
         in_batch_strides[b] = layout.strides[0];
     }
 
-    // Group paths by `(pair_key, out_seg)` -> list of `AngularTerm`.
-    // Suitability: every operation must have exactly 2 non-splat (vector) inputs
-    // and 0..=2 splat (scalar) inputs.
     type PairKey = (u16, u32, u16, u32);
     let mut pair_order: Vec<PairKey> = Vec::new();
     let mut pair_map: HashMap<PairKey, usize> = HashMap::new();
@@ -637,8 +657,8 @@ fn try_build_reassoc<T: ScalarElem>(
         let mut vec_cnt = 0usize;
         let mut scl_pos = [0usize; 2];
         let mut scl_cnt = 0usize;
-        for t in 0..nin {
-            let buf = op.buffers[t] as usize;
+        for (t, &buf_u32) in op.buffers.iter().enumerate().take(nin) {
+            let buf = buf_u32 as usize;
             if in_classes[buf].is_splat() {
                 if scl_cnt >= 2 {
                     return (None, empty_counts);
@@ -665,8 +685,6 @@ fn try_build_reassoc<T: ScalarElem>(
             raw_paths += 1;
             let mut a_k = (a_buf, p.segments[vec_pos[0]]);
             let mut b_k = (b_buf, p.segments[vec_pos[1]]);
-            // Canonicalize commutative pair only when both operands come from the
-            // same buffer and logical index mode (e.g. `x[i] * x[j]`).
             if a_k.0 == b_k.0 && in_modes[a_k.0 as usize] == in_modes[b_k.0 as usize] && a_k > b_k {
                 core::mem::swap(&mut a_k, &mut b_k);
             }
@@ -729,7 +747,6 @@ fn try_build_reassoc<T: ScalarElem>(
         );
     }
 
-    // Build stable contiguous global CSR tables: `pairs -> uses -> terms`.
     let mut global_packed_map: HashMap<(u16, u32), u16> = HashMap::new();
     let mut global_packed: Vec<PackedSeg> = Vec::new();
     let mut intern_global_packed = |buf: u16, seg: u32| -> u16 {
@@ -750,8 +767,6 @@ fn try_build_reassoc<T: ScalarElem>(
         slot
     };
 
-    // Sort `pair_order` deterministically by `(a_buf, b_buf, b_seg, a_seg)` so
-    // contiguous ranges are stable across HashMap iteration order.
     let mut sorted_pair_indices: Vec<usize> = (0..num_pairs).collect();
     sorted_pair_indices.sort_by_key(|&i| {
         let (ab, asg, bb, bsg) = pair_order[i];
@@ -762,6 +777,7 @@ fn try_build_reassoc<T: ScalarElem>(
     let mut uses: Vec<PairUse> = Vec::with_capacity(num_triples);
     let mut pairs: Vec<VecPair> = Vec::with_capacity(num_pairs);
     let mut out_pair_sigs: Vec<Vec<(u16, u16, u32, usize)>> = vec![Vec::new(); out_segs];
+    let mut per_out_uses: Vec<Vec<OutUse>> = vec![Vec::new(); out_segs];
 
     for orig_pid in sorted_pair_indices {
         let (a_buf, a_seg, b_buf, b_seg) = pair_order[orig_pid];
@@ -770,10 +786,10 @@ fn try_build_reassoc<T: ScalarElem>(
         let new_pid = pairs.len();
         let use_start = uses.len() as u32;
 
-        // Sort output uses deterministically by `out_seg`.
         let mut triples = core::mem::take(&mut per_pair_triples[orig_pid]);
         triples.sort_by_key(|(o, _)| *o);
         for (out_seg, tlist) in triples {
+            let triple_id = uses.len() as u32;
             let term_start = terms.len() as u32;
             terms.extend(tlist);
             let term_end = terms.len() as u32;
@@ -783,6 +799,10 @@ fn try_build_reassoc<T: ScalarElem>(
                 term_end,
             });
             out_pair_sigs[out_seg as usize].push((a_buf, b_buf, b_seg, new_pid));
+            per_out_uses[out_seg as usize].push(OutUse {
+                pair_id: new_pid as u16,
+                triple_id,
+            });
         }
         let use_end = uses.len() as u32;
         pairs.push(VecPair {
@@ -799,13 +819,20 @@ fn try_build_reassoc<T: ScalarElem>(
         });
     }
 
-    // Partition active outputs into tiles of `config.out_tile`, deterministically
-    // ordering outputs by their primary `(a_buf, b_buf, b_seg)` affinity so
-    // co-occurring outputs land in the same tile and share `(vec_a * vec_b)`.
+    // Flatten output-indexed CSR: `out_seg -> [(pair_id, triple_id)]`.
+    let mut out_use_starts = Vec::with_capacity(out_segs);
+    let mut out_use_ends = Vec::with_capacity(out_segs);
+    let mut out_uses = Vec::with_capacity(num_triples);
+    for uses_o in per_out_uses.iter().take(out_segs) {
+        out_use_starts.push(out_uses.len() as u32);
+        out_uses.extend_from_slice(uses_o);
+        out_use_ends.push(out_uses.len() as u32);
+    }
+
     let mut active_outputs: Vec<u32> = Vec::new();
     let mut inactive_outputs: Vec<u32> = Vec::new();
-    for o in 0..out_segs {
-        if out_pair_sigs[o].is_empty() {
+    for (o, sigs) in out_pair_sigs.iter().enumerate().take(out_segs) {
+        if sigs.is_empty() {
             inactive_outputs.push(o as u32);
         } else {
             active_outputs.push(o as u32);
@@ -892,8 +919,8 @@ fn try_build_reassoc<T: ScalarElem>(
         active_outputs: active_outputs.len(),
     };
 
-    Some((
-        FastReassoc {
+    (
+        Some(FastReassoc {
             u,
             num_inputs,
             out_segs,
@@ -905,15 +932,16 @@ fn try_build_reassoc<T: ScalarElem>(
             terms,
             uses,
             pairs,
+            out_use_starts,
+            out_use_ends,
+            out_uses,
             global_packed,
             reg_tiles,
             inactive_outputs,
             max_tile_packed,
-        },
+        }),
         counts,
-    ))
-    .map(|(f, c)| (Some(f), c))
-    .unwrap()
+    )
 }
 
 #[inline(always)]
@@ -973,49 +1001,21 @@ pub trait ReassocDispatch: ScalarElem {
 macro_rules! impl_reassoc_simd {
     (
         $elem:ty,
-        $worker:ident,
-        $reg_fn:ident,
-        $reg_chunk:ident,
-        $bnd_fn:ident,
+        $args:ident,
+        $bnd_worker:ident,
+        $reg_worker:ident,
         $eval_scalar:ident,
+        $reg_chunk:ident,
         $vec_ty:ident,
         $lanes_const:ident,
         $splat:ident,
         $mul:ident,
         $mul_add:ident,
         $as_simd:ident,
-        $as_mut_simd:ident,
-        $scratch_ch:expr
+        $as_mut_simd:ident
     ) => {
-        /// Compute the grouped scalar factor `b = Σ_term coeff * Π y[e, j]` over
-        /// present terms only (never multiplying missing terms by zero).
-        #[inline(always)]
-        unsafe fn $eval_scalar(
-            terms: &[AngularTerm<$elem>],
-            in_ptrs: &[SyncConstPtr<$elem>; MAX_INPUTS],
-            rows: &[isize; MAX_INPUTS],
-            start: u32,
-            end: u32,
-        ) -> $elem {
-            let mut sum: $elem = 0.0;
-            for t in &terms[start as usize..end as usize] {
-                let mut val = t.coeff;
-                if t.y_count >= 1 {
-                    let b0 = t.y_bufs[0] as usize;
-                    val *= unsafe { *in_ptrs[b0].0.offset(rows[b0] + t.y_seg_offs[0]) };
-                }
-                if t.y_count >= 2 {
-                    let b1 = t.y_bufs[1] as usize;
-                    val *= unsafe { *in_ptrs[b1].0.offset(rows[b1] + t.y_seg_offs[1]) };
-                }
-                sum += val;
-            }
-            sum
-        }
-
-        struct $worker<'a> {
+        struct $args<'a> {
             fast: &'a FastReassoc<$elem>,
-            config: ReassocConfig,
             in_ptrs: &'a [SyncConstPtr<$elem>; MAX_INPUTS],
             in_idx: &'a [RowIdx<'a>; MAX_INPUTS],
             out_ptr: SyncPtr<$elem>,
@@ -1027,47 +1027,654 @@ macro_rules! impl_reassoc_simd {
             into: bool,
         }
 
-        impl WithSimd for $worker<'_> {
+        #[inline(always)]
+        unsafe fn $eval_scalar(
+            terms: &[AngularTerm<$elem>],
+            in_ptrs: &[SyncConstPtr<$elem>; MAX_INPUTS],
+            rows: &[isize; MAX_INPUTS],
+            start: u32,
+            end: u32,
+        ) -> $elem {
+            let s = start as usize;
+            let e = end as usize;
+            let first = unsafe { terms.get_unchecked(s) };
+            let mut sum = if first.y_count == 1 {
+                let b0 = first.y_bufs[0] as usize;
+                first.coeff * unsafe { *in_ptrs[b0].0.offset(rows[b0] + first.y_seg_offs[0]) }
+            } else if first.y_count == 0 {
+                first.coeff
+            } else {
+                let b0 = first.y_bufs[0] as usize;
+                let b1 = first.y_bufs[1] as usize;
+                first.coeff
+                    * unsafe { *in_ptrs[b0].0.offset(rows[b0] + first.y_seg_offs[0]) }
+                    * unsafe { *in_ptrs[b1].0.offset(rows[b1] + first.y_seg_offs[1]) }
+            };
+            let mut i = s + 1;
+            while i < e {
+                let t = unsafe { terms.get_unchecked(i) };
+                let val = if t.y_count == 1 {
+                    let b0 = t.y_bufs[0] as usize;
+                    t.coeff * unsafe { *in_ptrs[b0].0.offset(rows[b0] + t.y_seg_offs[0]) }
+                } else if t.y_count == 0 {
+                    t.coeff
+                } else {
+                    let b0 = t.y_bufs[0] as usize;
+                    let b1 = t.y_bufs[1] as usize;
+                    t.coeff
+                        * unsafe { *in_ptrs[b0].0.offset(rows[b0] + t.y_seg_offs[0]) }
+                        * unsafe { *in_ptrs[b1].0.offset(rows[b1] + t.y_seg_offs[1]) }
+                };
+                sum += val;
+                i += 1;
+            }
+            sum
+        }
+
+        // ---- Single-pass BoundedScratchTile kernel (`edge_tile -> ch_chunk -> output`) ----
+        // Streams `W`, `X`, `Y`, `senders` strictly ONCE per receiver, computes scalar
+        // factors ONCE per edge, computes unique `(i, k)` products ONCE per `(edge, ch_chunk)`
+        // into a tiny L1-hot buffer, and keeps 8 SIMD vectors of each output in registers!
+        struct $bnd_worker<'a, const E: usize> {
+            w: $args<'a>,
+        }
+
+        impl<const E: usize> WithSimd for $bnd_worker<'_, E> {
             type Output = ();
 
             #[inline(always)]
             fn with_simd<S: Simd>(self, simd: S) {
-                match self.config.strategy {
-                    ReassocStrategy::RegisterReuse => {
-                        match (self.config.out_tile, self.config.edge_tile) {
-                            (1, 1) => unsafe { $reg_fn::<S, 1, 4, 1, true>(simd, &self) },
-                            (1, 2) => unsafe { $reg_fn::<S, 1, 4, 2, true>(simd, &self) },
-                            (2, 1) => unsafe { $reg_fn::<S, 2, 2, 1, true>(simd, &self) },
-                            (2, 2) => unsafe { $reg_fn::<S, 2, 2, 2, true>(simd, &self) },
-                            (4, 1) => unsafe { $reg_fn::<S, 4, 2, 1, true>(simd, &self) },
-                            (4, 2) => unsafe { $reg_fn::<S, 4, 2, 2, true>(simd, &self) },
-                            _ => unreachable!(),
+                let w = &self.w;
+                let fast = w.fast;
+                let u = fast.u;
+                let out_segs = fast.out_segs;
+                let num_pairs = fast.pairs.len();
+                let num_triples = fast.uses.len();
+                let lanes = S::$lanes_const;
+                let n_vecs = u / lanes;
+                let full_chunks = n_vecs / CHUNK_VECS;
+                let chunk_elems = CHUNK_VECS * lanes;
+
+                let scratch_slice = unsafe {
+                    core::slice::from_raw_parts_mut(w.worker_scratch.0, w.worker_scratch_len)
+                };
+                let acc_elems = if fast.out_lane_unit { 0 } else { out_segs * u };
+                let pair_row = chunk_elems.max(1);
+                let pair_stride = num_pairs * pair_row;
+                let pair_elems = E * pair_stride;
+                let pack_stride = fast.global_packed.len() * u;
+                let pack_elems = E * pack_stride;
+                let (acc_tile, rest) = scratch_slice.split_at_mut(acc_elems);
+                let (pair_buf, rest) = rest.split_at_mut(pair_elems);
+                let (pack_buf, rest) = rest.split_at_mut(pack_elems);
+                let scalars = &mut rest[..E * num_triples];
+
+                // Helper to pack all referenced strided segments ONCE for one edge.
+                macro_rules! pack_edge {
+                    ($rows:expr, $dst_pack:expr) => {{
+                        for (ps_idx, ps) in fast.global_packed.iter().enumerate() {
+                            let b = ps.buf as usize;
+                            let ls = ps.lane_stride;
+                            let mut src = unsafe { w.in_ptrs[b].0.offset($rows[b] + ps.seg_off) };
+                            let dst = &mut $dst_pack[ps_idx * u..(ps_idx + 1) * u];
+                            for l in 0..u {
+                                unsafe {
+                                    *dst.get_unchecked_mut(l) = *src;
+                                    src = src.offset(ls);
+                                }
+                            }
+                        }
+                    }};
+                }
+
+                // Helper to compute all `num_triples` scalar factors ONCE for one edge.
+                macro_rules! eval_edge_scalars {
+                    ($rows:expr, $dst_sc:expr) => {{
+                        for (tid, u_entry) in fast.uses.iter().enumerate() {
+                            unsafe {
+                                *$dst_sc.get_unchecked_mut(tid) = $eval_scalar(
+                                    &fast.terms,
+                                    w.in_ptrs,
+                                    &$rows,
+                                    u_entry.term_start,
+                                    u_entry.term_end,
+                                );
+                            }
+                        }
+                    }};
+                }
+
+                // Helper to compute `num_pairs` products for `CHUNK_VECS` SIMD vectors.
+                macro_rules! compute_pairs_chunk {
+                    ($rows:expr, $pack_sl:expr, $ch_start:expr, $dst_pairs:expr) => {{
+                        for (pid, pair) in fast.pairs.iter().enumerate() {
+                            let a_ptr: *const $elem = if pair.a_packed != u16::MAX {
+                                unsafe {
+                                    $pack_sl
+                                        .as_ptr()
+                                        .add(pair.a_packed as usize * u + $ch_start)
+                                }
+                            } else {
+                                let ab = pair.a_buf as usize;
+                                unsafe {
+                                    w.in_ptrs[ab]
+                                        .0
+                                        .offset($rows[ab] + pair.a_seg_off)
+                                        .add($ch_start)
+                                }
+                            };
+                            let b_ptr: *const $elem = if pair.b_packed != u16::MAX {
+                                unsafe {
+                                    $pack_sl
+                                        .as_ptr()
+                                        .add(pair.b_packed as usize * u + $ch_start)
+                                }
+                            } else {
+                                let bb = pair.b_buf as usize;
+                                unsafe {
+                                    w.in_ptrs[bb]
+                                        .0
+                                        .offset($rows[bb] + pair.b_seg_off)
+                                        .add($ch_start)
+                                }
+                            };
+                            let ah = S::$as_simd(unsafe {
+                                core::slice::from_raw_parts(a_ptr, chunk_elems)
+                            })
+                            .0;
+                            let bh = S::$as_simd(unsafe {
+                                core::slice::from_raw_parts(b_ptr, chunk_elems)
+                            })
+                            .0;
+                            let dh = S::$as_mut_simd(
+                                &mut $dst_pairs[pid * pair_row..pid * pair_row + chunk_elems],
+                            )
+                            .0;
+                            for k in 0..CHUNK_VECS {
+                                unsafe {
+                                    *dh.get_unchecked_mut(k) =
+                                        simd.$mul(*ah.get_unchecked(k), *bh.get_unchecked(k));
+                                }
+                            }
+                        }
+                    }};
+                }
+
+                // Helper to compute `num_pairs` products for `1` SIMD vector.
+                macro_rules! compute_pairs_one_vec {
+                    ($rows:expr, $pack_sl:expr, $ch_start:expr, $dst_pairs:expr) => {{
+                        for (pid, pair) in fast.pairs.iter().enumerate() {
+                            let a_ptr: *const $elem = if pair.a_packed != u16::MAX {
+                                unsafe {
+                                    $pack_sl
+                                        .as_ptr()
+                                        .add(pair.a_packed as usize * u + $ch_start)
+                                }
+                            } else {
+                                let ab = pair.a_buf as usize;
+                                unsafe {
+                                    w.in_ptrs[ab]
+                                        .0
+                                        .offset($rows[ab] + pair.a_seg_off)
+                                        .add($ch_start)
+                                }
+                            };
+                            let b_ptr: *const $elem = if pair.b_packed != u16::MAX {
+                                unsafe {
+                                    $pack_sl
+                                        .as_ptr()
+                                        .add(pair.b_packed as usize * u + $ch_start)
+                                }
+                            } else {
+                                let bb = pair.b_buf as usize;
+                                unsafe {
+                                    w.in_ptrs[bb]
+                                        .0
+                                        .offset($rows[bb] + pair.b_seg_off)
+                                        .add($ch_start)
+                                }
+                            };
+                            let av = S::$as_simd(unsafe { core::slice::from_raw_parts(a_ptr, lanes) }).0[0];
+                            let bv = S::$as_simd(unsafe { core::slice::from_raw_parts(b_ptr, lanes) }).0[0];
+                            let dv = S::$as_mut_simd(
+                                &mut $dst_pairs[pid * pair_row..pid * pair_row + lanes],
+                            )
+                            .0;
+                            dv[0] = simd.$mul(av, bv);
+                        }
+                    }};
+                }
+
+                for run in w.run_range.clone() {
+                    let run_start = w.run_ptr[run];
+                    let run_end = w.run_ptr[run + 1];
+                    let count = run_end - run_start;
+                    let dest_row_base = unsafe { w.out_ptr.0.offset(run as isize * fast.out_s0) };
+
+                    // Output base and segment stride for the hot accumulation:
+                    // directly in `M[receiver]` when output lanes are contiguous!
+                    let (acc_base, acc_s1): (*mut $elem, isize) = if fast.out_lane_unit {
+                        if w.into {
+                            for seg in 0..out_segs {
+                                let sp =
+                                    unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                                unsafe { core::slice::from_raw_parts_mut(sp, u) }.fill(0.0);
+                            }
+                        }
+                        (dest_row_base, fast.out_s1)
+                    } else {
+                        if w.into {
+                            acc_tile.fill(0.0);
+                        } else {
+                            for seg in 0..out_segs {
+                                let sp =
+                                    unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                                for l in 0..u {
+                                    acc_tile[seg * u + l] =
+                                        unsafe { *sp.offset(l as isize * fast.out_s2) };
+                                }
+                            }
+                        }
+                        (acc_tile.as_mut_ptr(), u as isize)
+                    };
+
+                    if count == 0 {
+                        if !fast.out_lane_unit && w.into {
+                            for seg in 0..out_segs {
+                                let sp =
+                                    unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                                for l in 0..u {
+                                    unsafe { *sp.offset(l as isize * fast.out_s2) = 0.0 };
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
+                    let mut pos = 0usize;
+                    if E == 2 {
+                        while pos + 1 < count {
+                            let s0 = run_start + pos;
+                            let s1 = s0 + 1;
+                            let p0 = match w.perm {
+                                Some(p) => unsafe { *p.get_unchecked(s0) },
+                                None => s0,
+                            };
+                            let p1 = match w.perm {
+                                Some(p) => unsafe { *p.get_unchecked(s1) },
+                                None => s1,
+                            };
+                            let rows0 = unsafe {
+                                resolve_input_rows(
+                                    fast.num_inputs,
+                                    w.in_idx,
+                                    &fast.in_batch_strides,
+                                    p0,
+                                )
+                            };
+                            let rows1 = unsafe {
+                                resolve_input_rows(
+                                    fast.num_inputs,
+                                    w.in_idx,
+                                    &fast.in_batch_strides,
+                                    p1,
+                                )
+                            };
+                            let same_mask = same_row_mask(fast.num_inputs, &rows0, &rows1);
+
+                            let (pack0, pack1) = pack_buf.split_at_mut(pack_stride);
+                            pack_edge!(rows0, pack0);
+                            if !fast.global_packed.is_empty() {
+                                for (ps_idx, ps) in fast.global_packed.iter().enumerate() {
+                                    let b = ps.buf as usize;
+                                    let dst1 = &mut pack1[ps_idx * u..(ps_idx + 1) * u];
+                                    if (same_mask & (1u16 << b)) != 0 {
+                                        dst1.copy_from_slice(&pack0[ps_idx * u..(ps_idx + 1) * u]);
+                                    } else {
+                                        let ls = ps.lane_stride;
+                                        let mut src1 =
+                                            unsafe { w.in_ptrs[b].0.offset(rows1[b] + ps.seg_off) };
+                                        for l in 0..u {
+                                            unsafe {
+                                                *dst1.get_unchecked_mut(l) = *src1;
+                                                src1 = src1.offset(ls);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            let (sc0, sc1) = scalars.split_at_mut(num_triples);
+                            eval_edge_scalars!(rows0, sc0);
+                            eval_edge_scalars!(rows1, sc1);
+
+                            let (pbuf0, pbuf1) = pair_buf.split_at_mut(pair_stride);
+
+                            // 1) Main `CHUNK_VECS` (8 SIMD vectors) chunks:
+                            //    compute `v0[0..22]` and `v1[0..22]` once, then keep
+                            //    `acc[o]` in 8 SIMD registers across ALL pairs and BOTH edges!
+                            for chunk in 0..full_chunks {
+                                let ch_start = chunk * chunk_elems;
+                                compute_pairs_chunk!(rows0, pack0, ch_start, pbuf0);
+                                compute_pairs_chunk!(rows1, pack1, ch_start, pbuf1);
+
+                                for o in 0..out_segs {
+                                    let us = fast.out_use_starts[o] as usize;
+                                    let ue = fast.out_use_ends[o] as usize;
+                                    if us == ue {
+                                        continue;
+                                    }
+                                    let dst_ptr =
+                                        unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                    let dh = S::$as_mut_simd(unsafe {
+                                        core::slice::from_raw_parts_mut(dst_ptr, chunk_elems)
+                                    })
+                                    .0;
+                                    let mut acc: [S::$vec_ty; CHUNK_VECS] =
+                                        core::array::from_fn(|k| unsafe { *dh.get_unchecked(k) });
+                                    for u_item in &fast.out_uses[us..ue] {
+                                        let pid = u_item.pair_id as usize;
+                                        let tid = u_item.triple_id as usize;
+                                        let sv0 = simd.$splat(unsafe { *sc0.get_unchecked(tid) });
+                                        let sv1 = simd.$splat(unsafe { *sc1.get_unchecked(tid) });
+                                        let v0h = S::$as_simd(
+                                            &pbuf0[pid * pair_row..pid * pair_row + chunk_elems],
+                                        )
+                                        .0;
+                                        let v1h = S::$as_simd(
+                                            &pbuf1[pid * pair_row..pid * pair_row + chunk_elems],
+                                        )
+                                        .0;
+                                        for k in 0..CHUNK_VECS {
+                                            let t = simd.$mul_add(
+                                                sv0,
+                                                unsafe { *v0h.get_unchecked(k) },
+                                                acc[k],
+                                            );
+                                            acc[k] = simd.$mul_add(
+                                                sv1,
+                                                unsafe { *v1h.get_unchecked(k) },
+                                                t,
+                                            );
+                                        }
+                                    }
+                                    for k in 0..CHUNK_VECS {
+                                        unsafe { *dh.get_unchecked_mut(k) = acc[k] };
+                                    }
+                                }
+                            }
+
+                            // 2) Remaining single SIMD vectors.
+                            for v_idx in (full_chunks * CHUNK_VECS)..n_vecs {
+                                let ch_start = v_idx * lanes;
+                                compute_pairs_one_vec!(rows0, pack0, ch_start, pbuf0);
+                                compute_pairs_one_vec!(rows1, pack1, ch_start, pbuf1);
+
+                                for o in 0..out_segs {
+                                    let us = fast.out_use_starts[o] as usize;
+                                    let ue = fast.out_use_ends[o] as usize;
+                                    if us == ue {
+                                        continue;
+                                    }
+                                    let dst_ptr =
+                                        unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                    let dh = S::$as_mut_simd(unsafe {
+                                        core::slice::from_raw_parts_mut(dst_ptr, lanes)
+                                    })
+                                    .0;
+                                    let mut acc = dh[0];
+                                    for u_item in &fast.out_uses[us..ue] {
+                                        let pid = u_item.pair_id as usize;
+                                        let tid = u_item.triple_id as usize;
+                                        let sv0 = simd.$splat(unsafe { *sc0.get_unchecked(tid) });
+                                        let sv1 = simd.$splat(unsafe { *sc1.get_unchecked(tid) });
+                                        let v0 = S::$as_simd(
+                                            &pbuf0[pid * pair_row..pid * pair_row + lanes],
+                                        )
+                                        .0[0];
+                                        let v1 = S::$as_simd(
+                                            &pbuf1[pid * pair_row..pid * pair_row + lanes],
+                                        )
+                                        .0[0];
+                                        acc = simd.$mul_add(sv0, v0, acc);
+                                        acc = simd.$mul_add(sv1, v1, acc);
+                                    }
+                                    dh[0] = acc;
+                                }
+                            }
+
+                            // 3) Scalar tail (`n_vecs * lanes .. u`).
+                            let tail_start = n_vecs * lanes;
+                            if tail_start < u {
+                                for lane in tail_start..u {
+                                    for (pid, pair) in fast.pairs.iter().enumerate() {
+                                        let a0 = if pair.a_packed != u16::MAX {
+                                            pack0[pair.a_packed as usize * u + lane]
+                                        } else {
+                                            let ab = pair.a_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[ab]
+                                                    .0
+                                                    .offset(rows0[ab] + pair.a_seg_off + lane as isize)
+                                            }
+                                        };
+                                        let b0 = if pair.b_packed != u16::MAX {
+                                            pack0[pair.b_packed as usize * u + lane]
+                                        } else {
+                                            let bb = pair.b_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[bb]
+                                                    .0
+                                                    .offset(rows0[bb] + pair.b_seg_off + lane as isize)
+                                            }
+                                        };
+                                        pbuf0[pid] = a0 * b0;
+
+                                        let a1 = if pair.a_packed != u16::MAX {
+                                            pack1[pair.a_packed as usize * u + lane]
+                                        } else {
+                                            let ab = pair.a_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[ab]
+                                                    .0
+                                                    .offset(rows1[ab] + pair.a_seg_off + lane as isize)
+                                            }
+                                        };
+                                        let b1 = if pair.b_packed != u16::MAX {
+                                            pack1[pair.b_packed as usize * u + lane]
+                                        } else {
+                                            let bb = pair.b_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[bb]
+                                                    .0
+                                                    .offset(rows1[bb] + pair.b_seg_off + lane as isize)
+                                            }
+                                        };
+                                        pbuf1[pid] = a1 * b1;
+                                    }
+                                    for o in 0..out_segs {
+                                        let us = fast.out_use_starts[o] as usize;
+                                        let ue = fast.out_use_ends[o] as usize;
+                                        if us == ue {
+                                            continue;
+                                        }
+                                        let dst_ptr = unsafe {
+                                            acc_base.offset(o as isize * acc_s1).add(lane)
+                                        };
+                                        let mut acc = unsafe { *dst_ptr };
+                                        for u_item in &fast.out_uses[us..ue] {
+                                            let pid = u_item.pair_id as usize;
+                                            let tid = u_item.triple_id as usize;
+                                            acc = sc0[tid].mul_add(pbuf0[pid], acc);
+                                            acc = sc1[tid].mul_add(pbuf1[pid], acc);
+                                        }
+                                        unsafe { *dst_ptr = acc };
+                                    }
+                                }
+                            }
+
+                            pos += 2;
                         }
                     }
-                    ReassocStrategy::ScalarGroupOnly => {
-                        match (self.config.out_tile, self.config.edge_tile) {
-                            (1, 1) => unsafe { $reg_fn::<S, 1, 4, 1, false>(simd, &self) },
-                            (1, 2) => unsafe { $reg_fn::<S, 1, 4, 2, false>(simd, &self) },
-                            (2, 1) => unsafe { $reg_fn::<S, 2, 2, 1, false>(simd, &self) },
-                            (2, 2) => unsafe { $reg_fn::<S, 2, 2, 2, false>(simd, &self) },
-                            (4, 1) => unsafe { $reg_fn::<S, 4, 2, 1, false>(simd, &self) },
-                            (4, 2) => unsafe { $reg_fn::<S, 4, 2, 2, false>(simd, &self) },
-                            _ => unreachable!(),
+
+                    // 1-edge loop (either `E == 1` or odd-edge remainder for `E == 2`).
+                    while pos < count {
+                        let space = run_start + pos;
+                        let point = match w.perm {
+                            Some(p) => unsafe { *p.get_unchecked(space) },
+                            None => space,
+                        };
+                        let rows0 = unsafe {
+                            resolve_input_rows(
+                                fast.num_inputs,
+                                w.in_idx,
+                                &fast.in_batch_strides,
+                                point,
+                            )
+                        };
+                        let pack0 = &mut pack_buf[..pack_stride];
+                        pack_edge!(rows0, pack0);
+                        let sc0 = &mut scalars[..num_triples];
+                        eval_edge_scalars!(rows0, sc0);
+                        let pbuf0 = &mut pair_buf[..pair_stride];
+
+                        for chunk in 0..full_chunks {
+                            let ch_start = chunk * chunk_elems;
+                            compute_pairs_chunk!(rows0, pack0, ch_start, pbuf0);
+                            for o in 0..out_segs {
+                                let us = fast.out_use_starts[o] as usize;
+                                let ue = fast.out_use_ends[o] as usize;
+                                if us == ue {
+                                    continue;
+                                }
+                                let dst_ptr =
+                                    unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                let dh = S::$as_mut_simd(unsafe {
+                                    core::slice::from_raw_parts_mut(dst_ptr, chunk_elems)
+                                })
+                                .0;
+                                let mut acc: [S::$vec_ty; CHUNK_VECS] =
+                                    core::array::from_fn(|k| unsafe { *dh.get_unchecked(k) });
+                                for u_item in &fast.out_uses[us..ue] {
+                                    let pid = u_item.pair_id as usize;
+                                    let tid = u_item.triple_id as usize;
+                                    let sv0 = simd.$splat(unsafe { *sc0.get_unchecked(tid) });
+                                    let v0h = S::$as_simd(
+                                        &pbuf0[pid * pair_row..pid * pair_row + chunk_elems],
+                                    )
+                                    .0;
+                                    for k in 0..CHUNK_VECS {
+                                        acc[k] = simd.$mul_add(
+                                            sv0,
+                                            unsafe { *v0h.get_unchecked(k) },
+                                            acc[k],
+                                        );
+                                    }
+                                }
+                                for k in 0..CHUNK_VECS {
+                                    unsafe { *dh.get_unchecked_mut(k) = acc[k] };
+                                }
+                            }
+                        }
+
+                        for v_idx in (full_chunks * CHUNK_VECS)..n_vecs {
+                            let ch_start = v_idx * lanes;
+                            compute_pairs_one_vec!(rows0, pack0, ch_start, pbuf0);
+                            for o in 0..out_segs {
+                                let us = fast.out_use_starts[o] as usize;
+                                let ue = fast.out_use_ends[o] as usize;
+                                if us == ue {
+                                    continue;
+                                }
+                                let dst_ptr =
+                                    unsafe { acc_base.offset(o as isize * acc_s1).add(ch_start) };
+                                let dh = S::$as_mut_simd(unsafe {
+                                    core::slice::from_raw_parts_mut(dst_ptr, lanes)
+                                })
+                                .0;
+                                let mut acc = dh[0];
+                                for u_item in &fast.out_uses[us..ue] {
+                                    let pid = u_item.pair_id as usize;
+                                    let tid = u_item.triple_id as usize;
+                                    let sv0 = simd.$splat(unsafe { *sc0.get_unchecked(tid) });
+                                    let v0 = S::$as_simd(
+                                        &pbuf0[pid * pair_row..pid * pair_row + lanes],
+                                    )
+                                    .0[0];
+                                    acc = simd.$mul_add(sv0, v0, acc);
+                                }
+                                dh[0] = acc;
+                            }
+                        }
+
+                        let tail_start = n_vecs * lanes;
+                        if tail_start < u {
+                            for lane in tail_start..u {
+                                for (pid, pair) in fast.pairs.iter().enumerate() {
+                                    let a0 = if pair.a_packed != u16::MAX {
+                                        pack0[pair.a_packed as usize * u + lane]
+                                    } else {
+                                        let ab = pair.a_buf as usize;
+                                        unsafe {
+                                            *w.in_ptrs[ab]
+                                                .0
+                                                .offset(rows0[ab] + pair.a_seg_off + lane as isize)
+                                        }
+                                    };
+                                    let b0 = if pair.b_packed != u16::MAX {
+                                        pack0[pair.b_packed as usize * u + lane]
+                                    } else {
+                                        let bb = pair.b_buf as usize;
+                                        unsafe {
+                                            *w.in_ptrs[bb]
+                                                .0
+                                                .offset(rows0[bb] + pair.b_seg_off + lane as isize)
+                                        }
+                                    };
+                                    pbuf0[pid] = a0 * b0;
+                                }
+                                for o in 0..out_segs {
+                                    let us = fast.out_use_starts[o] as usize;
+                                    let ue = fast.out_use_ends[o] as usize;
+                                    if us == ue {
+                                        continue;
+                                    }
+                                    let dst_ptr =
+                                        unsafe { acc_base.offset(o as isize * acc_s1).add(lane) };
+                                    let mut acc = unsafe { *dst_ptr };
+                                    for u_item in &fast.out_uses[us..ue] {
+                                        let pid = u_item.pair_id as usize;
+                                        let tid = u_item.triple_id as usize;
+                                        acc = sc0[tid].mul_add(pbuf0[pid], acc);
+                                    }
+                                    unsafe { *dst_ptr = acc };
+                                }
+                            }
+                        }
+
+                        pos += 1;
+                    }
+
+                    // Write strided output back once at the end of the receiver run.
+                    if !fast.out_lane_unit {
+                        for seg in 0..out_segs {
+                            let sp = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                            for l in 0..u {
+                                unsafe {
+                                    *sp.offset(l as isize * fast.out_s2) = acc_tile[seg * u + l];
+                                }
+                            }
                         }
                     }
-                    ReassocStrategy::BoundedScratchTile => match self.config.edge_tile {
-                        1 => unsafe { $bnd_fn::<S, 1>(simd, &self) },
-                        2 => unsafe { $bnd_fn::<S, 2>(simd, &self) },
-                        _ => unreachable!(),
-                    },
                 }
             }
         }
 
-        /// Inner edge loop for `RegisterReuse` (`REUSE_PAIR = true`) and
-        /// `ScalarGroupOnly` (`REUSE_PAIR = false`) over `V` SIMD vectors and
-        /// `O` register-resident output accumulators, tiling `E` (`1` or `2`)
-        /// edges per step with a 1-edge remainder.
+        // ---- Focused RegisterReuse / ScalarGroupOnly WithSimd struct ----
+        struct $reg_worker<'a, const O: usize, const V: usize, const E: usize, const REUSE: bool> {
+            w: $args<'a>,
+        }
+
         #[inline(always)]
         #[allow(clippy::too_many_arguments)]
         unsafe fn $reg_chunk<
@@ -1075,39 +1682,36 @@ macro_rules! impl_reassoc_simd {
             const O: usize,
             const V: usize,
             const E: usize,
-            const REUSE_PAIR: bool,
+            const REUSE: bool,
         >(
             simd: S,
-            w: &$worker<'_>,
+            w: &$args<'_>,
             tile: &RegTile,
             run_start: usize,
             count: usize,
             ch_start: usize,
-            ch_vecs_idx: usize,
             acc: &mut [[S::$vec_ty; V]; O],
             pack_buf: &mut [$elem],
         ) {
             let fast = w.fast;
-            let u = fast.u;
             let lanes = S::$lanes_const;
             let ch_len = V * lanes;
-            let n_packed = tile.packed_segs.len();
-            let stride_edge_pack = n_packed * ch_len;
+            let stride_edge_pack = tile.packed_segs.len() * ch_len;
 
-            // Helper closure-style macro to load `V` SIMD vectors for one operand.
-            macro_rules! load_operand {
+            macro_rules! load_op {
                 ($buf:expr, $seg_off:expr, $packed:expr, $rows:expr, $edge_slot:expr) => {{
-                    if $packed != u16::MAX {
-                        let base = $edge_slot * stride_edge_pack + ($packed as usize) * ch_len;
-                        let pvecs = S::$as_simd(&pack_buf[base..base + ch_len]).0;
-                        core::array::from_fn::<S::$vec_ty, V, _>(|k| pvecs[k])
+                    let ptr: *const $elem = if $packed != u16::MAX {
+                        unsafe {
+                            pack_buf
+                                .as_ptr()
+                                .add($edge_slot * stride_edge_pack + ($packed as usize) * ch_len)
+                        }
                     } else {
                         let b = $buf as usize;
-                        let ptr = unsafe { w.in_ptrs[b].0.offset($rows[b] + $seg_off) };
-                        let sl = unsafe { core::slice::from_raw_parts(ptr, u) };
-                        let sv = &S::$as_simd(sl).0[ch_vecs_idx..ch_vecs_idx + V];
-                        core::array::from_fn::<S::$vec_ty, V, _>(|k| sv[k])
-                    }
+                        unsafe { w.in_ptrs[b].0.offset($rows[b] + $seg_off).add(ch_start) }
+                    };
+                    let sv = S::$as_simd(unsafe { core::slice::from_raw_parts(ptr, ch_len) }).0;
+                    core::array::from_fn::<S::$vec_ty, V, _>(|k| unsafe { *sv.get_unchecked(k) })
                 }};
             }
 
@@ -1132,50 +1736,60 @@ macro_rules! impl_reassoc_simd {
                     };
                     let same_mask = same_row_mask(fast.num_inputs, &rows0, &rows1);
 
-                    // Pack strided segments for edge 0, and for edge 1 (copying from edge 0
-                    // if the source row matches!).
                     for (ps_idx, ps) in tile.packed_segs.iter().enumerate() {
                         let b = ps.buf as usize;
-                        let src0 = unsafe { w.in_ptrs[b].0.offset(rows0[b] + ps.seg_off) };
+                        let ls = ps.lane_stride;
+                        let mut src0 = unsafe {
+                            w.in_ptrs[b]
+                                .0
+                                .offset(rows0[b] + ps.seg_off + ch_start as isize * ls)
+                        };
                         let dst0 = &mut pack_buf[ps_idx * ch_len..(ps_idx + 1) * ch_len];
                         for l in 0..ch_len {
-                            dst0[l] =
-                                unsafe { *src0.offset((ch_start + l) as isize * ps.lane_stride) };
+                            unsafe {
+                                *dst0.get_unchecked_mut(l) = *src0;
+                                src0 = src0.offset(ls);
+                            }
                         }
-                        let off1 = stride_edge_pack + ps_idx * ch_len;
                         if (same_mask & (1u16 << b)) != 0 {
                             let (first, second) = pack_buf.split_at_mut(stride_edge_pack);
                             second[ps_idx * ch_len..(ps_idx + 1) * ch_len]
                                 .copy_from_slice(&first[ps_idx * ch_len..(ps_idx + 1) * ch_len]);
                         } else {
-                            let src1 = unsafe { w.in_ptrs[b].0.offset(rows1[b] + ps.seg_off) };
+                            let mut src1 = unsafe {
+                                w.in_ptrs[b]
+                                    .0
+                                    .offset(rows1[b] + ps.seg_off + ch_start as isize * ls)
+                            };
+                            let off1 = stride_edge_pack + ps_idx * ch_len;
                             let dst1 = &mut pack_buf[off1..off1 + ch_len];
                             for l in 0..ch_len {
-                                dst1[l] = unsafe {
-                                    *src1.offset((ch_start + l) as isize * ps.lane_stride)
-                                };
+                                unsafe {
+                                    *dst1.get_unchecked_mut(l) = *src1;
+                                    src1 = src1.offset(ls);
+                                }
                             }
                         }
                     }
 
                     for pair in &tile.pairs {
-                        if REUSE_PAIR {
+                        if REUSE {
                             let a0 =
-                                load_operand!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows0, 0);
+                                load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows0, 0);
                             let b0 =
-                                load_operand!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows0, 0);
+                                load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows0, 0);
                             let v0: [S::$vec_ty; V] =
                                 core::array::from_fn(|k| simd.$mul(a0[k], b0[k]));
 
                             let a1 = if (same_mask & (1u16 << pair.a_buf)) != 0 {
                                 a0
                             } else {
-                                load_operand!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows1, 1)
+                                load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows1, 1)
                             };
                             let b1 = if (same_mask & (1u16 << pair.b_buf)) != 0 {
                                 b0
                             } else {
-                                load_operand!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows1, 1)
+                                load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows1, 1)
                             };
                             let v1: [S::$vec_ty; V] =
                                 core::array::from_fn(|k| simd.$mul(a1[k], b1[k]));
@@ -1183,7 +1797,7 @@ macro_rules! impl_reassoc_simd {
                             for u_entry in
                                 &tile.uses[pair.use_start as usize..pair.use_end as usize]
                             {
-                                let sc0 = unsafe {
+                                let sv0 = simd.$splat(unsafe {
                                     $eval_scalar(
                                         &fast.terms,
                                         w.in_ptrs,
@@ -1191,8 +1805,8 @@ macro_rules! impl_reassoc_simd {
                                         u_entry.term_start,
                                         u_entry.term_end,
                                     )
-                                };
-                                let sc1 = unsafe {
+                                });
+                                let sv1 = simd.$splat(unsafe {
                                     $eval_scalar(
                                         &fast.terms,
                                         w.in_ptrs,
@@ -1200,9 +1814,7 @@ macro_rules! impl_reassoc_simd {
                                         u_entry.term_start,
                                         u_entry.term_end,
                                     )
-                                };
-                                let sv0 = simd.$splat(sc0);
-                                let sv1 = simd.$splat(sc1);
+                                });
                                 let slot = u_entry.out_slot as usize;
                                 for k in 0..V {
                                     acc[slot][k] = simd.$mul_add(sv0, v0[k], acc[slot][k]);
@@ -1210,25 +1822,14 @@ macro_rules! impl_reassoc_simd {
                                 }
                             }
                         } else {
-                            // `ScalarGroupOnly`: recompute `a * b` per output triple (no pair reuse).
                             for u_entry in
                                 &tile.uses[pair.use_start as usize..pair.use_end as usize]
                             {
-                                let a0 = load_operand!(
-                                    pair.a_buf,
-                                    pair.a_seg_off,
-                                    pair.a_packed,
-                                    rows0,
-                                    0
-                                );
-                                let b0 = load_operand!(
-                                    pair.b_buf,
-                                    pair.b_seg_off,
-                                    pair.b_packed,
-                                    rows0,
-                                    0
-                                );
-                                let sc0 = unsafe {
+                                let a0 =
+                                    load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows0, 0);
+                                let b0 =
+                                    load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows0, 0);
+                                let sv0 = simd.$splat(unsafe {
                                     $eval_scalar(
                                         &fast.terms,
                                         w.in_ptrs,
@@ -1236,23 +1837,12 @@ macro_rules! impl_reassoc_simd {
                                         u_entry.term_start,
                                         u_entry.term_end,
                                     )
-                                };
-                                let sv0 = simd.$splat(sc0);
-                                let a1 = load_operand!(
-                                    pair.a_buf,
-                                    pair.a_seg_off,
-                                    pair.a_packed,
-                                    rows1,
-                                    1
-                                );
-                                let b1 = load_operand!(
-                                    pair.b_buf,
-                                    pair.b_seg_off,
-                                    pair.b_packed,
-                                    rows1,
-                                    1
-                                );
-                                let sc1 = unsafe {
+                                });
+                                let a1 =
+                                    load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows1, 1);
+                                let b1 =
+                                    load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows1, 1);
+                                let sv1 = simd.$splat(unsafe {
                                     $eval_scalar(
                                         &fast.terms,
                                         w.in_ptrs,
@@ -1260,8 +1850,7 @@ macro_rules! impl_reassoc_simd {
                                         u_entry.term_start,
                                         u_entry.term_end,
                                     )
-                                };
-                                let sv1 = simd.$splat(sc1);
+                                });
                                 let slot = u_entry.out_slot as usize;
                                 for k in 0..V {
                                     let v0 = simd.$mul(a0[k], b0[k]);
@@ -1276,7 +1865,6 @@ macro_rules! impl_reassoc_simd {
                 }
             }
 
-            // 1-edge loop (either `E == 1` or odd-edge remainder for `E == 2`).
             while pos < count {
                 let space = run_start + pos;
                 let point = match w.perm {
@@ -1288,19 +1876,27 @@ macro_rules! impl_reassoc_simd {
                 };
                 for (ps_idx, ps) in tile.packed_segs.iter().enumerate() {
                     let b = ps.buf as usize;
-                    let src = unsafe { w.in_ptrs[b].0.offset(rows[b] + ps.seg_off) };
+                    let ls = ps.lane_stride;
+                    let mut src = unsafe {
+                        w.in_ptrs[b]
+                            .0
+                            .offset(rows[b] + ps.seg_off + ch_start as isize * ls)
+                    };
                     let dst = &mut pack_buf[ps_idx * ch_len..(ps_idx + 1) * ch_len];
                     for l in 0..ch_len {
-                        dst[l] = unsafe { *src.offset((ch_start + l) as isize * ps.lane_stride) };
+                        unsafe {
+                            *dst.get_unchecked_mut(l) = *src;
+                            src = src.offset(ls);
+                        }
                     }
                 }
                 for pair in &tile.pairs {
-                    if REUSE_PAIR {
-                        let a = load_operand!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows, 0);
-                        let b = load_operand!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows, 0);
+                    if REUSE {
+                        let a = load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows, 0);
+                        let b = load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows, 0);
                         let v: [S::$vec_ty; V] = core::array::from_fn(|k| simd.$mul(a[k], b[k]));
                         for u_entry in &tile.uses[pair.use_start as usize..pair.use_end as usize] {
-                            let sc = unsafe {
+                            let sv = simd.$splat(unsafe {
                                 $eval_scalar(
                                     &fast.terms,
                                     w.in_ptrs,
@@ -1308,8 +1904,7 @@ macro_rules! impl_reassoc_simd {
                                     u_entry.term_start,
                                     u_entry.term_end,
                                 )
-                            };
-                            let sv = simd.$splat(sc);
+                            });
                             let slot = u_entry.out_slot as usize;
                             for k in 0..V {
                                 acc[slot][k] = simd.$mul_add(sv, v[k], acc[slot][k]);
@@ -1317,11 +1912,9 @@ macro_rules! impl_reassoc_simd {
                         }
                     } else {
                         for u_entry in &tile.uses[pair.use_start as usize..pair.use_end as usize] {
-                            let a =
-                                load_operand!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows, 0);
-                            let b =
-                                load_operand!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows, 0);
-                            let sc = unsafe {
+                            let a = load_op!(pair.a_buf, pair.a_seg_off, pair.a_packed, rows, 0);
+                            let b = load_op!(pair.b_buf, pair.b_seg_off, pair.b_packed, rows, 0);
+                            let sv = simd.$splat(unsafe {
                                 $eval_scalar(
                                     &fast.terms,
                                     w.in_ptrs,
@@ -1329,8 +1922,7 @@ macro_rules! impl_reassoc_simd {
                                     u_entry.term_start,
                                     u_entry.term_end,
                                 )
-                            };
-                            let sv = simd.$splat(sc);
+                            });
                             let slot = u_entry.out_slot as usize;
                             for k in 0..V {
                                 let v = simd.$mul(a[k], b[k]);
@@ -1343,38 +1935,53 @@ macro_rules! impl_reassoc_simd {
             }
         }
 
-        #[inline(always)]
-        unsafe fn $reg_fn<
-            S: Simd,
-            const O: usize,
-            const V: usize,
-            const E: usize,
-            const REUSE_PAIR: bool,
-        >(
-            simd: S,
-            w: &$worker<'_>,
-        ) {
-            let fast = w.fast;
-            let u = fast.u;
-            let lanes = S::$lanes_const;
-            let n_vecs = u / lanes;
-            let full_chunks = n_vecs / V;
-            let zero = simd.$splat(0.0);
+        impl<const O: usize, const V: usize, const E: usize, const REUSE: bool> WithSimd
+            for $reg_worker<'_, O, V, E, REUSE>
+        {
+            type Output = ();
 
-            let pack_buf = unsafe {
-                core::slice::from_raw_parts_mut(w.worker_scratch.0, w.worker_scratch_len)
-            };
+            #[inline(always)]
+            fn with_simd<S: Simd>(self, simd: S) {
+                let w = &self.w;
+                let fast = w.fast;
+                let u = fast.u;
+                let lanes = S::$lanes_const;
+                let n_vecs = u / lanes;
+                let full_chunks = n_vecs / V;
+                let zero = simd.$splat(0.0);
 
-            for run in w.run_range.clone() {
-                let run_start = w.run_ptr[run];
-                let run_end = w.run_ptr[run + 1];
-                let count = run_end - run_start;
-                let dest_row_base = unsafe { w.out_ptr.0.offset(run as isize * fast.out_s0) };
+                let pack_buf = unsafe {
+                    core::slice::from_raw_parts_mut(w.worker_scratch.0, w.worker_scratch_len)
+                };
 
-                if count == 0 {
+                for run in w.run_range.clone() {
+                    let run_start = w.run_ptr[run];
+                    let run_end = w.run_ptr[run + 1];
+                    let count = run_end - run_start;
+                    let dest_row_base = unsafe { w.out_ptr.0.offset(run as isize * fast.out_s0) };
+
+                    if count == 0 {
+                        if w.into {
+                            for seg in 0..fast.out_segs {
+                                let seg_ptr =
+                                    unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                                if fast.out_lane_unit {
+                                    unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) }
+                                        .fill(0.0);
+                                } else {
+                                    for l in 0..u {
+                                        unsafe { *seg_ptr.offset(l as isize * fast.out_s2) = 0.0 };
+                                    }
+                                }
+                            }
+                        }
+                        continue;
+                    }
+
                     if w.into {
-                        for seg in 0..fast.out_segs {
-                            let seg_ptr = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
+                        for &seg in &fast.inactive_outputs {
+                            let seg_ptr =
+                                unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
                             if fast.out_lane_unit {
                                 unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) }.fill(0.0);
                             } else {
@@ -1384,440 +1991,234 @@ macro_rules! impl_reassoc_simd {
                             }
                         }
                     }
-                    continue;
-                }
 
-                // Zero any inactive output segments for `into` (`acc` leaves them untouched).
-                if w.into {
-                    for &seg in &fast.inactive_outputs {
-                        let seg_ptr = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
-                        if fast.out_lane_unit {
-                            unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) }.fill(0.0);
-                        } else {
-                            for l in 0..u {
-                                unsafe { *seg_ptr.offset(l as isize * fast.out_s2) = 0.0 };
-                            }
-                        }
-                    }
-                }
+                    for tile in &fast.reg_tiles {
+                        let tlen = tile.len;
 
-                for tile in &fast.reg_tiles {
-                    let tlen = tile.len;
-
-                    // 1) Main `V`-vector channel chunks.
-                    for chunk in 0..full_chunks {
-                        let ch_vecs_idx = chunk * V;
-                        let ch_start = ch_vecs_idx * lanes;
-                        let mut acc = [[zero; V]; O];
-                        if !w.into {
-                            for oi in 0..tlen {
-                                let seg_ptr = unsafe {
-                                    dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
-                                };
-                                if fast.out_lane_unit {
-                                    let sl = unsafe { core::slice::from_raw_parts(seg_ptr, u) };
-                                    let sv = &S::$as_simd(sl).0[ch_vecs_idx..ch_vecs_idx + V];
-                                    for k in 0..V {
-                                        acc[oi][k] = sv[k];
-                                    }
-                                } else {
-                                    let mut tmp = [0.0 as $elem; MAX_CH_VECS * MAX_SIMD_LANES];
-                                    for l in 0..(V * lanes) {
-                                        tmp[l] = unsafe {
-                                            *seg_ptr.offset((ch_start + l) as isize * fast.out_s2)
-                                        };
-                                    }
-                                    let sv = S::$as_simd(&tmp[..V * lanes]).0;
-                                    for k in 0..V {
-                                        acc[oi][k] = sv[k];
-                                    }
-                                }
-                            }
-                        }
-
-                        unsafe {
-                            $reg_chunk::<S, O, V, E, REUSE_PAIR>(
-                                simd, w, tile, run_start, count, ch_start, ch_vecs_idx, &mut acc,
-                                pack_buf,
-                            );
-                        }
-
-                        for oi in 0..tlen {
-                            let seg_ptr = unsafe {
-                                dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
-                            };
-                            if fast.out_lane_unit {
-                                let sl = unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) };
-                                let sv = &mut S::$as_mut_simd(sl).0[ch_vecs_idx..ch_vecs_idx + V];
-                                for k in 0..V {
-                                    sv[k] = acc[oi][k];
-                                }
-                            } else {
-                                let mut tmp = [0.0 as $elem; MAX_CH_VECS * MAX_SIMD_LANES];
-                                let sv = S::$as_mut_simd(&mut tmp[..V * lanes]).0;
-                                for k in 0..V {
-                                    sv[k] = acc[oi][k];
-                                }
-                                for l in 0..(V * lanes) {
-                                    unsafe {
-                                        *seg_ptr.offset((ch_start + l) as isize * fast.out_s2) =
-                                            tmp[l];
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 2) Remaining single SIMD vectors.
-                    for v_idx in (full_chunks * V)..n_vecs {
-                        let ch_start = v_idx * lanes;
-                        let mut acc = [[zero; 1]; O];
-                        if !w.into {
-                            for oi in 0..tlen {
-                                let seg_ptr = unsafe {
-                                    dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
-                                };
-                                if fast.out_lane_unit {
-                                    let sl = unsafe { core::slice::from_raw_parts(seg_ptr, u) };
-                                    acc[oi][0] = S::$as_simd(sl).0[v_idx];
-                                } else {
-                                    let mut tmp = [0.0 as $elem; MAX_SIMD_LANES];
-                                    for l in 0..lanes {
-                                        tmp[l] = unsafe {
-                                            *seg_ptr.offset((ch_start + l) as isize * fast.out_s2)
-                                        };
-                                    }
-                                    acc[oi][0] = S::$as_simd(&tmp[..lanes]).0[0];
-                                }
-                            }
-                        }
-
-                        unsafe {
-                            $reg_chunk::<S, O, 1, E, REUSE_PAIR>(
-                                simd, w, tile, run_start, count, ch_start, v_idx, &mut acc,
-                                pack_buf,
-                            );
-                        }
-
-                        for oi in 0..tlen {
-                            let seg_ptr = unsafe {
-                                dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
-                            };
-                            if fast.out_lane_unit {
-                                let sl = unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) };
-                                S::$as_mut_simd(sl).0[v_idx] = acc[oi][0];
-                            } else {
-                                let mut tmp = [0.0 as $elem; MAX_SIMD_LANES];
-                                S::$as_mut_simd(&mut tmp[..lanes]).0[0] = acc[oi][0];
-                                for l in 0..lanes {
-                                    unsafe {
-                                        *seg_ptr.offset((ch_start + l) as isize * fast.out_s2) =
-                                            tmp[l];
-                                    }
-                                }
-                            }
-                        }
-                    }
-
-                    // 3) Scalar channel tail (`n_vecs * lanes .. u`).
-                    let tail_start = n_vecs * lanes;
-                    let tail_len = u - tail_start;
-                    if tail_len > 0 {
-                        for lane_off in 0..tail_len {
-                            let lane = tail_start + lane_off;
-                            let mut acc = [0.0 as $elem; O];
+                        for chunk in 0..full_chunks {
+                            let ch_start = chunk * V * lanes;
+                            let mut acc = [[zero; V]; O];
                             if !w.into {
                                 for oi in 0..tlen {
                                     let seg_ptr = unsafe {
                                         dest_row_base
                                             .offset(tile.out_segs[oi] as isize * fast.out_s1)
                                     };
-                                    acc[oi] = unsafe { *seg_ptr.offset(lane as isize * fast.out_s2) };
-                                }
-                            }
-                            for pos in 0..count {
-                                let space = run_start + pos;
-                                let point = match w.perm {
-                                    Some(p) => unsafe { *p.get_unchecked(space) },
-                                    None => space,
-                                };
-                                let rows = unsafe {
-                                    resolve_input_rows(
-                                        fast.num_inputs,
-                                        w.in_idx,
-                                        &fast.in_batch_strides,
-                                        point,
-                                    )
-                                };
-                                for (ps_idx, ps) in tile.packed_segs.iter().enumerate() {
-                                    let b = ps.buf as usize;
-                                    let src = unsafe { w.in_ptrs[b].0.offset(rows[b] + ps.seg_off) };
-                                    pack_buf[ps_idx] =
-                                        unsafe { *src.offset(lane as isize * ps.lane_stride) };
-                                }
-                                for pair in &tile.pairs {
-                                    let a = if pair.a_packed != u16::MAX {
-                                        pack_buf[pair.a_packed as usize]
-                                    } else {
-                                        let ab = pair.a_buf as usize;
-                                        unsafe {
-                                            *w.in_ptrs[ab].0.offset(
-                                                rows[ab] + pair.a_seg_off + lane as isize,
-                                            )
-                                        }
-                                    };
-                                    let b = if pair.b_packed != u16::MAX {
-                                        pack_buf[pair.b_packed as usize]
-                                    } else {
-                                        let bb = pair.b_buf as usize;
-                                        unsafe {
-                                            *w.in_ptrs[bb].0.offset(
-                                                rows[bb] + pair.b_seg_off + lane as isize,
-                                            )
-                                        }
-                                    };
-                                    let v = a * b;
-                                    for u_entry in
-                                        &tile.uses[pair.use_start as usize..pair.use_end as usize]
-                                    {
-                                        let sc = unsafe {
-                                            $eval_scalar(
-                                                &fast.terms,
-                                                w.in_ptrs,
-                                                &rows,
-                                                u_entry.term_start,
-                                                u_entry.term_end,
+                                    if fast.out_lane_unit {
+                                        let sl = unsafe {
+                                            core::slice::from_raw_parts(
+                                                seg_ptr.add(ch_start),
+                                                V * lanes,
                                             )
                                         };
-                                        let slot = u_entry.out_slot as usize;
-                                        acc[slot] = sc.mul_add(v, acc[slot]);
+                                        let sv = S::$as_simd(sl).0;
+                                        for k in 0..V {
+                                            acc[oi][k] = sv[k];
+                                        }
+                                    } else {
+                                        let mut tmp = [0.0 as $elem; MAX_CH_VECS * MAX_SIMD_LANES];
+                                        for l in 0..(V * lanes) {
+                                            tmp[l] = unsafe {
+                                                *seg_ptr
+                                                    .offset((ch_start + l) as isize * fast.out_s2)
+                                            };
+                                        }
+                                        let sv = S::$as_simd(&tmp[..V * lanes]).0;
+                                        for k in 0..V {
+                                            acc[oi][k] = sv[k];
+                                        }
                                     }
                                 }
                             }
+
+                            unsafe {
+                                $reg_chunk::<S, O, V, E, REUSE>(
+                                    simd, w, tile, run_start, count, ch_start, &mut acc, pack_buf,
+                                );
+                            }
+
                             for oi in 0..tlen {
                                 let seg_ptr = unsafe {
                                     dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
                                 };
-                                unsafe { *seg_ptr.offset(lane as isize * fast.out_s2) = acc[oi] };
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        /// `BoundedScratchTile` kernel: computes each unique `(vec_a, vec_b)`
-        /// product strictly ONCE per `(edge, ch_tile)` into a bounded L1-resident
-        /// scratch `[num_pairs, ch_tile]` (NEVER `[edges, num_pairs, C]`).
-        #[inline(always)]
-        unsafe fn $bnd_fn<S: Simd, const E: usize>(simd: S, w: &$worker<'_>) {
-            let fast = w.fast;
-            let u = fast.u;
-            let out_segs = fast.out_segs;
-            let num_pairs = fast.pairs.len();
-            let ch_tile: usize = $scratch_ch;
-
-            let scratch_slice = unsafe {
-                core::slice::from_raw_parts_mut(w.worker_scratch.0, w.worker_scratch_len)
-            };
-            let acc_len = out_segs * ch_tile;
-            let pair_len = num_pairs * ch_tile;
-            let pack_len = fast.global_packed.len() * ch_tile;
-            let (acc_buf, rest) = scratch_slice.split_at_mut(acc_len);
-            let (pair_buf, rest) = rest.split_at_mut(pair_len);
-            let pack_buf = &mut rest[..pack_len];
-
-            for run in w.run_range.clone() {
-                let run_start = w.run_ptr[run];
-                let run_end = w.run_ptr[run + 1];
-                let count = run_end - run_start;
-                let dest_row_base = unsafe { w.out_ptr.0.offset(run as isize * fast.out_s0) };
-
-                if count == 0 {
-                    if w.into {
-                        for seg in 0..out_segs {
-                            let seg_ptr = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
-                            if fast.out_lane_unit {
-                                unsafe { core::slice::from_raw_parts_mut(seg_ptr, u) }.fill(0.0);
-                            } else {
-                                for l in 0..u {
-                                    unsafe { *seg_ptr.offset(l as isize * fast.out_s2) = 0.0 };
-                                }
-                            }
-                        }
-                    }
-                    continue;
-                }
-
-                let mut ch_start = 0usize;
-                while ch_start < u {
-                    let ch_len = (u - ch_start).min(ch_tile);
-
-                    if w.into {
-                        for seg in 0..out_segs {
-                            acc_buf[seg * ch_tile..seg * ch_tile + ch_len].fill(0.0);
-                        }
-                    } else {
-                        for seg in 0..out_segs {
-                            let seg_ptr = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
-                            let dst = &mut acc_buf[seg * ch_tile..seg * ch_tile + ch_len];
-                            if fast.out_lane_unit {
-                                let src = unsafe {
-                                    core::slice::from_raw_parts(seg_ptr.add(ch_start), ch_len)
-                                };
-                                dst.copy_from_slice(src);
-                            } else {
-                                for l in 0..ch_len {
-                                    dst[l] = unsafe {
-                                        *seg_ptr.offset((ch_start + l) as isize * fast.out_s2)
-                                    };
-                                }
-                            }
-                        }
-                    }
-
-                    let mut prev_rows = [0isize; MAX_INPUTS];
-                    let mut has_prev = false;
-                    let mut pos = 0usize;
-                    while pos < count {
-                        let batch_edges = if E == 2 && pos + 1 < count { 2 } else { 1 };
-                        let mut edge_rows = [[0isize; MAX_INPUTS]; 2];
-                        for ei in 0..batch_edges {
-                            let space = run_start + pos + ei;
-                            let point = match w.perm {
-                                Some(p) => unsafe { *p.get_unchecked(space) },
-                                None => space,
-                            };
-                            edge_rows[ei] = unsafe {
-                                resolve_input_rows(
-                                    fast.num_inputs,
-                                    w.in_idx,
-                                    &fast.in_batch_strides,
-                                    point,
-                                )
-                            };
-                        }
-
-                        for ei in 0..batch_edges {
-                            let rows = &edge_rows[ei];
-                            let same_mask = if has_prev {
-                                same_row_mask(fast.num_inputs, &prev_rows, rows)
-                            } else {
-                                0u16
-                            };
-
-                            for (ps_idx, ps) in fast.global_packed.iter().enumerate() {
-                                if has_prev && (same_mask & (1u16 << ps.buf)) != 0 {
-                                    continue;
-                                }
-                                let b = ps.buf as usize;
-                                let src = unsafe { w.in_ptrs[b].0.offset(rows[b] + ps.seg_off) };
-                                let dst = &mut pack_buf[ps_idx * ch_tile..ps_idx * ch_tile + ch_len];
-                                for l in 0..ch_len {
-                                    dst[l] = unsafe {
-                                        *src.offset((ch_start + l) as isize * ps.lane_stride)
-                                    };
-                                }
-                            }
-
-                            // 1) Materialize ONLY the bounded `[num_pairs, ch_len]` tile for this edge.
-                            for (pid, pair) in fast.pairs.iter().enumerate() {
-                                let pair_mask = (1u16 << pair.a_buf) | (1u16 << pair.b_buf);
-                                if has_prev && (same_mask & pair_mask) == pair_mask {
-                                    continue;
-                                }
-                                let a_slice = if pair.a_packed != u16::MAX {
-                                    let ps = pair.a_packed as usize;
-                                    &pack_buf[ps * ch_tile..ps * ch_tile + ch_len]
-                                } else {
-                                    let ab = pair.a_buf as usize;
-                                    let base = unsafe {
-                                        w.in_ptrs[ab]
-                                            .0
-                                            .offset(rows[ab] + pair.a_seg_off)
-                                            .add(ch_start)
-                                    };
-                                    unsafe { core::slice::from_raw_parts(base, ch_len) }
-                                };
-                                let b_slice = if pair.b_packed != u16::MAX {
-                                    let ps = pair.b_packed as usize;
-                                    &pack_buf[ps * ch_tile..ps * ch_tile + ch_len]
-                                } else {
-                                    let bb = pair.b_buf as usize;
-                                    let base = unsafe {
-                                        w.in_ptrs[bb]
-                                            .0
-                                            .offset(rows[bb] + pair.b_seg_off)
-                                            .add(ch_start)
-                                    };
-                                    unsafe { core::slice::from_raw_parts(base, ch_len) }
-                                };
-                                let dst = &mut pair_buf[pid * ch_tile..pid * ch_tile + ch_len];
-                                let (dh, dt) = S::$as_mut_simd(dst);
-                                let (ah, at) = S::$as_simd(a_slice);
-                                let (bh, bt) = S::$as_simd(b_slice);
-                                for ((d, &a), &b) in dh.iter_mut().zip(ah.iter()).zip(bh.iter()) {
-                                    *d = simd.$mul(a, b);
-                                }
-                                for ((d, &a), &b) in dt.iter_mut().zip(at.iter()).zip(bt.iter()) {
-                                    *d = a * b;
-                                }
-                            }
-
-                            // 2) Scatter-accumulate from the bounded `[num_pairs, ch_len]` tile into L1 `acc_buf`.
-                            for (pid, pair) in fast.pairs.iter().enumerate() {
-                                let v_slice = &pair_buf[pid * ch_tile..pid * ch_tile + ch_len];
-                                let (vh, vt) = S::$as_simd(v_slice);
-                                for u_entry in
-                                    &fast.uses[pair.use_start as usize..pair.use_end as usize]
-                                {
-                                    let sc = unsafe {
-                                        $eval_scalar(
-                                            &fast.terms,
-                                            w.in_ptrs,
-                                            rows,
-                                            u_entry.term_start,
-                                            u_entry.term_end,
+                                if fast.out_lane_unit {
+                                    let sl = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            seg_ptr.add(ch_start),
+                                            V * lanes,
                                         )
                                     };
-                                    let sv = simd.$splat(sc);
-                                    let o = u_entry.out_seg as usize;
-                                    let dst = &mut acc_buf[o * ch_tile..o * ch_tile + ch_len];
-                                    let (dh, dt) = S::$as_mut_simd(dst);
-                                    for (d, &v) in dh.iter_mut().zip(vh.iter()) {
-                                        *d = simd.$mul_add(sv, v, *d);
+                                    let sv = S::$as_mut_simd(sl).0;
+                                    for k in 0..V {
+                                        sv[k] = acc[oi][k];
                                     }
-                                    for (d, &v) in dt.iter_mut().zip(vt.iter()) {
-                                        *d = sc.mul_add(v, *d);
+                                } else {
+                                    let mut tmp = [0.0 as $elem; MAX_CH_VECS * MAX_SIMD_LANES];
+                                    let sv = S::$as_mut_simd(&mut tmp[..V * lanes]).0;
+                                    for k in 0..V {
+                                        sv[k] = acc[oi][k];
+                                    }
+                                    for l in 0..(V * lanes) {
+                                        unsafe {
+                                            *seg_ptr
+                                                .offset((ch_start + l) as isize * fast.out_s2) =
+                                                tmp[l];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        for v_idx in (full_chunks * V)..n_vecs {
+                            let ch_start = v_idx * lanes;
+                            let mut acc = [[zero; 1]; O];
+                            if !w.into {
+                                for oi in 0..tlen {
+                                    let seg_ptr = unsafe {
+                                        dest_row_base
+                                            .offset(tile.out_segs[oi] as isize * fast.out_s1)
+                                    };
+                                    if fast.out_lane_unit {
+                                        let sl = unsafe {
+                                            core::slice::from_raw_parts(
+                                                seg_ptr.add(ch_start),
+                                                lanes,
+                                            )
+                                        };
+                                        acc[oi][0] = S::$as_simd(sl).0[0];
+                                    } else {
+                                        let mut tmp = [0.0 as $elem; MAX_SIMD_LANES];
+                                        for l in 0..lanes {
+                                            tmp[l] = unsafe {
+                                                *seg_ptr
+                                                    .offset((ch_start + l) as isize * fast.out_s2)
+                                            };
+                                        }
+                                        acc[oi][0] = S::$as_simd(&tmp[..lanes]).0[0];
                                     }
                                 }
                             }
 
-                            prev_rows = *rows;
-                            has_prev = true;
-                        }
-                        pos += batch_edges;
-                    }
+                            unsafe {
+                                $reg_chunk::<S, O, 1, E, REUSE>(
+                                    simd, w, tile, run_start, count, ch_start, &mut acc, pack_buf,
+                                );
+                            }
 
-                    // Store L1 accumulator tile out ONCE per receiver.
-                    for seg in 0..out_segs {
-                        let seg_ptr = unsafe { dest_row_base.offset(seg as isize * fast.out_s1) };
-                        let src = &acc_buf[seg * ch_tile..seg * ch_tile + ch_len];
-                        if fast.out_lane_unit {
-                            let dst = unsafe {
-                                core::slice::from_raw_parts_mut(seg_ptr.add(ch_start), ch_len)
-                            };
-                            dst.copy_from_slice(src);
-                        } else {
-                            for l in 0..ch_len {
-                                unsafe {
-                                    *seg_ptr.offset((ch_start + l) as isize * fast.out_s2) = src[l];
+                            for oi in 0..tlen {
+                                let seg_ptr = unsafe {
+                                    dest_row_base.offset(tile.out_segs[oi] as isize * fast.out_s1)
+                                };
+                                if fast.out_lane_unit {
+                                    let sl = unsafe {
+                                        core::slice::from_raw_parts_mut(
+                                            seg_ptr.add(ch_start),
+                                            lanes,
+                                        )
+                                    };
+                                    S::$as_mut_simd(sl).0[0] = acc[oi][0];
+                                } else {
+                                    let mut tmp = [0.0 as $elem; MAX_SIMD_LANES];
+                                    S::$as_mut_simd(&mut tmp[..lanes]).0[0] = acc[oi][0];
+                                    for l in 0..lanes {
+                                        unsafe {
+                                            *seg_ptr
+                                                .offset((ch_start + l) as isize * fast.out_s2) =
+                                                tmp[l];
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        let tail_start = n_vecs * lanes;
+                        let tail_len = u - tail_start;
+                        if tail_len > 0 {
+                            for lane_off in 0..tail_len {
+                                let lane = tail_start + lane_off;
+                                let mut acc = [0.0 as $elem; O];
+                                if !w.into {
+                                    for oi in 0..tlen {
+                                        let seg_ptr = unsafe {
+                                            dest_row_base
+                                                .offset(tile.out_segs[oi] as isize * fast.out_s1)
+                                        };
+                                        acc[oi] =
+                                            unsafe { *seg_ptr.offset(lane as isize * fast.out_s2) };
+                                    }
+                                }
+                                for pos in 0..count {
+                                    let space = run_start + pos;
+                                    let point = match w.perm {
+                                        Some(p) => unsafe { *p.get_unchecked(space) },
+                                        None => space,
+                                    };
+                                    let rows = unsafe {
+                                        resolve_input_rows(
+                                            fast.num_inputs,
+                                            w.in_idx,
+                                            &fast.in_batch_strides,
+                                            point,
+                                        )
+                                    };
+                                    for (ps_idx, ps) in tile.packed_segs.iter().enumerate() {
+                                        let b = ps.buf as usize;
+                                        let src =
+                                            unsafe { w.in_ptrs[b].0.offset(rows[b] + ps.seg_off) };
+                                        pack_buf[ps_idx] =
+                                            unsafe { *src.offset(lane as isize * ps.lane_stride) };
+                                    }
+                                    for pair in &tile.pairs {
+                                        let a = if pair.a_packed != u16::MAX {
+                                            pack_buf[pair.a_packed as usize]
+                                        } else {
+                                            let ab = pair.a_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[ab].0.offset(
+                                                    rows[ab] + pair.a_seg_off + lane as isize,
+                                                )
+                                            }
+                                        };
+                                        let b = if pair.b_packed != u16::MAX {
+                                            pack_buf[pair.b_packed as usize]
+                                        } else {
+                                            let bb = pair.b_buf as usize;
+                                            unsafe {
+                                                *w.in_ptrs[bb].0.offset(
+                                                    rows[bb] + pair.b_seg_off + lane as isize,
+                                                )
+                                            }
+                                        };
+                                        let v = a * b;
+                                        for u_entry in
+                                            &tile.uses[pair.use_start as usize..pair.use_end as usize]
+                                        {
+                                            let sc = unsafe {
+                                                $eval_scalar(
+                                                    &fast.terms,
+                                                    w.in_ptrs,
+                                                    &rows,
+                                                    u_entry.term_start,
+                                                    u_entry.term_end,
+                                                )
+                                            };
+                                            let slot = u_entry.out_slot as usize;
+                                            acc[slot] = sc.mul_add(v, acc[slot]);
+                                        }
+                                    }
+                                }
+                                for oi in 0..tlen {
+                                    let seg_ptr = unsafe {
+                                        dest_row_base
+                                            .offset(tile.out_segs[oi] as isize * fast.out_s1)
+                                    };
+                                    unsafe {
+                                        *seg_ptr.offset(lane as isize * fast.out_s2) = acc[oi];
+                                    }
                                 }
                             }
                         }
                     }
-
-                    ch_start += ch_len;
                 }
             }
         }
@@ -1838,9 +2239,9 @@ macro_rules! impl_reassoc_simd {
                 worker_scratch_len: usize,
                 into: bool,
             ) {
-                pulp::Arch::new().dispatch($worker {
+                let arch = pulp::Arch::new();
+                let w = $args {
                     fast,
-                    config,
                     in_ptrs,
                     in_idx,
                     out_ptr,
@@ -1850,7 +2251,34 @@ macro_rules! impl_reassoc_simd {
                     worker_scratch,
                     worker_scratch_len,
                     into,
-                });
+                };
+                match config.strategy {
+                    ReassocStrategy::BoundedScratchTile => match config.edge_tile {
+                        1 => arch.dispatch($bnd_worker::<1> { w }),
+                        2 => arch.dispatch($bnd_worker::<2> { w }),
+                        _ => unreachable!(),
+                    },
+                    ReassocStrategy::RegisterReuse => match (config.out_tile, config.edge_tile) {
+                        (1, 1) => arch.dispatch($reg_worker::<1, 8, 1, true> { w }),
+                        (1, 2) => arch.dispatch($reg_worker::<1, 8, 2, true> { w }),
+                        (2, 1) => arch.dispatch($reg_worker::<2, 4, 1, true> { w }),
+                        (2, 2) => arch.dispatch($reg_worker::<2, 4, 2, true> { w }),
+                        (4, 1) => arch.dispatch($reg_worker::<4, 2, 1, true> { w }),
+                        (4, 2) => arch.dispatch($reg_worker::<4, 2, 2, true> { w }),
+                        _ => unreachable!(),
+                    },
+                    ReassocStrategy::ScalarGroupOnly => {
+                        match (config.out_tile, config.edge_tile) {
+                            (1, 1) => arch.dispatch($reg_worker::<1, 8, 1, false> { w }),
+                            (1, 2) => arch.dispatch($reg_worker::<1, 8, 2, false> { w }),
+                            (2, 1) => arch.dispatch($reg_worker::<2, 4, 1, false> { w }),
+                            (2, 2) => arch.dispatch($reg_worker::<2, 4, 2, false> { w }),
+                            (4, 1) => arch.dispatch($reg_worker::<4, 2, 1, false> { w }),
+                            (4, 2) => arch.dispatch($reg_worker::<4, 2, 2, false> { w }),
+                            _ => unreachable!(),
+                        }
+                    }
+                }
             }
         }
     };
@@ -1858,34 +2286,32 @@ macro_rules! impl_reassoc_simd {
 
 impl_reassoc_simd!(
     f32,
-    ReassocWorkerF32,
-    reassoc_reg_f32,
-    reassoc_reg_chunk_f32,
-    reassoc_bnd_f32,
+    ReassocArgsF32,
+    ReassocBndF32,
+    ReassocRegF32,
     eval_scalar_f32,
+    reassoc_reg_chunk_f32,
     f32s,
     F32_LANES,
     splat_f32s,
     mul_f32s,
     mul_add_f32s,
     as_simd_f32s,
-    as_mut_simd_f32s,
-    SCRATCH_CH_F32
+    as_mut_simd_f32s
 );
 
 impl_reassoc_simd!(
     f64,
-    ReassocWorkerF64,
-    reassoc_reg_f64,
-    reassoc_reg_chunk_f64,
-    reassoc_bnd_f64,
+    ReassocArgsF64,
+    ReassocBndF64,
+    ReassocRegF64,
     eval_scalar_f64,
+    reassoc_reg_chunk_f64,
     f64s,
     F64_LANES,
     splat_f64s,
     mul_f64s,
     mul_add_f64s,
     as_simd_f64s,
-    as_mut_simd_f64s,
-    SCRATCH_CH_F64
+    as_mut_simd_f64s
 );

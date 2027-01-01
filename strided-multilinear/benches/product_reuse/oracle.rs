@@ -197,8 +197,8 @@ pub fn eval_exact_oracle<T: ScalarElem>(
         .unwrap_or(1);
 
     // Pre-sort paths per operation by output segment (stable), matching `SegPolyPlan`.
-    let mut sorted_ops: Vec<(usize, Vec<(T, Vec<u32>)>)> =
-        Vec::with_capacity(spec.operations.len());
+    type SortedOpPaths<T> = (usize, Vec<(T, Vec<u32>)>);
+    let mut sorted_ops: Vec<SortedOpPaths<T>> = Vec::with_capacity(spec.operations.len());
     for op in spec.operations {
         let arity = op.buffers.len();
         let out_buf = op.buffers[arity - 1] as usize;
@@ -243,14 +243,14 @@ pub fn eval_exact_oracle<T: ScalarElem>(
         }
     }
 
-    for out_dense in 0..outputs.len() {
+    for (out_dense, out_view_ref) in outputs.iter_mut().enumerate() {
         let out_buf = num_inputs + out_dense;
-        let out_segs = outputs[out_dense].dims()[1];
-        let out_lanes = outputs[out_dense].dims()[2];
+        let out_segs = out_view_ref.dims()[1];
+        let out_lanes = out_view_ref.dims()[2];
         let reduce_lane = out_lanes == 1 && u > 1;
-        let out_s0 = outputs[out_dense].strides()[0];
-        let out_s1 = outputs[out_dense].strides()[1];
-        let out_s2 = outputs[out_dense].strides()[2];
+        let out_s0 = out_view_ref.strides()[0];
+        let out_s1 = out_view_ref.strides()[1];
+        let out_s2 = out_view_ref.strides()[2];
         let out_mode = &spec.indexes[out_buf][0];
 
         let eval_row_into_acc = |point: usize, acc: &mut [T]| {
@@ -341,7 +341,7 @@ pub fn eval_exact_oracle<T: ScalarElem>(
                     let start = ptr[r];
                     let end = ptr[r + 1];
                     let count = end - start;
-                    read_dest(r, &outputs[out_dense], &mut acc);
+                    read_dest(r, out_view_ref, &mut acc);
                     let blocks = if count <= BLOCK_ROWS {
                         1
                     } else {
@@ -368,18 +368,18 @@ pub fn eval_exact_oracle<T: ScalarElem>(
                             }
                         }
                     }
-                    write_dest(r, &mut outputs[out_dense], &acc);
+                    write_dest(r, out_view_ref, &acc);
                 }
             }
             IndexMode::Batched => {
                 for point in 0..batch {
-                    read_dest(point, &outputs[out_dense], &mut acc);
+                    read_dest(point, out_view_ref, &mut acc);
                     eval_row_into_acc(point, &mut acc);
-                    write_dest(point, &mut outputs[out_dense], &acc);
+                    write_dest(point, out_view_ref, &acc);
                 }
             }
             IndexMode::Shared => {
-                read_dest(0, &outputs[out_dense], &mut acc);
+                read_dest(0, out_view_ref, &mut acc);
                 let blocks = if batch <= BLOCK_ROWS {
                     1
                 } else {
@@ -402,7 +402,7 @@ pub fn eval_exact_oracle<T: ScalarElem>(
                         }
                     }
                 }
-                write_dest(0, &mut outputs[out_dense], &acc);
+                write_dest(0, out_view_ref, &acc);
             }
             IndexMode::Gather(_) | IndexMode::Gather64(_) => {
                 panic!("output cannot have Gather mode");

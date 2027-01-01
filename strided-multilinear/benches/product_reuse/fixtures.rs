@@ -331,19 +331,19 @@ fn real_to_complex(l: i32) -> Vec<Vec<(f64, f64)>> {
     let n = (2 * l + 1) as usize;
     let mut u = vec![vec![(0.0f64, 0.0f64); n]; n];
     let inv_s2 = core::f64::consts::FRAC_1_SQRT_2;
-    for idx in 0..n {
+    for (idx, row) in u.iter_mut().enumerate() {
         let m = idx as i32 - l;
         if m == 0 {
-            u[idx][idx] = (1.0, 0.0);
+            row[idx] = (1.0, 0.0);
         } else if m > 0 {
             let sign = if m % 2 == 0 { 1.0 } else { -1.0 };
-            u[idx][(l + m) as usize] = (sign * inv_s2, 0.0);
-            u[idx][(l - m) as usize] = (inv_s2, 0.0);
+            row[(l + m) as usize] = (sign * inv_s2, 0.0);
+            row[(l - m) as usize] = (inv_s2, 0.0);
         } else {
             let am = -m;
             let sign = if am % 2 == 0 { 1.0 } else { -1.0 };
-            u[idx][(l + am) as usize] = (0.0, sign * inv_s2);
-            u[idx][(l - am) as usize] = (0.0, -inv_s2);
+            row[(l + am) as usize] = (0.0, sign * inv_s2);
+            row[(l - am) as usize] = (0.0, -inv_s2);
         }
     }
     u
@@ -390,17 +390,15 @@ pub fn generate_mp0b3_so3_paths() -> Mp0b3Paths {
         // Include a realistic per-instruction path weight `1 / sqrt(d1 * d2)`.
         let path_weight = 1.0 / ((d1 * d2) as f64).sqrt();
 
-        for i in 0..d1 {
-            for j in 0..d2 {
-                for k in 0..d3 {
+        for (i, u1_i) in u1.iter().enumerate() {
+            for (j, u2_j) in u2.iter().enumerate() {
+                for (k, u3_k) in u3.iter().enumerate() {
                     let mut re = 0.0f64;
-                    for a in 0..d1 {
-                        let (u1r, u1i) = u1[i][a];
+                    for (a, &(u1r, u1i)) in u1_i.iter().enumerate() {
                         if u1r == 0.0 && u1i == 0.0 {
                             continue;
                         }
-                        for b in 0..d2 {
-                            let (u2r, u2i) = u2[j][b];
+                        for (b, &(u2r, u2i)) in u2_j.iter().enumerate() {
                             if u2r == 0.0 && u2i == 0.0 {
                                 continue;
                             }
@@ -414,7 +412,7 @@ pub fn generate_mp0b3_so3_paths() -> Mp0b3Paths {
                             if cg == 0.0 {
                                 continue;
                             }
-                            let (u3r, u3i) = u3[k][(l3 + m3) as usize];
+                            let (u3r, u3i) = u3_k[(l3 + m3) as usize];
                             // Product u1 * u2 * conj(u3) * cg: real part only (l1+l2+l3 is even).
                             let p12_r = u1r * u2r - u1i * u2i;
                             let p12_i = u1r * u2i + u1i * u2r;
