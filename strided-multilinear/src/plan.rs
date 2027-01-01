@@ -71,8 +71,10 @@
 //! input whose lane extent is `u` but whose lane stride is not 1 is *packed*:
 //! per batch point the replay copies its `[num_segments, u]` row block into a
 //! contiguous tile in the caller's scratch, and the plan stores its path offsets
-//! in tile space (`segment_id * u`) instead of buffer space. An input with lane
-//! extent 1 is a splat: one value broadcast over the `u` lanes, the same read the
+//! in tile space (`segment_id * u`) instead of buffer space. When that copy is
+//! expected to cost more than the lane kernel saves, the operation replays the
+//! scalar loop on the buffer itself (`pack_cost` for one to three inputs,
+//! [`MAX_PACKED_SEGMENTS_PER_PATH`] for four). An input with lane extent 1 is a splat: one value broadcast over the `u` lanes, the same read the
 //! scalar replay did.
 
 use core::ops::{Add, Mul, Range};
@@ -82,7 +84,9 @@ use strided_basic::execution::is_injective_layout;
 use strided_basic::{Result as StridedResult, StridedError};
 
 use crate::error::SegPolyError;
-use crate::spec::{IndexMode, Layout, ModeKind, Spec};
+use crate::spec::{IndexMode, Layout, ModeKind, Path, Spec};
+
+use pack_cost::{packing_pays, PackedOperand};
 
 /// Rows in one fixed reduction block.
 ///
@@ -114,7 +118,8 @@ const MAX_LANE_INPUTS: usize = 4;
 /// lane extent, lane stride neither 0 nor 1), whatever its path count. The
 /// segments count once per operand occurrence, so a buffer named three times
 /// counts three times. With no packed input the count is 0 and the operation
-/// always takes the kernel, as one to three inputs do whatever they pack.
+/// always takes the kernel. One to three inputs are decided by [`pack_cost`]
+/// instead.
 ///
 /// The replay packs every segment of such an input at every batch point, while the
 /// scalar loop reads only the segments the paths name. Without the rule, one path
@@ -243,9 +248,10 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: one to three inputs always, four unless they pack more than
-    /// [`MAX_PACKED_SEGMENTS_PER_PATH`] segments per path. The others take the
-    /// general scalar path in `accumulate`.
+    /// kernel: up to [`MAX_LANE_INPUTS`] inputs, unless packing them costs more than
+    /// the kernel saves ([`pack_cost::packing_pays`] for one to three inputs,
+    /// [`MAX_PACKED_SEGMENTS_PER_PATH`] for four). The others take the general
+    /// scalar path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
     /// one scalar broadcast over the lane axis rather than `u` lanes.
@@ -634,20 +640,41 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             // The lane kernel takes one to `MAX_LANE_INPUTS` inputs; the others
             // keep the general scalar loop, and they are also the ones that must
             // not have their offsets rewritten (see `tiled` below).
-            let packed_segments = op_inputs
-                .iter()
-                .filter(|&&input| packed[input as usize])
-                .fold(0usize, |sum, &input| {
-                    sum.saturating_add(dims[input as usize][1])
-                });
+            //
+            // Packing gate: the replay copies every segment of a packed input at
+            // every batch point, so an operation leaves the kernel when that costs
+            // more than its paths save. Inputs read in place and splats do not count.
+            let packed_operands = || {
+                let inputs = op_inputs.iter().enumerate();
+                inputs.filter(|&(_, &input)| packed[input as usize])
+            };
             let lanes = match op_inputs.len() {
-                1..=3 => true,
-                // Packing gate: a four-input operation leaves the kernel when its
-                // packed inputs hold more than two segments per path, because the
-                // replay would copy them all at every batch point. Inputs read in
-                // place and splats do not count. One to three inputs are not gated.
+                1..=3 => {
+                    let operands: Vec<PackedOperand> = packed_operands()
+                        .map(|(position, &input)| {
+                            let [_, segments, _] = dims[input as usize];
+                            let [_, segment_stride, lane_stride] = strides[input as usize];
+                            PackedOperand {
+                                segments,
+                                unread: segments - named_segments(op_paths, position),
+                                segment_stride,
+                                lane_stride,
+                            }
+                        })
+                        .collect();
+                    packing_pays(
+                        op_inputs.len(),
+                        op_paths.len(),
+                        u,
+                        core::mem::size_of::<T>(),
+                        &operands,
+                    )
+                }
                 MAX_LANE_INPUTS => {
-                    packed_segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
+                    let segments = packed_operands().fold(0usize, |sum, (_, &input)| {
+                        sum.saturating_add(dims[input as usize][1])
+                    });
+                    segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
                 }
                 _ => false,
             };
@@ -1003,6 +1030,14 @@ fn zero_u32(len: usize) -> StridedResult<Vec<u32>> {
     Ok(table)
 }
 
+/// Distinct segments the paths name through the operand at `position`.
+fn named_segments(paths: &[Path<'_>], position: usize) -> usize {
+    let mut named: Vec<u32> = paths.iter().map(|path| path.segments[position]).collect();
+    named.sort_unstable();
+    named.dedup();
+    named.len()
+}
+
 fn block_count(rows: usize, block_rows: usize) -> usize {
     if rows <= block_rows {
         1
@@ -1084,6 +1119,7 @@ fn check_layout(layout: &Layout<'_>) -> StridedResult<()> {
 }
 
 mod exec;
+mod pack_cost;
 
 #[cfg(test)]
 #[path = "plan/tests.rs"]

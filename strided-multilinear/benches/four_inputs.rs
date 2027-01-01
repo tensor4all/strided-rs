@@ -10,8 +10,12 @@
 //!   Arities one to three are the regression guard, five is the scalar fallback.
 //!   `unit-lane` has one lane; `packed` has lane stride 2; `splat` broadcasts every
 //!   input but the first.
-//! - `packed-sparse`: one path over 64-segment packed inputs. Four inputs take the
-//!   scalar loop here, because packing every segment would cost more than it saves.
+//! - `packed-sparse`: one path over 64-segment packed inputs. Up to four inputs
+//!   take the scalar loop here, because packing every segment would cost more than
+//!   it saves.
+//! - `gate-PxSxU`: one to three packed inputs, `P` paths over `S` segments of `U`
+//!   lanes at stride 2 (`-wide`: 16), around the packing decision of
+//!   tensor4all/strided-rs#672.
 //! - `cubic`: channel-weighted cubic, `coeff[p,c] * x[a,c] * x[b,c] * x[d,c]`.
 //! - `distance/direct`: a scalar derivative per edge from four inputs, against
 //!   `distance/composed`, the three-input gradient materialised and then dotted.
@@ -70,7 +74,7 @@ fn report(name: &str, mut call: impl FnMut(), bits: impl FnOnce() -> u64) {
     times.sort_by(f64::total_cmp);
     let at = |quarter: usize| times[(SAMPLES - 1) * quarter / 4];
     println!(
-        "{name:<30} {:>10.2} {:>10.2} {:>10.2}  {:016x}",
+        "{name:<34} {:>10.2} {:>10.2} {:>10.2}  {:016x}",
         at(2),
         at(1),
         at(3),
@@ -180,6 +184,39 @@ fn operation_row<T: SegPolyElem + Into<f64>>(name: &str, inputs: &[Input], u: us
         },
         || hash(&out.borrow()),
     );
+}
+
+/// The layouts of tensor4all/strided-rs#672: paths, segments, lanes, lane stride.
+const GATE: [(usize, usize, usize, usize); 14] = [
+    (1, 2, 128, 2),
+    (1, 4, 128, 2),
+    (1, 16, 128, 2),
+    (1, 64, 128, 2),
+    (1, 256, 128, 2),
+    (1, 64, 8, 2),
+    (1, 256, 8, 2),
+    (4, 16, 128, 2),
+    (32, 32, 128, 2),
+    (32, 64, 128, 2),
+    (64, 64, 128, 2),
+    (32, 64, 8, 2),
+    (1, 64, 128, 16),
+    (32, 64, 128, 16),
+];
+
+fn gate_rows<T: SegPolyElem + Into<f64>>(dtype: &str) {
+    for (paths, segments, lanes, step) in GATE {
+        let input = Input {
+            segments,
+            lanes,
+            step,
+        };
+        let wide = if step == 2 { "" } else { "-wide" };
+        for arity in 1..=3 {
+            let name = format!("arity-{arity}/gate-{paths}x{segments}x{lanes}{wide}/{dtype}");
+            operation_row::<T>(&name, &vec![input; arity], lanes, paths);
+        }
+    }
 }
 
 fn arity_rows<T: SegPolyElem + Into<f64>>(dtype: &str) {
@@ -355,11 +392,13 @@ fn distance() {
 
 fn main() {
     println!(
-        "{:<30} {:>10} {:>10} {:>10}  bits",
+        "{:<34} {:>10} {:>10} {:>10}  bits",
         "row", "median us", "q1", "q3"
     );
     arity_rows::<f32>("f32");
     arity_rows::<f64>("f64");
+    gate_rows::<f32>("f32");
+    gate_rows::<f64>("f64");
     cubic();
     distance();
 }

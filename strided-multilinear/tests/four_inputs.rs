@@ -1,5 +1,5 @@
-//! Four-input operations against a fixed-order scalar oracle
-//! (tensor4all/strided-rs#666).
+//! Four-input operations, and the packing gate of one to three inputs, against a
+//! fixed-order scalar oracle (tensor4all/strided-rs#666, #672).
 //!
 //! The oracle below is a transcription of the documented summation order over
 //! original-buffer coordinates; it shares no code with the plan. Every comparison
@@ -519,6 +519,103 @@ fn packing_gate<T: Elem>() {
 fn few_paths_over_many_packed_segments_keep_the_scalar_route() {
     packing_gate::<f64>();
     packing_gate::<f32>();
+}
+
+/// One to three inputs over seven paths: a few packed segments reserve tiles for
+/// the lane kernel, many keep the scalar loop and reserve none. The bits are the
+/// oracle's on both sides, whatever the other operands are.
+fn cost_gate<T: Elem>() {
+    let (batch, u) = (3usize, 4 * lane_width::<T>() + 1);
+    let dense = Lanes::Slice { pad: 0 };
+    for inputs in 1..=3usize {
+        for step in [2, -3] {
+            // Which operands are packed; the others are read in place or splatted.
+            for packed in 1..1u32 << inputs {
+                let count = packed.count_ones() as usize;
+                for (segments, tiles) in [(4, count * 4 * u), (256, 0)] {
+                    for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
+                        let lanes = |t: usize| match (packed & (1 << t) != 0, t) {
+                            (true, _) => Lanes::Packed { step },
+                            (false, 1) => Lanes::Unit,
+                            (false, _) => dense,
+                        };
+                        let case = Case {
+                            batch,
+                            inputs: (0..inputs)
+                                .map(|t| {
+                                    let seed = 1 + t as u64;
+                                    operand(batch, segments, u, lanes(t), Mode::Batched, seed)
+                                })
+                                .collect(),
+                            outputs: vec![operand(rows, 2, u, dense, mode, 9)],
+                            ops: vec![Op {
+                                buffers: (0..=inputs as u32).collect(),
+                                paths: paths(inputs, segments, 2),
+                            }],
+                            expected: vec![],
+                        };
+                        let what = format!(
+                            "{inputs} inputs, packed {packed:#b}, step {step}, {segments} segments"
+                        );
+                        let plan = check::<T>(&case, &what);
+                        assert_eq!(plan.scratch_len(1, batch), 2 * u + tiles, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn one_to_three_inputs_match_the_oracle_on_both_sides_of_the_packing_gate() {
+    cost_gate::<f64>();
+    cost_gate::<f32>();
+}
+
+/// Two operations of one plan read the same lane-strided buffer, one from a tile
+/// and one in place, so their path offsets live in different spaces.
+fn one_buffer_on_both_routes<T: Elem>() {
+    let (batch, segments, u) = (3usize, 16usize, 4 * lane_width::<T>() + 1);
+    let dense = Lanes::Slice { pad: 0 };
+    let many: Vec<PathSpec> = (0..8).flat_map(|_| paths(2, segments, 2)).collect();
+    let op = |paths: Vec<PathSpec>| Op {
+        buffers: vec![0, 1, 2],
+        paths,
+    };
+    let case = |ops: Vec<Op>| Case {
+        batch,
+        inputs: vec![
+            operand(
+                batch,
+                segments,
+                u,
+                Lanes::Packed { step: 2 },
+                Mode::Batched,
+                1,
+            ),
+            operand(1, segments, u, dense, Mode::Shared, 2),
+        ],
+        outputs: vec![operand(batch, 2, u, dense, Mode::Batched, 3)],
+        ops,
+        expected: vec![],
+    };
+    let few = || paths(2, segments, 2)[6..].to_vec();
+    let tiles = |ops: Vec<Op>, what: &str| {
+        let plan = check::<T>(&case(ops), what);
+        plan.scratch_len(1, batch) - 2 * u
+    };
+    assert_eq!(tiles(vec![op(many.clone())], "many paths"), segments * u);
+    assert_eq!(tiles(vec![op(few())], "one path"), 0);
+    assert_eq!(
+        tiles(vec![op(few()), op(many), op(few())], "both"),
+        segments * u
+    );
+}
+
+#[test]
+fn one_buffer_may_be_packed_by_one_operation_and_read_in_place_by_another() {
+    one_buffer_on_both_routes::<f64>();
+    one_buffer_on_both_routes::<f32>();
 }
 
 #[test]

@@ -832,10 +832,20 @@ fn a_fused_plan_matches_the_split_plans_bit_for_bit() {
     // One run longer than one block, so the scattered accumulators split into
     // block partials and the combine runs for both of them.
     assert_fused_matches_split(300, 1, 2, 2, false);
-    // The same, with packed lane-strided inputs and non-contiguous accumulators;
-    // 300 rows put those in a block slot, 5 rows in a `Child` slot.
+    // The same, with lane-strided inputs and non-contiguous accumulators; 300 rows
+    // put those in a block slot, 5 rows in a `Child` slot. Two or three lanes are
+    // too few to pack, so those replay the scalar loop; nine are packed.
     assert_fused_matches_split(300, 1, 2, 2, true);
     assert_fused_matches_split(5, 3, 2, 3, true);
+    for (batch, sources) in [(300, 1), (5, 3)] {
+        assert_fused_matches_split(batch, sources, 2, 9, true);
+        let scratch = |strided| {
+            let (fused, _) = fused_case(batch, sources, 2, 9, strided);
+            let plan = fused.compile().expect("the fused case compiles");
+            plan.scratch_len(1, batch)
+        };
+        assert_eq!(scratch(true), scratch(false) + 2 * 9, "one pack tile");
+    }
 }
 
 #[test]

@@ -25,10 +25,9 @@
 //! applies to every lane. The second kind is a *splat*, selected by a const mask
 //! so the choice folds away per instantiation instead of branching per lane.
 //!
-//! The plan keeps a four-input operation off this kernel when its packed inputs
-//! hold more than two segments per path, counted per operand occurrence
-//! (`MAX_PACKED_SEGMENTS_PER_PATH` in `crate::plan`): packing them would cost more
-//! than the kernel saves. Every operation of one to three inputs comes here.
+//! The plan keeps an operation off this kernel when packing its inputs would cost
+//! more than the kernel saves: by the estimated work for one to three inputs
+//! (`crate::plan`'s `pack_cost`), by `MAX_PACKED_SEGMENTS_PER_PATH` for four.
 //!
 //! **The dispatch is per operation row, not per path.** One row of the CG plan
 //! carries 86 paths, so resolving the ISA and the mask once per path cost more

@@ -1305,9 +1305,10 @@ fn rejects_gather_indices_out_of_range() {
     ));
 }
 
-/// A minimal lane-reducing plan whose x operand has the given lane stride.
+/// A minimal lane-reducing plan whose x operand has the given lane stride, with
+/// enough lanes that packing them pays.
 fn lane_reduction_plan(lane_stride: isize) -> SegPolyPlan<f64> {
-    let u = 5;
+    let u = LANE_U;
     let span = (u as isize - 1) * lane_stride.unsigned_abs() as isize + 1;
     let x_dims = [1usize, 2, u];
     let x_strides = [2 * span, span, lane_stride];

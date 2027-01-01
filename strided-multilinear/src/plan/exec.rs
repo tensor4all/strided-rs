@@ -1155,8 +1155,9 @@ unsafe fn accumulate<T: SegPolyElem>(
     /// both. Past this width the lane loop accumulates directly.
     ///
     /// `shortcut: this path runs only for an operation with more than
-    /// `MAX_LANE_INPUTS` inputs, with none at all, or with four that pack more than
-    /// `MAX_PACKED_SEGMENTS_PER_PATH` segments per path, so it still indexes lanes by a runtime step and vectorises poorly. Raise the limit, the arity match and the
+    /// `MAX_LANE_INPUTS` inputs, with none at all, or whose packing the plan expects
+    /// to cost more than the lane kernel saves, so it still indexes lanes by a
+    /// runtime step and vectorises poorly. Raise the limit, the arity match and the
     /// kernel's mask table together when a deeper arity is the measured bottleneck`
     /// (strided-rs#479; four inputs: strided-rs#666).
     const LANE_TILE: usize = 64;
