@@ -8,7 +8,8 @@ inlined loop body once per SIMD level and picks one at run time
 in release mode with `RUSTFLAGS` cleared, so the build target is the x86-64
 baseline, runs it, and disassembles it. Each check names a dispatched body and one arithmetic
 instruction it must hold: the pulp `V4` version must use it on `zmm` registers
-and the `V3` version on `ymm` registers. A body that pulp calls without
+and the `V3` version on `ymm` registers, without an EVEX-only operand (`zmm`,
+registers 16-31, a mask register) that an AVX2 host cannot decode. A body that pulp calls without
 inlining keeps the baseline instructions and fails the check.
 
 Run with `python3 scripts/check-runtime-simd-dispatch.py` on an x86-64 host with
@@ -124,6 +125,9 @@ CHECKS = [
     ),
     ("strided_multilinear::simd::RowF64<", "vmulpd"),
     ("strided_multilinear::simd::RowF32<", "vmulps"),
+    # The widest row: four inputs, all of them lane slices.
+    ("strided_multilinear::simd::RowF64<4, 15>", "vmulpd"),
+    ("strided_multilinear::simd::RowF32<4, 15>", "vmulps"),
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
     ("strided_basic::reduce_view::SweepBlock<f64", "vcmpunordpd"),
     ("strided_basic::norm_reduce::FoldSlice<", "vaddpd"),
@@ -152,6 +156,9 @@ CHECKS = [
 ]
 
 LEVELS = [("V4", "zmm"), ("V3", "ymm")]
+
+# Operands only an EVEX encoding has; a `V3` body must hold none of them.
+EVEX_ONLY = re.compile(r"%zmm|%[xy]mm(?:1[6-9]|2\d|3[01])\b|%k[0-7]\b")
 
 FUNCTION = re.compile(r"^[0-9a-f]+ <(.*)>:$")
 
@@ -185,6 +192,13 @@ def failures(functions: dict[str, list[str]]) -> list[str]:
                 for name in candidates
                 for text in functions[name]
             )
+            if level == "V3":
+                missing += [
+                    f"{name}: a V3 body holds the EVEX instruction {text}"
+                    for name in candidates
+                    for text in functions[name]
+                    if EVEX_ONLY.search(text)
+                ]
             if not found:
                 missing.append(
                     f"{body}: no {level} version uses {instruction} on {register} "

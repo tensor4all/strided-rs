@@ -62,7 +62,7 @@ fn check<T: SegPolyElem + PartialEq>(
     let span = (U - 1) * lane_stride + 1;
     execute(x, w, lane_stride as isize, buffers, out);
     // The same sum in the documented order: paths, then rows, then lanes.
-    let mut expected = vec![T::zero(); BATCH * SEGMENTS * U];
+    let mut expected = [T::zero(); BATCH * SEGMENTS * U];
     for segment in 0..SEGMENTS {
         let coefficient = T::from_coefficient(COEFFS[segment]);
         for batch in 0..BATCH {
