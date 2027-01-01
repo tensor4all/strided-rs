@@ -81,6 +81,19 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
 
     fn identity() -> Self;
     fn push(&mut self, value: T);
+    /// Adds `value` on the moderate-range fast path, setting `bad` when the
+    /// value needs the scaled buckets.
+    ///
+    /// The accumulator must hold only fast-path contributions (it starts at
+    /// `identity()`). Accumulators without a range branch ignore `bad`; for
+    /// [`BlueAcc`], `bad` stays zero exactly when every component is in
+    /// `[TSML, TBIG]` or zero, and the caller must then discard the fast
+    /// accumulator and redo the same element order with `push`.
+    #[inline(always)]
+    fn push_fast(&mut self, value: T, bad: &mut u8) {
+        let _ = bad;
+        self.push(value);
+    }
     fn combine(self, rhs: Self) -> Self;
     fn finish(self) -> f64;
     /// Sweeps a block of adjacent outputs, updating each with its reduced
@@ -458,6 +471,11 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
         if COMPLEX {
             self.push_real(to_f64(value.im()));
         }
+    }
+
+    #[inline(always)]
+    fn push_fast(&mut self, value: T, bad: &mut u8) {
+        self.smed += Self::sweep_term(value, bad);
     }
 
     #[inline(always)]
@@ -951,6 +969,64 @@ where
 }
 
 /// Folds one contiguous slice with independent lane accumulators.
+///
+/// With `FAST`, each lane accumulates through [`NormAcc::push_fast`] and
+/// returns the combined range flag; `bad` is only meaningful when `FAST`.
+#[inline(always)]
+fn fold_slice_mode<A, T, Op, const FAST: bool>(slice: &[T]) -> (A, u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    let mut bad = 0u8;
+    if slice.len() < 2 * LANES {
+        let mut acc = A::identity();
+        for &value in slice {
+            let value = Op::apply(value);
+            if FAST {
+                acc.push_fast(value, &mut bad);
+            } else {
+                acc.push(value);
+            }
+        }
+        return (acc, bad);
+    }
+    let (head, rest) = slice.split_at(LANES);
+    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
+        let mut acc = A::identity();
+        let value = Op::apply(head[lane]);
+        if FAST {
+            acc.push_fast(value, &mut bad);
+        } else {
+            acc.push(value);
+        }
+        acc
+    });
+    let (chunks, remainder) = rest.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+            let value = Op::apply(value);
+            if FAST {
+                lane.push_fast(value, &mut bad);
+            } else {
+                lane.push(value);
+            }
+        }
+    }
+    for (lane, &value) in lanes.iter_mut().zip(remainder) {
+        let value = Op::apply(value);
+        if FAST {
+            lane.push_fast(value, &mut bad);
+        } else {
+            lane.push(value);
+        }
+    }
+    (combine_lanes(lanes), bad)
+}
+
+/// Folds one contiguous slice with independent lane accumulators using the
+/// scaled buckets.
 #[inline(always)]
 fn fold_slice<A, T, Op>(slice: &[T]) -> A
 where
@@ -958,29 +1034,19 @@ where
     T: ComplexFloat,
     Op: ElementOp<T>,
 {
-    if slice.len() < 2 * LANES {
-        let mut acc = A::identity();
-        for &value in slice {
-            acc.push(Op::apply(value));
-        }
-        return acc;
-    }
-    let (head, rest) = slice.split_at(LANES);
-    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
-        let mut acc = A::identity();
-        acc.push(Op::apply(head[lane]));
-        acc
-    });
-    let (chunks, remainder) = rest.as_chunks::<LANES>();
-    for chunk in chunks {
-        for (lane, &value) in lanes.iter_mut().zip(chunk) {
-            lane.push(Op::apply(value));
-        }
-    }
-    for (lane, &value) in lanes.iter_mut().zip(remainder) {
-        lane.push(Op::apply(value));
-    }
-    combine_lanes(lanes)
+    fold_slice_mode::<A, T, Op, false>(slice).0
+}
+
+/// Folds one contiguous slice with independent lane accumulators on the
+/// moderate-range fast path.
+#[inline(always)]
+fn fold_slice_fast<A, T, Op>(slice: &[T]) -> (A, u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    fold_slice_mode::<A, T, Op, true>(slice)
 }
 
 /// Dispatched contiguous leaf body for [`push_run`].
@@ -1030,6 +1096,49 @@ where
     fold_slice::<A, T, Op>(slice)
 }
 
+/// Dispatched moderate-range contiguous leaf body for [`push_run_fast`].
+#[cfg(feature = "simd")]
+struct FoldSliceFast<'a, A, T, Op> {
+    slice: &'a [T],
+    _acc: core::marker::PhantomData<A>,
+    _op: core::marker::PhantomData<Op>,
+}
+
+#[cfg(feature = "simd")]
+impl<A, T, Op> pulp::WithSimd for FoldSliceFast<'_, A, T, Op>
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    type Output = (A, u8);
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) -> Self::Output {
+        fold_slice_fast::<A, T, Op>(self.slice)
+    }
+}
+
+/// Runs [`fold_slice_fast`] under runtime SIMD dispatch when the slice is large
+/// enough to amortize the dispatch.
+#[inline(always)]
+fn dispatch_fold_slice_fast<A, T, Op>(slice: &[T]) -> (A, u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    #[cfg(feature = "simd")]
+    if slice.len() >= crate::simd::DISPATCH_MIN_LEN {
+        return pulp::Arch::new().dispatch(FoldSliceFast {
+            slice,
+            _acc: core::marker::PhantomData::<A>,
+            _op: core::marker::PhantomData::<Op>,
+        });
+    }
+    fold_slice_fast::<A, T, Op>(slice)
+}
+
 /// Folds `len` elements starting at `ptr` with step `stride` into `acc`.
 ///
 /// # Safety
@@ -1055,6 +1164,41 @@ where
     for index in 0..len {
         // SAFETY: the caller proves every visited element is readable.
         acc.push(Op::apply(unsafe { *cursor }));
+        if index + 1 < len {
+            cursor = cursor.wrapping_offset(stride);
+        }
+    }
+}
+
+/// Folds `len` elements starting at `ptr` with step `stride` into `acc` on the
+/// moderate-range fast path, setting `bad` when any element needs the scaled
+/// buckets.
+///
+/// # Safety
+/// Every `ptr.offset(i * stride)` for `i < len` must be a readable element.
+#[inline(always)]
+fn push_run_fast<A, T, Op>(ptr: *const T, stride: isize, len: usize, acc: &mut A, bad: &mut u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    if len == 0 {
+        return;
+    }
+    if stride == 1 {
+        // SAFETY: the caller proves `len` readable unit-stride elements.
+        let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
+        let (local, local_bad) = dispatch_fold_slice_fast::<A, T, Op>(slice);
+        *acc = A::combine(*acc, local);
+        *bad |= local_bad;
+        return;
+    }
+    let mut cursor = ptr;
+    for index in 0..len {
+        // SAFETY: the caller proves every visited element is readable.
+        let value = Op::apply(unsafe { *cursor });
+        acc.push_fast(value, bad);
         if index + 1 < len {
             cursor = cursor.wrapping_offset(stride);
         }
@@ -1236,6 +1380,50 @@ unsafe fn dispatch_sweep_run_init<A, T, Op>(
     unsafe { push_sweep_run_init::<A, T, Op>(ptr, stride, len, accs) };
 }
 
+/// Folds one full-reduction leaf over fused dims and strides.
+///
+/// With `FAST`, the leaf accumulates on the moderate-range fast path and
+/// returns its range flag; the caller redoes the whole leaf with the scaled
+/// buckets when the flag is set.
+fn fold_leaf<A, T, Op, const FAST: bool>(
+    src: SendPtr<T>,
+    dims: &[usize],
+    strides: &[isize],
+    blocks: &[usize],
+    offset: isize,
+) -> (A, u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    let mut acc = A::identity();
+    let mut bad = 0u8;
+    let initial = [offset];
+    let stride_refs: [&[isize]; 1] = [strides];
+    // INVARIANT: the callback is infallible, so the preordered walk's only
+    // error source cannot occur; all offsets were validated by the view.
+    let _ = for_each_inner_block_preordered(
+        dims,
+        blocks,
+        &stride_refs,
+        &initial,
+        |offsets, len, inner| {
+            let stride = inner.first().copied().unwrap_or(1);
+            // SAFETY: the fused plan visits exactly the validated source
+            // elements of this subregion.
+            let ptr = unsafe { src.as_const().offset(offsets[0]) };
+            if FAST {
+                push_run_fast::<A, T, Op>(ptr, stride, len, &mut acc, &mut bad);
+            } else {
+                push_run::<A, T, Op>(ptr, stride, len, &mut acc);
+            }
+            Ok(())
+        },
+    );
+    (acc, bad)
+}
+
 /// Deterministic full-reduction tree over fused dims and strides.
 ///
 /// The tree shape depends only on the layout and [`FULL_REDUCE_LEAF`], never on
@@ -1256,29 +1444,10 @@ where
     Op: ElementOp<T>,
 {
     if total <= FULL_REDUCE_LEAF {
-        let mut acc = A::identity();
-        let initial = [offset];
-        let stride_refs: [&[isize]; 1] = [strides];
-        // INVARIANT: the callback is infallible, so the preordered walk's only
-        // error source cannot occur; all offsets were validated by the view.
-        let _ = for_each_inner_block_preordered(
-            dims,
-            blocks,
-            &stride_refs,
-            &initial,
-            |offsets, len, inner| {
-                let stride = inner.first().copied().unwrap_or(1);
-                // SAFETY: the fused plan visits exactly the validated source
-                // elements of this subregion.
-                push_run::<A, T, Op>(
-                    unsafe { src.as_const().offset(offsets[0]) },
-                    stride,
-                    len,
-                    &mut acc,
-                );
-                Ok(())
-            },
-        );
+        let (acc, bad) = fold_leaf::<A, T, Op, true>(src, dims, strides, blocks, offset);
+        if bad != 0 {
+            return fold_leaf::<A, T, Op, false>(src, dims, strides, blocks, offset).0;
+        }
         return acc;
     }
 
@@ -1289,26 +1458,10 @@ where
         .max_by_key(|&(_, &extent)| extent)
         .map(|(axis, _)| axis)
     else {
-        let mut acc = A::identity();
-        let initial = [offset];
-        let stride_refs: [&[isize]; 1] = [strides];
-        let _ = for_each_inner_block_preordered(
-            dims,
-            blocks,
-            &stride_refs,
-            &initial,
-            |offsets, len, inner| {
-                let stride = inner.first().copied().unwrap_or(1);
-                // SAFETY: as for the leaf above.
-                push_run::<A, T, Op>(
-                    unsafe { src.as_const().offset(offsets[0]) },
-                    stride,
-                    len,
-                    &mut acc,
-                );
-                Ok(())
-            },
-        );
+        let (acc, bad) = fold_leaf::<A, T, Op, true>(src, dims, strides, blocks, offset);
+        if bad != 0 {
+            return fold_leaf::<A, T, Op, false>(src, dims, strides, blocks, offset).0;
+        }
         return acc;
     };
 
@@ -1378,7 +1531,7 @@ fn reduce_outputs_with<A, T, F>(
     A: NormAcc<T>,
     T: ComplexFloat,
     T::Real: Float + Zero,
-    F: FnMut(isize) -> A,
+    F: FnMut(isize, bool) -> (A, u8),
 {
     let rank = kept.len();
     let mut coords_inline = [0usize; strided_view::INLINE_RANK];
@@ -1402,7 +1555,10 @@ fn reduce_outputs_with<A, T, F>(
     let mut output = range.start;
     let dest_ptr = dest.as_ptr();
     while output < range.end {
-        let acc = fold(src_off);
+        let (mut acc, bad) = fold(src_off, true);
+        if bad != 0 {
+            acc = fold(src_off, false).0;
+        }
         // SAFETY: the destination is an injective view and `output` is one of
         // its validated logical outputs.
         unsafe {
@@ -1446,12 +1602,18 @@ fn reduce_outputs_range<A, T, Op>(
     Op: ElementOp<T>,
 {
     if red_dims.is_empty() {
-        reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+        reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, fast| {
             let mut acc = A::identity();
+            let mut bad = 0u8;
             // SAFETY: a rank-0 reduced plan visits the single source element
             // of this output.
-            acc.push(Op::apply(unsafe { *src.as_const().offset(src_off) }));
-            acc
+            let value = Op::apply(unsafe { *src.as_const().offset(src_off) });
+            if fast {
+                acc.push_fast(value, &mut bad);
+            } else {
+                acc.push(value);
+            }
+            (acc, bad)
         });
         return;
     }
@@ -1462,31 +1624,37 @@ fn reduce_outputs_range<A, T, Op>(
             .unwrap_or(1);
         let len = red_dims[0];
         if stride == 1 {
-            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, fast| {
                 // SAFETY: the single fused reduced axis covers the validated
                 // source elements belonging to this output.
                 let slice =
                     unsafe { core::slice::from_raw_parts(src.as_const().offset(src_off), len) };
-                dispatch_fold_slice::<A, T, Op>(slice)
+                if fast {
+                    dispatch_fold_slice_fast::<A, T, Op>(slice)
+                } else {
+                    (dispatch_fold_slice::<A, T, Op>(slice), 0)
+                }
             });
         } else {
-            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, fast| {
                 let mut acc = A::identity();
+                let mut bad = 0u8;
                 // SAFETY: the single fused reduced axis covers the validated
                 // source elements belonging to this output.
-                push_run::<A, T, Op>(
-                    unsafe { src.as_const().offset(src_off) },
-                    stride,
-                    len,
-                    &mut acc,
-                );
-                acc
+                let ptr = unsafe { src.as_const().offset(src_off) };
+                if fast {
+                    push_run_fast::<A, T, Op>(ptr, stride, len, &mut acc, &mut bad);
+                } else {
+                    push_run::<A, T, Op>(ptr, stride, len, &mut acc);
+                }
+                (acc, bad)
             });
         }
         return;
     }
-    reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off| {
+    reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, fast| {
         let mut acc = A::identity();
+        let mut bad = 0u8;
         let initial = [src_off];
         // INVARIANT: the callback is infallible; every source offset is within
         // the validated source view.
@@ -1499,16 +1667,16 @@ fn reduce_outputs_range<A, T, Op>(
                 let stride = inner.first().copied().unwrap_or(1);
                 // SAFETY: the reduced-axis plan visits the validated source
                 // elements belonging to this output.
-                push_run::<A, T, Op>(
-                    unsafe { src.as_const().offset(offsets[0]) },
-                    stride,
-                    len,
-                    &mut acc,
-                );
+                let ptr = unsafe { src.as_const().offset(offsets[0]) };
+                if fast {
+                    push_run_fast::<A, T, Op>(ptr, stride, len, &mut acc, &mut bad);
+                } else {
+                    push_run::<A, T, Op>(ptr, stride, len, &mut acc);
+                }
                 Ok(())
             },
         );
-        acc
+        (acc, bad)
     });
 }
 

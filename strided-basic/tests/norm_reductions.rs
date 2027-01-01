@@ -411,6 +411,45 @@ fn norm_reductions_are_bit_identical_for_1_2_4_8_16_threads() {
         &[0],
         "c64 wide short block mixed magnitude",
     );
+
+    // Mixed-magnitude full reductions exercise the per-leaf BlueAcc fallback
+    // across the fixed split tree.
+    let full_f64: Vec<f64> = (0..dims[0] * dims[1])
+        .map(|i| match (i / 4096) % 4 {
+            0 => 1e-200,
+            1 => 1e200,
+            2 => 1.0 + (i % 7) as f64 * 0.25,
+            _ => 1.0,
+        })
+        .collect();
+    let full_f64_view = StridedView::<f64>::new(&full_f64, &dims, &[1, 512], 0).unwrap();
+    check_thread_counts(&full_f64_view, &[0, 1], "f64 full mixed magnitude");
+    let full_c64: Vec<Complex64> = full_f64
+        .iter()
+        .map(|&x| Complex64::new(x, -0.5 * x))
+        .collect();
+    let full_c64_view = StridedView::<Complex64>::new(&full_c64, &dims, &[1, 512], 0).unwrap();
+    check_thread_counts(&full_c64_view, &[0, 1], "c64 full mixed magnitude");
+
+    // Mixed-magnitude outputs-path reductions (column-major 64x64 axis 0)
+    // exercise the per-output BlueAcc fallback across thread ranges.
+    let out_dims = [64usize, 64];
+    let out_f64: Vec<f64> = (0..out_dims[0] * out_dims[1])
+        .map(|i| match (i / 64) % 4 {
+            0 => 1e-200,
+            1 => 1e200,
+            2 => 1.0 + (i % 5) as f64 * 0.25,
+            _ => 1.0,
+        })
+        .collect();
+    let out_f64_view = StridedView::<f64>::new(&out_f64, &out_dims, &[1, 64], 0).unwrap();
+    check_thread_counts(&out_f64_view, &[0], "f64 outputs mixed magnitude");
+    let out_c64: Vec<Complex64> = out_f64
+        .iter()
+        .map(|&x| Complex64::new(x, 0.25 * x))
+        .collect();
+    let out_c64_view = StridedView::<Complex64>::new(&out_c64, &out_dims, &[1, 64], 0).unwrap();
+    check_thread_counts(&out_c64_view, &[0], "c64 outputs mixed magnitude");
 }
 
 fn norm_f64(data: &[f64]) -> f64 {
@@ -749,6 +788,123 @@ fn sweep_norm_handles_extreme_and_zero_values() {
             );
         }
     }
+}
+
+#[test]
+fn full_reduce_and_outputs_norm_handle_extreme_values() {
+    // Full reduction across several FULL_REDUCE_LEAF leaves: the tiny and huge
+    // leaves must fall back to the scaled buckets while moderate leaves keep
+    // the fast path.
+    let n = 262_144usize;
+    let tiny = vec![1e-200_f64; n];
+    let got = norm_f64(&tiny);
+    let expected = (n as f64).sqrt() * 1e-200;
+    assert!((got - expected).abs() <= 1e-12 * expected, "tiny {got:e}");
+    let huge = vec![1e200_f64; n];
+    let got = norm_f64(&huge);
+    let expected = (n as f64).sqrt() * 1e200;
+    assert!((got - expected).abs() <= 1e-12 * expected, "huge {got:e}");
+    let mut mixed = vec![1.0_f64; n];
+    mixed[70_000] = 1e200;
+    let got = norm_f64(&mixed);
+    let expected = 1e200;
+    assert!(
+        (got - expected).abs() <= 1e-14 * expected,
+        "outlier {got:e}"
+    );
+
+    // Outputs path (single reduced axis of unit stride, leading kept stride not
+    // one) with length >= 2 * LANES so the lane fast path and per-output
+    // fallback both run.
+    let rows = 64usize;
+    let cols = 8usize;
+    let mut data = vec![0.0_f64; rows * cols];
+    for i in 0..rows {
+        data[i] = 0.0;
+        data[rows + i] = 1.0;
+        data[2 * rows + i] = 1e200;
+        data[3 * rows + i] = 1e-200;
+        data[4 * rows + i] = if i == 3 { 1e200 } else { 1.0 };
+        data[5 * rows + i] = if i == 3 { f64::NAN } else { 1.0 };
+        data[6 * rows + i] = 3.0;
+        data[7 * rows + i] = 4.0;
+    }
+    let view = StridedView::<f64>::new(&data, &[rows, cols], &[1, rows as isize], 0).unwrap();
+    let got_norm = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_norm.data()[0], 0.0);
+    assert_eq!(got_norm.data()[1], (rows as f64).sqrt());
+    assert!(
+        (got_norm.data()[2] - (rows as f64).sqrt() * 1e200).abs()
+            <= 1e-14 * (rows as f64).sqrt() * 1e200
+    );
+    assert!(
+        (got_norm.data()[3] - (rows as f64).sqrt() * 1e-200).abs()
+            <= 1e-12 * (rows as f64).sqrt() * 1e-200
+    );
+    assert!((got_norm.data()[4] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!(got_norm.data()[5].is_nan());
+    assert_eq!(got_norm.data()[6], 3.0 * (rows as f64).sqrt());
+    assert_eq!(got_norm.data()[7], 4.0 * (rows as f64).sqrt());
+
+    let mut complex = vec![Complex64::new(0.0, 0.0); rows * cols];
+    for i in 0..rows {
+        complex[i] = Complex64::new(0.0, 0.0);
+        complex[rows + i] = Complex64::new(1.0, 1.0);
+        complex[2 * rows + i] = Complex64::new(0.0, 1e-200);
+        complex[3 * rows + i] = Complex64::new(0.0, 1e200);
+        complex[4 * rows + i] = if i == 3 {
+            Complex64::new(1.0, 1e200)
+        } else {
+            Complex64::new(1.0, 1.0)
+        };
+        complex[5 * rows + i] = if i == 3 {
+            Complex64::new(1.0, f64::NAN)
+        } else {
+            Complex64::new(1.0, 1.0)
+        };
+        complex[6 * rows + i] = Complex64::new(3.0, -4.0);
+        complex[7 * rows + i] = Complex64::new(0.0, 2.0);
+    }
+    let view =
+        StridedView::<Complex64>::new(&complex, &[rows, cols], &[1, rows as isize], 0).unwrap();
+    let got_norm = norm(&view, &[0], Exec::serial()).unwrap();
+    assert_eq!(got_norm.data()[0], 0.0);
+    assert!((got_norm.data()[1] - ((2 * rows) as f64).sqrt()).abs() <= 1e-13);
+    assert!(
+        (got_norm.data()[2] - (rows as f64).sqrt() * 1e-200).abs()
+            <= 1e-12 * (rows as f64).sqrt() * 1e-200
+    );
+    assert!(
+        (got_norm.data()[3] - (rows as f64).sqrt() * 1e200).abs()
+            <= 1e-12 * (rows as f64).sqrt() * 1e200
+    );
+    assert!((got_norm.data()[4] - 1e200).abs() <= 1e-14 * 1e200);
+    assert!(got_norm.data()[5].is_nan());
+    assert!((got_norm.data()[6] - 5.0 * (rows as f64).sqrt()).abs() <= 1e-13);
+    assert!((got_norm.data()[7] - 2.0 * (rows as f64).sqrt()).abs() <= 1e-13);
+
+    // Strided reduced axis on the outputs path exercises the strided fast
+    // path and its per-output fallback.
+    let strided_dims = [33usize, 4];
+    let strided_strides = [8isize, 2];
+    let mut strided = vec![0.0_f64; 33 * 8];
+    for i in 0..33 {
+        for j in 0..4 {
+            strided[i * 8 + j * 2] = if i == 0 {
+                1e-200
+            } else if i == 1 {
+                1e200
+            } else {
+                1.0
+            };
+        }
+    }
+    let view = StridedView::<f64>::new(&strided, &strided_dims, &strided_strides, 0).unwrap();
+    let got = norm(&view, &[1], Exec::serial()).unwrap();
+    assert!((got.data()[0] - 2.0 * 1e-200).abs() <= 1e-14 * 2e-200);
+    assert!((got.data()[1] - 2.0 * 1e200).abs() <= 1e-14 * 2e200);
+    assert_eq!(got.data()[2], 2.0);
+    assert_eq!(got.data()[32], 2.0);
 }
 
 #[test]
