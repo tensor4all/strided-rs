@@ -4,18 +4,27 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
-## Unreleased
+## 0.19.7
 
-### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
+Bump all published crates together: the seven `0.19.x` crates move to 0.19.7
+and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
+`=0.19.7` (including `strided-multilinear`'s exact `strided-basic` pin).
 
-- Run four-input operations through the run-time dispatched SIMD row that one to
-  three inputs already used, for `f32` and `f64`, repeated and lane-strided
-  buffers and lane reductions included. Results are the same bits as before, and
-  the public API is unchanged.
-- `scratch_len` grows for a four-input operation with lane-strided inputs: one
-  tile per packed operand occurrence, as for one to three inputs. When
-  those operands hold more than two segments per path, the operation keeps the
-  scalar loop and the old figure.
+### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+
+- Add `CastFrom`, `cast_into` / `cast_into_uninit`, the dtype-erased one-shot
+  `erased_cast_into` / `erased_cast_into_uninit` entries, and
+  `validate_real_cast_to_i32` / `validate_real_cast_to_i64` over the shared
+  explicit-cast table. Refused values return the new `CastError`: a structured
+  `RefusedValue` carrying the `f64` value for float/complex sources,
+  `RefusedInt` carrying the exact `i64` value for integer sources, both with
+  source/target dtype labels, plus a `Strided(StridedError)` wrapper.
+  `StridedError` gains no variant, so this release stays compatible with
+  0.19.6.
+- Real and complex values cast to `i32` or `i64` are range-checked by a fold
+  over contiguous runs, split through the execution token, before any write.
+- `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
+  the float casts, and nothing is written.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
@@ -31,21 +40,37 @@ Per-release worklogs live in `docs/worklogs/`.
   across thread counts. Metadata and traversal allocate nothing up to the
   inline rank.
 
-### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+### `strided-basic` / `strided-fused`: accurate complex `expm1` and `log1p` (strided-rs#647)
 
-- Add `CastFrom`, `cast_into` / `cast_into_uninit`, the dtype-erased one-shot
-  `erased_cast_into` / `erased_cast_into_uninit` entries, and
-  `validate_real_cast_to_i32` / `validate_real_cast_to_i64` over the shared
-  explicit-cast table. Refused values return the new `CastError`: a structured
-  `RefusedValue` carrying the `f64` value for float/complex sources,
-  `RefusedInt` carrying the exact `i64` value for integer sources, both with
-  source/target dtype labels, plus a `Strided(StridedError)` wrapper.
-  `StridedError` gains no variant, so the next release stays compatible with
-  0.19.6.
-- Real and complex values cast to `i32` or `i64` are range-checked by a fold
-  over contiguous runs, split through the execution token, before any write.
-- `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
-  the float casts, and nothing is written.
+- Fused complex `expm1` and `log1p` use accurate implementations that keep the
+  tiny real and imaginary parts where `exp(z) - 1` or `ln(1 + z)` would round
+  to zero, handle the near-`-1` region and large-argument overflow, and follow
+  the real-component formulas used by tenferro-rs.
+
+### `strided-nn`: center the corrected cotangent in LayerNorm input VJP (strided-rs#646)
+
+- LayerNorm input VJP computes `g_c = g - xhat * mean(g * xhat)` and subtracts
+  `mean(g_c)`, instead of subtracting `mean(g)` computed before the `xhat`
+  correction. RMSNorm is unchanged.
+
+### `strided-nn`: `f32` softmax forwards sum in `f64` (strided-rs#649)
+
+- `f32` softmax and log-softmax forward sums accumulate in `f64` and narrow
+  once, matching the `f64` accumulation of the VJP; this changes `f32` results
+  on long rows and grows the strided axis forward scratch for the widened sum.
+
+### `strided-nn`: split long rows across threads at fixed chunks (strided-rs#652)
+
+- Long rows (more than `ROW_CHUNK_BYTES`, 32 KiB) split across threads at fixed
+  chunk boundaries when fewer whole units than workers exist, merging the chunk
+  partials in ascending order so results stay bitwise identical at every thread
+  count.
+
+### `strided-nn`: split long rows across threads only above 128 KiB (strided-rs#661)
+
+- Rows between 32 KiB and 128 KiB stay on the whole-unit path; longer rows split
+  at the fixed 32 KiB chunks. Results remain bitwise identical at every thread
+  count.
 
 ### `strided-nn`: one-pass LayerNorm input VJP reduction sums (strided-rs#650)
 
@@ -62,6 +87,46 @@ Per-release worklogs live in `docs/worklogs/`.
   1M-element rows at 4 and 8 threads (1.052 and 1.058). Faster elsewhere:
   short rows 0.73 (`f32`) / 0.87 (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows
   0.75/0.68/0.74 at 1/4/8 threads, `f64` 1M rows 0.89 at 1 thread.
+
+### `strided-nn`: L1-strip-mine log-softmax VJP exp staging and split dispatch (strided-rs#663)
+
+- Log-softmax VJP stages `exp` in an L1-resident buffer (1 KiB per chunk, 2 KiB
+  batches for narrow rows, a 4 KiB task stride), pads the tiled staging buffer
+  against 4 KiB aliasing, and routes the VJP through the split-row dispatch.
+  Scratch sizes for log-softmax VJP follow the new staging buffers.
+
+### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
+
+- Run four-input operations through the run-time dispatched SIMD row that one to
+  three inputs already used, for `f32` and `f64`, repeated and lane-strided
+  buffers and lane reductions included. Results are the same bits as before, and
+  the public API is unchanged.
+- `scratch_len` grows for a four-input operation with lane-strided inputs: one
+  tile per packed operand occurrence, as for one to three inputs. When
+  those operands hold more than two segments per path, the operation keeps the
+  scalar loop and the old figure.
+
+### `strided-multilinear`: direct force VJP example (strided-rs#668)
+
+- Add the runnable `direct_force` example and fixture: for a fixed output
+  cotangent it computes `bar_X`, `bar_Y` and the W-mediated scalar `bar_r` in
+  one descriptor with `W'` as an input (no per-edge `bar_W` tensor), checked
+  against an independent `f64` reference and the directional identity. Tests
+  cover `f32`/`f64`, one and four workers, `execute_into`/`execute_acc`, compact
+  radial rows, batched weights, empty inputs and a sender run longer than
+  `BLOCK_ROWS`.
+
+### Tests and docs
+
+- `strided-nn` (strided-rs#651): the row norm reference helper centers the
+  corrected cotangent to match #646.
+- `strided-basic` (strided-rs#660): allow one ulp of platform libm in the `f32`
+  `log1p(-inf)` pi test.
+- `strided-basic` (strided-rs#665): record the owner-accepted norm cells in the
+  #648 worklog.
+- `CHANGELOG` (strided-rs#673): record the one-pass LayerNorm VJP sums.
+
+Note: #674, #675, #667 and #669 may be added to this section before the release.
 
 ## 0.19.6
 
