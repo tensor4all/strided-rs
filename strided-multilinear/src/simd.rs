@@ -25,10 +25,11 @@
 //! applies to every lane. The second kind is a *splat*, selected by a const mask
 //! so the choice folds away per instantiation instead of branching per lane.
 //!
-//! The plan keeps a four-input operation off this kernel when its packed inputs
-//! hold more than two segments per path, counted per operand occurrence
-//! (`MAX_PACKED_SEGMENTS_PER_PATH` in `crate::plan`): packing them would cost more
-//! than the kernel saves. Every operation of one to three inputs comes here.
+//! Every operation of one to three inputs comes here. A four-input operation does
+//! only in a build that opts in (`FOUR_INPUT_LANES` in `crate::plan`), and not when
+//! its packed inputs hold more than two segments per path, counted per operand
+//! occurrence (`MAX_PACKED_SEGMENTS_PER_PATH`): packing them would cost more than
+//! the kernel saves.
 //!
 //! **The dispatch is per operation row, not per path.** One row of the CG plan
 //! carries 86 paths, so resolving the ISA and the mask once per path cost more
@@ -360,9 +361,11 @@ fn axpy_segment_f32<const N: usize, const MASK: u8, S: Simd>(
 }
 
 /// One dispatch entry per dtype: every (arity, mask) the executor can carry, i.e.
-/// every slice mask of one to `MAX_LANE_INPUTS` (`crate::plan`) inputs.
+/// every slice mask of one to three inputs, and the `opt_in` ones of four
+/// (`FOUR_INPUT_LANES` in `crate::plan`). A build that does not opt in leaves the
+/// latter out, so they cost it neither code size nor compile time.
 macro_rules! op_row_entry {
-    ($name:ident, $row:ident, $elem:ty; $(($n:literal, [$($mask:literal),+])),+ $(,)?) => {
+    ($name:ident, $row:ident, $elem:ty; $(($n:literal, [$($mask:literal),+])),+; opt_in ($n_opt:literal, [$($mask_opt:literal),+])) => {
         /// Sum one operation row through the dispatched lane kernel.
         ///
         /// `arch` is the caller's resolved [`pulp::Arch`], so the CPU-feature
@@ -381,14 +384,18 @@ macro_rules! op_row_entry {
                 $($(
                     ($n, $mask) => arch.dispatch($row::<$n, $mask> { row }),
                 )+)+
+                $(
+                    #[cfg(any(test, strided_four_input_lanes))]
+                    ($n_opt, $mask_opt) => arch.dispatch($row::<$n_opt, $mask_opt> { row }),
+                )+
                 (arity, mask) => unreachable!("arity {arity} with slice mask {mask:#b}"),
             }
         }
     };
 }
 
-op_row_entry!(op_row_f64, RowF64, f64; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]), (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
-op_row_entry!(op_row_f32, RowF32, f32; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]), (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+op_row_entry!(op_row_f64, RowF64, f64; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]); opt_in (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+op_row_entry!(op_row_f32, RowF32, f32; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]); opt_in (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
 
 /// The `f64` lanes the run-time ISA's vector holds.
 pub(crate) fn lanes_f64() -> usize {

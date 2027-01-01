@@ -67,6 +67,10 @@
 
 #![doc = include_str!("../README.md")]
 
+// The unit tests share the integration tests' case builder, which names the crate.
+#[cfg(test)]
+extern crate self as strided_multilinear;
+
 mod error;
 mod plan;
 mod simd;
