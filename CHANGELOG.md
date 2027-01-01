@@ -8,15 +8,12 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ### `strided-nn`: split `norm_row_vjp_params` by parameter entry (strided-rs#644)
 
-- Split the `norm_row_vjp_params` summing pass across threads by parameter entry (`axis_len`)
-  when a call has fewer `PARAM_CHUNK` outer chunks than workers, covering single-chunk shapes
-  such as `[1024, 1024]` axis 1 (`outer = 1`), `[262144, 4]` axis 0 (`outer = 4`), and single
-  long rows.
-- Single-chunk calls (`outer <= PARAM_CHUNK`) write directly into `dweight` / `dbias` with no
-  scratch (`norm_row_scratch_len` returns `0` for `NormEntry::VjpParams` when
-  `outer <= PARAM_CHUNK`). Multi-chunk calls (`outer > PARAM_CHUNK`) keep the fixed
-  `PARAM_CHUNK` outer chunk boundaries and merge chunk partials in ascending chunk order, so
-  results remain bit-identical across thread counts.
+- Split the parallel `norm_row_vjp_params` summing pass across threads by disjoint parameter-entry
+  ranges (`axis_len`), keeping all fixed `PARAM_CHUNK` outer chunks and their ascending merge on
+  each entry's owning task so single-chunk and few-chunk shapes such as `[1024, 1024]` axis 1
+  (`outer = 1`), `[262144, 4]` axis 0 (`outer = 4`), and single long rows fan out across workers.
+- Preserve the existing serial/small path and `norm_row_scratch_len` contract when the split does
+  not apply, keeping the exact floating-point reduction order identical across thread counts.
 
 ### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
 

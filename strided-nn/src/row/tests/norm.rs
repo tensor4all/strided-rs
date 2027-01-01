@@ -961,6 +961,7 @@ fn param_vjp_bitwise_thread_invariance<T: F>() {
     let pool8 = zero_cost_pool(8);
     let shapes = [
         (shape(1, 16, 16), false),   // 16x16 axis 0 (single chunk, < COLUMN_BLOCK)
+        (shape(1, 32, 300), false),  // multi-chunk, narrow axis (< COLUMN_BLOCK) stays serial
         (shape(16, 16, 1), true),    // 16x16 axis 1 (single chunk, tiled)
         (shape(128, 128, 1), true),  // tiled single chunk (mirrors 1024x1024 axis 1)
         (shape(1, 4096, 4), true),   // contiguous single chunk (mirrors 262144x4 axis 0)
@@ -968,7 +969,9 @@ fn param_vjp_bitwise_thread_invariance<T: F>() {
         (shape(1, 256, 200), true),  // 2 chunks (< 8 threads), contiguous
         (shape(1, 300, 300), true),  // 3 chunks (< 8 threads), non-power-of-two width
         (shape(16, 64, 200), true),  // 2 chunks (< 8 threads), tiled
-        (shape(1, 128, 1024), true), // 8 chunks (>= 8 threads), contiguous
+        (shape(1, 128, 1024), true), // 8 chunks (>= 8 threads), contiguous (2 column blocks)
+        (shape(1, 512, 1024), true), // 8 chunks (>= 8 threads), contiguous (8 column blocks)
+        (shape(16, 64, 1024), true), // 8 chunks (>= 8 threads), tiled
     ];
     for (s, expect_fanout) in shapes {
         let len = s.inner * s.axis_len * s.outer;
@@ -1085,7 +1088,7 @@ fn param_vjp_single_chunk_large_shapes_fan_out_and_match_serial_bits() {
         };
         assert_eq!(
             norm_row_scratch_len::<f32>(LN, s, NormEntry::VjpParams, 8),
-            0
+            2 * s.axis_len
         );
         for spec in [LN, RMS] {
             let (dw1, db1) = vjp_par(spec, s, &x, &f, &dy, Exec::serial());
@@ -1102,8 +1105,8 @@ fn param_vjp_single_chunk_large_shapes_fan_out_and_match_serial_bits() {
     }
 }
 
-/// Negative zero (`-0.0`) inputs stay bitwise identical across 1 and 4 threads (both single-chunk
-/// direct output and multi-chunk scratch merge), and match `norm::layer_norm_vjp_params_f64`.
+/// Negative zero (`-0.0`) inputs stay bitwise identical across `Exec::serial()` and 4 threads
+/// (both single-chunk and multi-chunk, contiguous and tiled).
 #[test]
 fn param_vjp_negative_zero_bitwise() {
     let pool = zero_cost_pool(4);
@@ -1136,20 +1139,127 @@ fn param_vjp_negative_zero_bitwise() {
     }
 }
 
-/// `norm_row_scratch_len` for `NormEntry::VjpParams`: zero for `outer <= PARAM_CHUNK`, and
-/// `2 * ceil(outer / PARAM_CHUNK) * axis_len` for `outer > PARAM_CHUNK`.
+/// Non-finite inputs (`+inf`, `-inf`, `NaN`, and combinations producing `NaN` such as
+/// `0.0 * inf` and `inf + (-inf)`) match across `Exec::serial()` and 1, 2, 4, 8 threads:
+/// finite, signed-zero, and infinite outputs are bit-identical, and `NaN` positions match
+/// identically (IEEE 754 / Rust does not guarantee canonical `NaN` bit payloads across all
+/// targets/codegen).
+fn param_vjp_non_finite_thread_invariance<T: F>() {
+    let pool1 = zero_cost_pool(1);
+    let pool8 = zero_cost_pool(8);
+    let shapes = [
+        shape(1, 130, 1),
+        shape(1, 130, 4),
+        shape(1, 130, PARAM_CHUNK + 5),
+        shape(16, 16, 1),
+        shape(16, 16, PARAM_CHUNK + 5),
+    ];
+    let inf = T::f(f64::INFINITY);
+    let ninf = T::f(f64::NEG_INFINITY);
+    let nan = T::f(f64::NAN);
+    for s in shapes {
+        let len = s.inner * s.axis_len * s.outer;
+        let rows = s.inner * s.outer;
+        let mut x = conv::<T>(&rand(len, (len as u64) ^ 0x7001, 2.0));
+        let mut dy = conv::<T>(&rand(len, (len as u64) ^ 0x7002, 1.0));
+        let mean = conv::<T>(&rand(rows, (rows as u64) ^ 0x7003, 0.5));
+        let inv: Vec<T> = rand(rows, (rows as u64) ^ 0x7004, 0.5)
+            .into_iter()
+            .map(|v| T::f(1.0 + v.abs()))
+            .collect();
+        // Inject distinct non-finite cases into separate parameter entries `j` while leaving other
+        // entries finite.
+        let at = |i: usize, j: usize, o: usize| i + s.inner * (j + s.axis_len * o);
+        x[at(0, 0, 0)] = inf;
+        dy[at(0, 0, 0)] = T::f(1.0);
+        x[at(0, 1, 0)] = ninf;
+        dy[at(0, 1, 0)] = T::f(1.0);
+        x[at(0, 2, 0)] = nan;
+        dy[at(0, 3, 0)] = inf;
+        x[at(0, 3, 0)] = T::f(0.0);
+        dy[at(0, 4, 0)] = nan;
+        if s.outer > 1 {
+            // `inf + (-inf)` across slabs / chunks for parameter entry 5.
+            dy[at(0, 5, 0)] = inf;
+            dy[at(0, 5, s.outer - 1)] = ninf;
+        }
+        let f = Fwd {
+            y: Vec::new(),
+            mean,
+            inv,
+        };
+        let assert_non_finite_eq = |got: &[T], want: &[T], tag: &str| {
+            assert_eq!(got.len(), want.len(), "{tag}");
+            for (k, (&a, &b)) in got.iter().zip(want).enumerate() {
+                if b.to().is_nan() {
+                    assert!(a.to().is_nan(), "{tag}[{k}]: expected NaN, got {a:?}");
+                } else {
+                    assert_eq!(
+                        a.bits(),
+                        b.bits(),
+                        "{tag}[{k}]: bits differ ({a:?} vs {b:?})"
+                    );
+                }
+            }
+        };
+        for spec in [LN, RMS] {
+            let (dw_ser, db_ser) = vjp_par(spec, s, &x, &f, &dy, Exec::serial());
+            assert!(dw_ser[0].to().is_infinite());
+            assert!(dw_ser[1].to().is_infinite());
+            assert!(dw_ser[2].to().is_nan());
+            if !spec.center {
+                assert!(dw_ser[3].to().is_nan());
+            }
+            assert!(db_ser[4].to().is_nan());
+            if s.outer > 1 {
+                assert!(db_ser[5].to().is_nan());
+            }
+            // Spot-check that unrelated finite entries remain finite.
+            assert!(dw_ser[s.axis_len - 1].to().is_finite());
+            assert!(db_ser[s.axis_len - 1].to().is_finite());
+            let e1 = Exec::new(&pool1, 1).unwrap();
+            let (dw1, db1) = vjp_par(spec, s, &x, &f, &dy, e1);
+            assert_non_finite_eq(&dw1, &dw_ser, &format!("w1 dw {s:?} {spec:?}"));
+            assert_non_finite_eq(&db1, &db_ser, &format!("w1 db {s:?} {spec:?}"));
+            for nt in [2usize, 4, 8] {
+                let exec = Exec::new(&pool8, nt).unwrap();
+                let (dwn, dbn) = vjp_par(spec, s, &x, &f, &dy, exec);
+                assert_non_finite_eq(&dwn, &dw_ser, &format!("nt={nt} dw {s:?} {spec:?}"));
+                assert_non_finite_eq(&dbn, &db_ser, &format!("nt={nt} db {s:?} {spec:?}"));
+            }
+        }
+    }
+}
+
+#[test]
+fn param_vjp_non_finite_thread_invariance_f32() {
+    param_vjp_non_finite_thread_invariance::<f32>();
+}
+
+#[test]
+fn param_vjp_non_finite_thread_invariance_f64() {
+    param_vjp_non_finite_thread_invariance::<f64>();
+}
+
+/// `norm_row_scratch_len` for `NormEntry::VjpParams`: `0` when empty (`outer == 0`), and
+/// `2 * ceil(outer / PARAM_CHUNK) * axis_len` for `outer > 0`.
 #[test]
 fn param_vjp_scratch_len_boundary() {
-    for outer in [0, 1, 4, PARAM_CHUNK - 1, PARAM_CHUNK] {
+    let s0 = shape(4, 17, 0);
+    assert_eq!(
+        norm_row_scratch_len::<f32>(LN, s0, NormEntry::VjpParams, 8),
+        0
+    );
+    for outer in [1, 4, PARAM_CHUNK - 1, PARAM_CHUNK] {
         let s = shape(4, 17, outer);
         assert_eq!(
             norm_row_scratch_len::<f32>(LN, s, NormEntry::VjpParams, 8),
-            0,
+            2 * 17,
             "outer={outer}"
         );
         assert_eq!(
             norm_row_scratch_len::<f64>(RMS, s, NormEntry::VjpParams, 1),
-            0,
+            2 * 17,
             "outer={outer}"
         );
     }
@@ -1228,14 +1338,9 @@ fn errors_and_empty_calls() {
         Ok(())
     );
     let mut dw = [0.0; 3];
-    // Single chunk (`outer <= PARAM_CHUNK`) needs no scratch.
-    assert_eq!(
-        norm_row_scratch_len::<f64>(RMS, s, NormEntry::VjpParams, 1),
-        0
-    );
     assert_eq!(
         norm_row_vjp_params(RMS, s, &x, st, &x, Some(&mut dw), None, &mut sc[..0], ex()),
-        Ok(())
+        Err(NormError::ScratchTooSmall { need: 3, got: 0 })
     );
     // Multiple chunks (`outer > PARAM_CHUNK`) require `chunks * axis_len * planes` scratch.
     let s_multi = shape(1, 3, PARAM_CHUNK + 1);
