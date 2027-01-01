@@ -71,14 +71,14 @@ Elementwise (existing composition / private candidate), all listed widths and od
 
 | dtype / workers | min ratio | median ratio | max ratio |
 | --- | ---: | ---: | ---: |
-| f32, 1 | 0.787 | 0.868 | 0.901 |
-| f32, 4 | 0.798 | 0.848 | 0.926 |
-| f64, 1 | 0.771 | 0.853 | 0.934 |
-| f64, 4 | 0.776 | 0.847 | 0.933 |
+| f32, 1 | 0.783 | 0.862 | 0.899 |
+| f32, 4 | 0.802 | 0.852 | 0.921 |
+| f64, 1 | 0.766 | 0.847 | 0.934 |
+| f64, 4 | 0.774 | 0.840 | 0.932 |
 
-Selected 1-worker cells (base ns / candidate ns): f32 n=10 `187 / 151` (0.809), n=64
-`204 / 160` (0.787), n=2048 `3431 / 2915` (0.850); f64 n=10 `208 / 169` (0.809), n=2048
-`13109 / 10112` (0.771).
+Selected 1-worker cells (base ns / candidate ns): f32 n=10 `188 / 151` (0.801), n=64
+`207 / 162` (0.783), n=2048 `3441 / 2902` (0.843); f64 n=10 `208 / 168` (0.808), n=2048
+`13147 / 10068` (0.766).
 
 Peak temporary bytes for the elementwise operation drop from `N * size + scratch` to
 `scratch` (the candidate removes the `N`-element derivative array; scratch is the same
@@ -90,9 +90,9 @@ Complete hidden-layer consumer (`rows = 128` and `1024`, hidden width 64, separa
 projection to width 512/1280, packing and coupled `[h; h'] A` products included, identical
 caller GEMM stand-in in both arms):
 
-- Activation alone (rows*64 elements) ratio: 0.657 to 0.765.
+- Activation alone (rows*64 elements) ratio: 0.659 to 0.761.
 - Complete stage ratio across both Si row counts, both final widths, both dtypes and both
-  worker counts: 0.947 to 1.005 (median 0.990).
+  worker counts: 0.962 to 1.014 (median 0.993).
 - The activation pass is below 5 % of the complete stage in both Si sizes (about 0.4 % to
   1.5 % of stage time depending on dtype and final width).
 
@@ -111,12 +111,12 @@ Ratio of candidate to existing composition (`axpby` + `conj_dot`), all widths an
 
 | dtype / workers | min ratio | median ratio | max ratio |
 | --- | ---: | ---: | ---: |
-| f32, 1 | 0.775 | 1.395 | 1.648 |
-| f32, 4 | 0.777 | 1.411 | 1.635 |
-| f64, 1 | 0.381 | 0.833 | 1.044 |
-| f64, 4 | 0.365 | 0.861 | 1.203 |
+| f32, 1 | 0.805 | 1.415 | 1.668 |
+| f32, 4 | 0.802 | 1.402 | 1.649 |
+| f64, 1 | 0.390 | 0.832 | 1.098 |
+| f64, 4 | 0.377 | 0.858 | 1.135 |
 
-The `f32` candidate is 1.16-1.65x slower for widths of 64 and above; `f64` is near parity
+The `f32` candidate is 1.19-1.67x slower for widths of 64 and above; `f64` is near parity
 or modestly faster for several large widths but not consistently at or below the 0.80 time
 gate (and exceeds 1.0 in some cells). Both arms write the same `bar_m` and `bar_rho` outputs
 and need no extra temporary array, so there is no temporary-byte reduction to qualify under
