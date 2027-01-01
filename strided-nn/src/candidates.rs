@@ -334,44 +334,99 @@ fn row_scale_reduce_impl<T: CandidateFloat, const K: usize>(
         exec,
         usize::MAX,
         |r0, r1| {
-            for r in r0..r1 {
-                let span = r * width..(r + 1) * width;
-                // SAFETY: `bar_m` and `bar_rho` have `rows * width` / `rows` elements
-                // (checked) and `r < rows`; distinct rows belong to distinct tasks.
-                let bm = unsafe { span_mut(bm_ptr, r * width, width) };
-                let out = unsafe { span_mut(rho_ptr, r, 1) };
-                let inv_r = inv[r];
-                let zr = &z[span.clone()];
-                let bz = &bar_z[span];
-                let mut acc = [T::ZERO; K];
-                let full = width - width % K;
-                let mut off = 0;
-                while off < full {
-                    for j in 0..K {
-                        let i = off + j;
-                        // Same operation order as `axpby(inv, bar_z, 0, bar_m)` then
-                        // `conj_dot(bar_m, z)`; the K lanes and left-to-right combine match
-                        // `strided_basic::conj_dot`'s fixed order.
-                        let bm_v = inv_r * bz[i];
-                        bm[i] = bm_v;
-                        acc[j] = acc[j] + bm_v * zr[i];
-                    }
-                    off += K;
-                }
-                for (j, i) in (full..width).enumerate() {
-                    let bm_v = inv_r * bz[i];
-                    bm[i] = bm_v;
-                    acc[j] = acc[j] + bm_v * zr[i];
-                }
-                let mut sum = acc[0];
-                for &value in &acc[1..] {
-                    sum = sum + value;
-                }
-                out[0] = -sum;
-            }
+            // One runtime SIMD dispatch per task, matching the existing strided-basic
+            // primitives' target-feature context while keeping the exact lane order.
+            pulp::Arch::new().dispatch(RowBatch::<T, K> {
+                z,
+                bar_z,
+                inv,
+                bm_ptr,
+                rho_ptr,
+                width,
+                r0,
+                r1,
+            });
         },
     );
     Ok(())
+}
+
+struct RowBatch<'a, T, const K: usize> {
+    z: &'a [T],
+    bar_z: &'a [T],
+    inv: &'a [T],
+    bm_ptr: SendPtr<T>,
+    rho_ptr: SendPtr<T>,
+    width: usize,
+    r0: usize,
+    r1: usize,
+}
+
+impl<T: CandidateFloat, const K: usize> pulp::WithSimd for RowBatch<'_, T, K> {
+    type Output = ();
+
+    #[inline(always)]
+    fn with_simd<S: pulp::Simd>(self, _simd: S) {
+        process_rows::<T, K>(
+            self.z,
+            self.bar_z,
+            self.inv,
+            self.bm_ptr,
+            self.rho_ptr,
+            self.width,
+            self.r0,
+            self.r1,
+        );
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+fn process_rows<T: CandidateFloat, const K: usize>(
+    z: &[T],
+    bar_z: &[T],
+    inv: &[T],
+    bm_ptr: SendPtr<T>,
+    rho_ptr: SendPtr<T>,
+    width: usize,
+    r0: usize,
+    r1: usize,
+) {
+    for r in r0..r1 {
+        let span = r * width..(r + 1) * width;
+        // SAFETY: `bar_m` and `bar_rho` have `rows * width` / `rows` elements (checked)
+        // and `r < rows`; distinct rows belong to distinct tasks.
+        let bm = unsafe { span_mut(bm_ptr, r * width, width) };
+        let out = unsafe { span_mut(rho_ptr, r, 1) };
+        let inv_r = inv[r];
+        let zr = &z[span.clone()];
+        let bz = &bar_z[span];
+        let mut acc = [T::ZERO; K];
+        let full = width - width % K;
+        let mut off = 0;
+        while off < full {
+            for j in 0..K {
+                let i = off + j;
+                // Same operation order as `axpby(inv, bar_z, 0, bar_m)` then
+                // `conj_dot(bar_m, z)`; the K lanes and left-to-right combine match
+                // `strided_basic::conj_dot`'s fixed order.
+                let bm_v = inv_r * bz[i];
+                bm[i] = bm_v;
+                acc[j] = acc[j] + bm_v * zr[i];
+            }
+            off += K;
+        }
+        for (j, i) in (full..width).enumerate() {
+            let bm_v = inv_r * bz[i];
+            bm[i] = bm_v;
+            acc[j] = acc[j] + bm_v * zr[i];
+        }
+        let mut sum = acc[0];
+        for &value in &acc[1..] {
+            sum = sum + value;
+        }
+        out[0] = -sum;
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

@@ -356,6 +356,60 @@ fn silu_tangent_special_values_and_signed_zero() {
 }
 
 #[test]
+fn silu_tangent_special_values_and_tails_f32() {
+    let u = [
+        f32::NEG_INFINITY,
+        f32::INFINITY,
+        f32::NAN,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        1000.0,
+        -1000.0,
+        -720.0,
+        -740.0,
+    ];
+    let du = [
+        0.0f32,
+        -0.0,
+        1.0,
+        -2.0,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        f32::NAN,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ];
+    for &scale in &[0.0f32, 1.0, 1.25, -0.5, f32::INFINITY, f32::NAN] {
+        let n = u.len();
+        let mut y0 = vec![0.0; n];
+        let mut dy0 = vec![0.0; n];
+        let mut d = vec![0.0; n];
+        let mut sc0 = vec![0.0; activation::scratch_len(n, 1)];
+        silu_tangent_baseline_f32(
+            &u,
+            &du,
+            scale,
+            &mut y0,
+            &mut dy0,
+            &mut d,
+            &mut sc0,
+            Exec::serial(),
+        )
+        .unwrap();
+        let mut y1 = vec![0.0; n];
+        let mut dy1 = vec![0.0; n];
+        let mut sc1 = vec![0.0; activation::scratch_len(n, 1)];
+        silu_tangent_f32(&u, &du, scale, &mut y1, &mut dy1, &mut sc1, Exec::serial()).unwrap();
+        assert_bits_eq(&y1, &y0, &format!("f32 y scale={scale}"));
+        assert_bits_eq(&dy1, &dy0, &format!("f32 dy scale={scale}"));
+    }
+}
+
+#[test]
 fn silu_tangent_validation_scratch_and_value_only() {
     let u = [1.0f64, -2.0, 0.5, 3.0];
     let du = [0.5f64, 0.0, -1.0, 2.0];
@@ -424,7 +478,9 @@ fn silu_tangent_thread_count_does_not_change_bits() {
 
 // ------------------------------------------------------------------- G2 tests
 
-const G2_WIDTHS: [usize; 10] = [1, 3, 10, 11, 64, 65, 128, 512, 1280, 2048];
+const G2_WIDTHS: [usize; 17] = [
+    1, 3, 10, 11, 64, 65, 128, 129, 512, 513, 1023, 1024, 1025, 1280, 1281, 2048, 2049,
+];
 
 fn g2_case<T: CandidateFloat + CastF64 + BitEq, F, FB>(width: usize, rows: usize, f: F, fb: FB)
 where
@@ -572,7 +628,9 @@ fn row_scale_reduce_f64_directional_finite_difference() {
 
 #[test]
 fn row_scale_reduce_f32_matches_f64_fixture_bounds() {
-    for width in [10usize, 64, 128, 512, 1280, 2048] {
+    for width in [
+        10usize, 11, 64, 65, 128, 129, 512, 513, 1280, 1281, 2048, 2049,
+    ] {
         for rows in [1usize, 3] {
             let n = rows * width;
             let z64 = rand(n, 41 + width as u64, 2.0);
