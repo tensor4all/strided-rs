@@ -883,8 +883,8 @@ fn full_reduce_and_outputs_norm_handle_extreme_values() {
     assert!((got_norm.data()[6] - 5.0 * (rows as f64).sqrt()).abs() <= 1e-13);
     assert!((got_norm.data()[7] - 2.0 * (rows as f64).sqrt()).abs() <= 1e-13);
 
-    // Strided reduced axis on the outputs path exercises the strided fast
-    // path and its per-output fallback.
+    // Strided reduced axis on the outputs path stays on the scaled-bucket
+    // path and still handles the extreme columns.
     let strided_dims = [33usize, 4];
     let strided_strides = [8isize, 2];
     let mut strided = vec![0.0_f64; 33 * 8];
@@ -941,6 +941,70 @@ fn single_output_partial_reduction_reduces_only_selected_axes() {
         &[25.0]
     );
     assert_eq!(abs_sum(&view, &[1], Exec::serial()).unwrap().data(), &[7.0]);
+}
+
+#[cfg(feature = "parallel")]
+#[test]
+fn single_output_partial_reduction_fans_out_and_matches_full_reduction() {
+    let n = 512 * 512;
+    let data: Vec<f64> = (0..n)
+        .map(|i| 1.0 / (1.0 + (i % 977) as f64) + 0.25)
+        .collect();
+    let full = StridedView::<f64>::new(&data, &[n], &[1], 0).unwrap();
+    let partial = StridedView::<f64>::new(&data, &[n, 1], &[1, n as isize], 0).unwrap();
+    let want_norm = bits(norm(&full, &[0], Exec::serial()).unwrap().data());
+    let want_sq = bits(
+        squared_norm_values(&full, &[0], Exec::serial())
+            .unwrap()
+            .data(),
+    );
+    let want_abs = bits(abs_sum(&full, &[0], Exec::serial()).unwrap().data());
+    assert_eq!(
+        bits(norm(&partial, &[0], Exec::serial()).unwrap().data()),
+        want_norm
+    );
+    assert_eq!(
+        bits(
+            squared_norm_values(&partial, &[0], Exec::serial())
+                .unwrap()
+                .data()
+        ),
+        want_sq
+    );
+    assert_eq!(
+        bits(abs_sum(&partial, &[0], Exec::serial()).unwrap().data()),
+        want_abs
+    );
+
+    let exec = Exec::new(pool16(), 8).unwrap();
+    let root = exec.ledger_root().unwrap();
+    assert_eq!(bits(norm(&partial, &[0], exec).unwrap().data()), want_norm);
+    assert!(
+        threadteam::ledger::installs(root) > 0,
+        "norm [N,1] did not fan out"
+    );
+
+    let exec = Exec::new(pool16(), 8).unwrap();
+    let root = exec.ledger_root().unwrap();
+    assert_eq!(
+        bits(squared_norm_values(&partial, &[0], exec).unwrap().data()),
+        want_sq
+    );
+    assert!(
+        threadteam::ledger::installs(root) > 0,
+        "squared_norm_into [N,1] did not fan out"
+    );
+
+    let exec = Exec::new(pool16(), 8).unwrap();
+    let root = exec.ledger_root().unwrap();
+    assert_eq!(
+        bits(abs_sum(&partial, &[0], exec).unwrap().data()),
+        want_abs
+    );
+    assert!(
+        threadteam::ledger::installs(root) > 0,
+        "abs_sum [N,1] did not fan out"
+    );
 }
 
 #[test]

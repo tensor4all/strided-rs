@@ -87,8 +87,8 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
     /// The accumulator must hold only fast-path contributions (it starts at
     /// `identity()`). Accumulators without a range branch ignore `bad`; for
     /// [`BlueAcc`], `bad` stays zero exactly when every component is in
-    /// `[TSML, TBIG]` or zero, and the caller must then discard the fast
-    /// accumulator and redo the same element order with `push`.
+    /// `[TSML, TBIG]` or zero. When `bad` is nonzero the caller must discard
+    /// the fast accumulator and redo the same element order with `push`.
     #[inline(always)]
     fn push_fast(&mut self, value: T, bad: &mut u8) {
         let _ = bad;
@@ -1633,18 +1633,15 @@ fn reduce_outputs_range<A, T, Op>(
                 }
             });
         } else {
-            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, fast| {
+            // Strided outputs runs have no lanes, so the range flag is pure
+            // overhead; keep them on the scaled-bucket path.
+            reduce_outputs_with::<A, T, _>(dest, range, kept, |src_off, _fast| {
                 let mut acc = A::identity();
-                let mut bad = 0u8;
                 // SAFETY: the single fused reduced axis covers the validated
                 // source elements belonging to this output.
                 let ptr = unsafe { src.as_const().offset(src_off) };
-                if fast {
-                    push_run_fast::<A, T, Op>(ptr, stride, len, &mut acc, &mut bad);
-                } else {
-                    push_run::<A, T, Op>(ptr, stride, len, &mut acc);
-                }
-                (acc, bad)
+                push_run::<A, T, Op>(ptr, stride, len, &mut acc);
+                (acc, 0)
             });
         }
         return;
@@ -1665,9 +1662,11 @@ fn reduce_outputs_range<A, T, Op>(
                 // SAFETY: the reduced-axis plan visits the validated source
                 // elements belonging to this output.
                 let ptr = unsafe { src.as_const().offset(offsets[0]) };
-                if fast {
+                if fast && stride == 1 {
                     push_run_fast::<A, T, Op>(ptr, stride, len, &mut acc, &mut bad);
                 } else {
+                    // Strided outputs runs have no lanes; keep them on the
+                    // scaled-bucket path.
                     push_run::<A, T, Op>(ptr, stride, len, &mut acc);
                 }
                 Ok(())
@@ -2094,11 +2093,11 @@ where
         d += 1;
     }
 
-    if kept_rank == 0 {
-        // A true full reduction: every source axis is reduced, so the fixed
-        // split tree folds all source elements. Partial reductions whose kept
-        // axes all have extent one still take the partial path below so only
-        // the requested axes are reduced.
+    if kept_rank == 0 || dest_total == 1 {
+        // A full reduction, or a partial reduction whose kept axes all have
+        // extent one (`dest_total == 1`): every kept extent is one, so folding
+        // all source axes visits exactly the requested elements and keeps the
+        // fixed split tree shared with the full-reduction case.
         if reduce_total == 0 {
             // SAFETY: validation proved the destination has exactly one
             // reachable element.

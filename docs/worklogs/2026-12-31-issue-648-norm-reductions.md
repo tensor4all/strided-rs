@@ -228,23 +228,40 @@ moderate-range check as the sweep path: plain `re^2 + im^2` accumulation into
 `smed` plus a range flag (`[TSML, TBIG]` or zero; NaN stays on the fast path and
 finishes as NaN). The contiguous leaf kernel is generic over a `FAST` mode and
 is dispatched as a separate `FoldSliceFast` body so baseline builds reach
-AVX2/AVX-512; the strided run loop has the matching `push_run_fast`. Full
-reductions run the fast path per leaf of the existing fixed split tree and
-redo the whole flagged leaf with the scaled buckets; partial reductions run it
-per output and redo the whole flagged output. Short slices below `2 * LANES`
-keep the bucket path, where there are no lanes to amortize the range flag. The
-leaf boundaries and per-output element order are unchanged, so results stay
-bit-identical for every thread count. The tests
-`full_reduce_and_outputs_norm_handle_extreme_values` (multi-leaf full reduction,
-column-major outputs path, strided outputs path, f64 and c64) and the mixed
-full/outputs cases in `norm_reductions_are_bit_identical_for_1_2_4_8_16_threads`
-cover the fast path and its fallback; `runtime_simd_probe.rs` and
+AVX2/AVX-512. Full reductions run the fast path per leaf of the existing fixed
+split tree and redo the whole flagged leaf with the scaled buckets; partial
+reductions run it per output and redo the whole flagged output. Short slices
+below `2 * LANES` keep the bucket path, where there are no lanes to amortize
+the range flag; strided runs on the outputs path also stay on the scaled-bucket
+`push` path because they have no lanes (full-reduction strided leaves keep the
+fast path). The leaf boundaries and
+per-output element order are unchanged, so results stay bit-identical for every
+thread count. On all-tiny data the full reduction pays the same two-pass cost
+as the sweep: it is 1.9x `0dd9d657` (5.0 -> 9.5 ms on the reviewer's host).
+The tests `full_reduce_and_outputs_norm_handle_extreme_values` (multi-leaf full
+reduction, column-major outputs path, strided outputs path, f64 and c64) and
+the mixed full/outputs cases in
+`norm_reductions_are_bit_identical_for_1_2_4_8_16_threads` cover the fast path
+and its fallback; `runtime_simd_probe.rs` and
 `scripts/check-runtime-simd-dispatch.py` cover `FoldSliceFast` (61 dispatched
-bodies). The full-reduction branch is now gated on `kept_rank == 0` (a true full
-reduction), so a partial reduction whose kept axes all have extent one takes the
-partial path and reduces only the requested axes; the regression test
-`single_output_partial_reduction_reduces_only_selected_axes` covers `[2, 1]`
-over axis 0 and `[1, 2]` over axis 1.
+bodies). The full-reduction branch is gated on
+`kept_rank == 0 || dest_total == 1`: a true full reduction, or a partial
+reduction whose kept axes all have extent one. In the latter case every kept
+extent is one, so folding all source axes visits exactly the requested elements,
+keeps the fixed split tree shared with `[N]` (bit-identical results), and lets
+the reduction fan out under a thread budget instead of being capped to one
+thread. The test `single_output_partial_reduction_reduces_only_selected_axes`
+covers `[2, 1]` over axis 0 and `[1, 2]` over axis 1, and the parallel test
+`single_output_partial_reduction_fans_out_and_matches_full_reduction` checks
+that `[N, 1]` over axis 0 fans out and matches `[N]` bit for bit.
+
+Local before/after probe on the shared evo slot (default release, pinned CPU 0,
+median of 11 interleaved samples, not publishable) for `norm` f64 on the three
+reviewer strided layouts, `ec6f025` -> this change: `300x300` strides `[2,600]`
+axis 1 63.5 -> 63.5 us; `8x300` strides `[1,32]` axis 1 3.66 -> 3.65 us;
+`1x12` strides `[1,16]` axis 1 0.30 -> 0.31 us. The reviewer's slowdown did not
+reproduce on this host, but the strided outputs path now matches `0dd9d657`
+again.
 
 `strided-basic/examples/norm_quick_check.rs` is the quick local timing check
 (`cargo run --release -p strided-basic --example norm_quick_check`); it now
@@ -272,9 +289,9 @@ Cause of the two small evo2 cells above 3 % (1.15-1.50x, 0.25-0.6 us):
   dominates. The earlier gate measurements kept 9 and 11 off the block path
   because the four-output batching leaves one scalar output there.
 - `f64 16x12 axis0` column-major takes `short_block` (12 is a multiple of 4).
-  `block_outputs_range` allocates the `SWEEP_BLOCK`-sized accumulator array
-  (2048 entries, about 48 KiB) on the stack for every call, and the generated
-  code probes all twelve pages (`sub $0x1000` loop) before processing the three
-  groups of four outputs. At 0.38 us that fixed stack-probe and per-group range
-  check cost is the gap against the reference; it is not caused by the moderate
-  fast path.
+  The earlier explanation that the 48 KiB stack accumulator array and its probe
+  loop caused the gap is not supported: shrinking the array to 64 entries
+  changed nothing. Most of it is fixed per-call overhead (a 2x12 call already
+  costs about 0.80 us; 16x12 is about 0.95 us here against 1.10-1.14 us at
+  `57da104e`), and the real evo2 cause is still open. It is not caused by the
+  moderate fast path.
