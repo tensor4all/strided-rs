@@ -258,9 +258,10 @@ struct OpPlan {
     /// one scalar broadcast over the lane axis rather than `u` lanes.
     splat_mask: u32,
     /// Per input: the segments the replay copies into this operand's tile, in
-    /// increasing order, one slot of `u` lanes each. They are the segments the paths
-    /// name through the operand; empty when it is not packed.
-    tiles: Vec<Vec<u32>>,
+    /// increasing order, one slot of `u` lanes each, as ranges of consecutive ids.
+    /// They are the segments the paths name through the operand; empty when it is not
+    /// packed.
+    tiles: Vec<Vec<Range<u32>>>,
     /// Scratch elements this operation's packed input tiles need at one batch
     /// point (0 when every input is lane-contiguous or a splat).
     pack_elems: usize,
@@ -648,7 +649,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             //
             // A packed operand's tile holds the segments the paths name through it,
             // so the copies are bounded by the path count, not by the buffer.
-            let mut tiles: Vec<Vec<u32>> = op_inputs
+            let mut named: Vec<Vec<u32>> = op_inputs
                 .iter()
                 .enumerate()
                 .map(|(position, &input)| {
@@ -667,7 +668,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                     op_paths.len(),
                     u,
                     core::mem::size_of::<T>(),
-                    tiles.iter().map(Vec::len).sum(),
+                    named.iter().map(Vec::len).sum(),
                 ),
                 MAX_LANE_INPUTS => {
                     let segments = op_inputs
@@ -681,7 +682,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 _ => false,
             };
             if !lanes {
-                tiles.iter_mut().for_each(Vec::clear);
+                named.iter_mut().for_each(Vec::clear);
             }
 
             // `sort_paths(-1)`: stable, by the output segment id.
@@ -713,10 +714,10 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                         // kernel packs, so only its offsets may be rewritten; any
                         // other reads the buffer it names, with the buffer's own
                         // segment stride. The output is never packed.
-                        let tile = tiles.get(position).filter(|tile| !tile.is_empty());
+                        let tile = named.get(position).filter(|tile| !tile.is_empty());
                         let (slot, stride) = match tile {
                             Some(tile) => {
-                                let slot = tile.partition_point(|&named| named < segment_id);
+                                let slot = tile.partition_point(|&segment| segment < segment_id);
                                 (slot as isize, u as isize)
                             }
                             None => (segment_id as isize, strides[buffer as usize][1]),
@@ -739,7 +740,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 }
                 // Counted per occurrence, as the replay packs: an operand that
                 // repeats a buffer gets its own tile.
-                let tile = tiles[position]
+                let tile = named[position]
                     .len()
                     .checked_mul(u)
                     .ok_or(StridedError::OffsetOverflow)?;
@@ -756,7 +757,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 seg_ends,
                 lanes,
                 splat_mask,
-                tiles,
+                tiles: named.iter().map(|segments| runs(segments)).collect(),
                 pack_elems,
             });
         }
@@ -1046,6 +1047,14 @@ fn named_segments(paths: &[Path<'_>], position: usize) -> Vec<u32> {
     named.sort_unstable();
     named.dedup();
     named
+}
+
+/// Increasing segment ids as ranges of consecutive ones.
+fn runs(segments: &[u32]) -> Vec<Range<u32>> {
+    segments
+        .chunk_by(|&a, &b| a + 1 == b)
+        .map(|run| run[0]..run[0] + run.len() as u32)
+        .collect()
 }
 
 fn block_count(rows: usize, block_rows: usize) -> usize {

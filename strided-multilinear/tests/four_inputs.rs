@@ -557,7 +557,8 @@ fn cost_gate<T: Elem>() {
             // Which operands are packed; the others are read in place or splatted.
             for packed in 1..1u32 << inputs {
                 for segments in [4, 256] {
-                    for (u, count) in [(4 * lane_width::<T>() + 1, 7), (2, 1)] {
+                    // 64 and 70: a tile is copied by another loop above 64 lanes.
+                    for (u, count) in [(4 * lane_width::<T>() + 1, 7), (64, 7), (70, 7), (2, 1)] {
                         for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
                             let lanes = |t: usize| match (packed & (1 << t) != 0, t) {
                                 (true, _) => Lanes::Packed { step },

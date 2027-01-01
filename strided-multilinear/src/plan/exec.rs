@@ -992,12 +992,8 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                             if step == 0 || step == 1 {
                                 return base;
                             }
-                            let segments = &op.tiles[t][..];
-                            unsafe {
-                                pack_into(base, self.strides[input][1], step, segments, u, tile)
-                            };
-                            let packed = tile;
-                            tile = unsafe { tile.add(segments.len() * u) };
+                            let (packed, seg) = (tile, self.strides[input][1]);
+                            tile = unsafe { pack_into(base, seg, step, &op.tiles[t], u, packed) };
                             packed
                         });
                         // SAFETY: every base reaches the segments this op's paths
@@ -1251,14 +1247,18 @@ unsafe fn op_row_lanes<T: SegPolyElem, const N: usize>(
     unsafe { T::op_row_lanes(arch, row) };
 }
 
+/// Most lanes [`pack_into`] copies by stepping the pointers; above, it indexes.
+const STEPPED_COPY_LANES: usize = 64;
+
 /// Copy the named segments of one input row into a contiguous tile, one slot of `u`
-/// lanes each, so its lanes can be read as whole vectors.
+/// lanes each, so its lanes can be read as whole vectors. `runs` holds the segments as
+/// ranges of consecutive ids. Returns the end of the tile.
 ///
 /// # Safety
 ///
 /// `src.offset(segment * seg).offset(lane * lane_step)` must reach an initialised
-/// element for every `segment` in `segments` and `lane < u`, and `tile` must hold
-/// `segments.len() * u` elements.
+/// element for every `segment` in `runs` and `lane < u`, and `tile` must hold `u`
+/// elements per segment and not overlap them.
 // Out of line: the caller expands this once per operand of every arity, and there the
 // per-segment state of the loop was reloaded from the stack (5 to 10 % of an `f32` row
 // whose segments are all named).
@@ -1267,21 +1267,40 @@ unsafe fn pack_into<T: Copy>(
     src: *const T,
     seg: isize,
     lane: isize,
-    segments: &[u32],
+    runs: &[Range<u32>],
     u: usize,
     tile: *mut T,
-) {
-    for (slot, &segment) in segments.iter().enumerate() {
+) -> *mut T {
+    let mut to = tile;
+    for run in runs {
         // SAFETY: the caller's contract.
-        let from = unsafe { src.offset(segment as isize * seg) };
-        let to = unsafe { tile.add(slot * u) };
-        for index in 0..u {
-            // SAFETY: the caller's contract.
-            unsafe {
-                *to.add(index) = *from.offset(index as isize * lane);
+        let mut from = unsafe { src.offset(run.start as isize * seg) };
+        // The compiler vectorises the indexed loop behind an overlap check per
+        // segment, which only long lanes repay. Stepping the pointers stays scalar
+        // and has next to no cost per segment.
+        if u <= STEPPED_COPY_LANES {
+            for _ in run.clone() {
+                let mut source = from;
+                for index in 0..u {
+                    // SAFETY: the caller's contract.
+                    unsafe { *to.add(index) = *source };
+                    source = source.wrapping_offset(lane);
+                }
+                from = from.wrapping_offset(seg);
+                to = to.wrapping_add(u);
+            }
+        } else {
+            for _ in run.clone() {
+                for index in 0..u {
+                    // SAFETY: the caller's contract.
+                    unsafe { *to.add(index) = *from.offset(index as isize * lane) };
+                }
+                from = from.wrapping_offset(seg);
+                to = to.wrapping_add(u);
             }
         }
     }
+    to
 }
 
 /// How a destination block is laid out, which decides how an accumulator tile is

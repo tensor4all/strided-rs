@@ -213,7 +213,7 @@ fn operation_row<T: SegPolyElem + Into<f64>>(name: &str, inputs: &[Input], u: us
 }
 
 /// The layouts of tensor4all/strided-rs#672: paths, segments, lanes, lane stride.
-const GATE: [(usize, usize, usize, usize); 16] = [
+const GATE: [(usize, usize, usize, usize); 20] = [
     (1, 2, 128, 2),
     (1, 2, 128, 16),
     (4, 16, 8, 2),
@@ -228,6 +228,10 @@ const GATE: [(usize, usize, usize, usize); 16] = [
     (32, 64, 128, 2),
     (64, 64, 128, 2),
     (32, 64, 8, 2),
+    (32, 32, 8, 2),
+    (32, 32, 32, 2),
+    (64, 64, 4, 2),
+    (32, 64, 4, 2),
     (1, 64, 128, 16),
     (32, 64, 128, 16),
 ];
