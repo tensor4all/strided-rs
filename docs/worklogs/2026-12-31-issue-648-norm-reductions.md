@@ -76,8 +76,11 @@ evo2 rows will be re-measured at the new head.
 The `Complex64` norm sweep and short contiguous block layouts now add
 `s + (re^2 + im^2)` per element instead of `(s + re^2) + im^2` as at
 5e8ecc22, because `BlueAcc::add_value` forms the per-element bucket sum first
-and adds it to the accumulator. Results on those layouts can differ in the
-last bits from 5e8ecc22; this is harmless and remains thread-count independent.
+and adds it to the accumulator. The full-reduction and outputs-path moderate
+fast path added below also uses the combined `re^2 + im^2` term for slices of
+at least `2 * LANES`; shorter slices and flagged fallbacks keep the old bucket
+order. Results on those layouts can differ in the last bits from 5e8ecc22;
+this is harmless and remains thread-count independent.
 
 ## c32 abs_sum magnitude
 
@@ -212,3 +215,62 @@ Relative to `02961f85`, the same out-of-range cells are about 1.1-2.1x slower
 because the fast pass is discarded and the block is swept again, while moderate
 cells are faster than `02961f85`; the `Complex64` all-tiny cell stays at the
 same about 1.7x of `02961f85` as at `94cb1795`.
+
+## Full-reduction and outputs-path moderate fast path
+
+The evo2 gate at `0dd9d657` found two remaining slow paths: `norm` f64/c64 over
+4194304 elements (full reduction) and `norm` f64 300x300 axis 0 column-major
+(outputs path). Both still pushed every element through `BlueAcc::push`, i.e.
+through the three-bucket branch per component.
+
+`BlueAcc` now implements `NormAcc::push_fast` with the same `sweep_term`
+moderate-range check as the sweep path: plain `re^2 + im^2` accumulation into
+`smed` plus a range flag (`[TSML, TBIG]` or zero; NaN stays on the fast path and
+finishes as NaN). The contiguous leaf kernel is generic over a `FAST` mode and
+is dispatched as a separate `FoldSliceFast` body so baseline builds reach
+AVX2/AVX-512; the strided run loop has the matching `push_run_fast`. Full
+reductions run the fast path per leaf of the existing fixed split tree and
+redo the whole flagged leaf with the scaled buckets; partial reductions run it
+per output and redo the whole flagged output. Short slices below `2 * LANES`
+keep the bucket path, where there are no lanes to amortize the range flag. The
+leaf boundaries and per-output element order are unchanged, so results stay
+bit-identical for every thread count. The tests
+`full_reduce_and_outputs_norm_handle_extreme_values` (multi-leaf full reduction,
+column-major outputs path, strided outputs path, f64 and c64) and the mixed
+full/outputs cases in `norm_reductions_are_bit_identical_for_1_2_4_8_16_threads`
+cover the fast path and its fallback; `runtime_simd_probe.rs` and
+`scripts/check-runtime-simd-dispatch.py` cover `FoldSliceFast` (61 dispatched
+bodies).
+
+`strided-basic/examples/norm_quick_check.rs` is the quick local timing check
+(`cargo run --release -p strided-basic --example norm_quick_check`); it now
+contains the three gate cells plus the two small column-major cells below.
+
+Local before/after on the shared evo slot (default release settings, pinned to
+CPU 0, not publishable; before is `0dd9d657`, after is this change; the example
+prints the median of 11 adaptive-repetition samples):
+
+| Cell | Before (0dd9d657) | After | Ratio |
+| --- | ---: | ---: | ---: |
+| `norm` f64 4194304 full reduction | 13.61 ms | 1.223 ms | 11.1x faster |
+| `norm` c64 4194304 full reduction | 24.82 ms | 2.475 ms | 10.0x faster |
+| `norm` f64 300x300 axis0 column-major (outputs) | 275.3 us | 29.38 us | 9.4x faster |
+| `norm` f64 16x9 axis0 column-major (outputs) | 0.379 us | 0.418 us | 1.10x (layout/noise) |
+| `norm` f64 16x12 axis0 column-major (short_block) | 0.378 us | 0.388 us | 1.03x (layout/noise) |
+
+Cause of the two small evo2 cells above 3 % (1.15-1.50x, 0.25-0.6 us):
+
+- `f64 16x9 axis0` column-major is a gate decision: the short-block width gate
+  requires the leading kept extent to be at least 8 and a multiple of 4 or at
+  least 32, so extent 9 stays on the `outputs` path. It runs nine separate
+  16-element scalar folds (below `2 * LANES` and `DISPATCH_MIN_LEN`) plus the
+  per-output odometer/finish; at 0.4 us, fixed per-call and per-output overhead
+  dominates. The earlier gate measurements kept 9 and 11 off the block path
+  because the four-output batching leaves one scalar output there.
+- `f64 16x12 axis0` column-major takes `short_block` (12 is a multiple of 4).
+  `block_outputs_range` allocates the `SWEEP_BLOCK`-sized accumulator array
+  (2048 entries, about 48 KiB) on the stack for every call, and the generated
+  code probes all twelve pages (`sub $0x1000` loop) before processing the three
+  groups of four outputs. At 0.38 us that fixed stack-probe and per-group range
+  check cost is the gap against the reference; it is not caused by the moderate
+  fast path.

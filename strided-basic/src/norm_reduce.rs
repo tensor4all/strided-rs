@@ -981,16 +981,13 @@ where
 {
     let mut bad = 0u8;
     if slice.len() < 2 * LANES {
+        // Below two lanes there is no lane parallelism to amortize the range
+        // flag; the bucket path is both correct and slightly faster here.
         let mut acc = A::identity();
         for &value in slice {
-            let value = Op::apply(value);
-            if FAST {
-                acc.push_fast(value, &mut bad);
-            } else {
-                acc.push(value);
-            }
+            acc.push(Op::apply(value));
         }
-        return (acc, bad);
+        return (acc, 0);
     }
     let (head, rest) = slice.split_at(LANES);
     let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
