@@ -598,8 +598,8 @@ fn row_scale_reduce_f64_directional_finite_difference() {
         + bar_rho.iter().zip(&drho).map(|(a, b)| a * b).sum::<f64>();
     let loss = |m: &[f64], rho: &[f64]| -> f64 {
         let mut sum = 0.0;
-        for r in 0..rows {
-            let inv = 1.0 / (1.0 + rho[r]);
+        for (r, &rho_r) in rho.iter().enumerate().take(rows) {
+            let inv = 1.0 / (1.0 + rho_r);
             for c in 0..width {
                 let i = r * width + c;
                 sum += bar_z[i] * (m[i] * inv);

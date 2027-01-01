@@ -46,6 +46,7 @@ fn matmul_col_major(batch: usize, input: usize, out: usize, x: &[f64], a: &[f64]
 
 /// Public composition for one hidden layer: `silu_forward` caches the derivative, then the
 /// caller scales the values and multiplies the derivative by `scale * du`.
+#[allow(clippy::too_many_arguments)]
 fn hidden_layer(
     batch: usize,
     input: usize,
@@ -106,16 +107,16 @@ fn row_stage() {
     let rho: Vec<f64> = (0..rows).map(|r| 0.5 + 0.25 * r as f64).collect();
     let inv: Vec<f64> = rho.iter().map(|&v| 1.0 / (1.0 + v)).collect();
     let mut z = vec![0.0; n];
-    for r in 0..rows {
+    for (r, &inv_r) in inv.iter().enumerate() {
         let span = r * width..(r + 1) * width;
-        axpby(inv[r], &m[span.clone()], 0.0, &mut z[span]).unwrap();
+        axpby(inv_r, &m[span.clone()], 0.0, &mut z[span]).unwrap();
     }
     let bar_z = fill(n, 8, 1.0);
     let mut bar_m = vec![0.0; n];
     let mut bar_rho = vec![0.0; rows];
-    for r in 0..rows {
+    for (r, &inv_r) in inv.iter().enumerate() {
         let span = r * width..(r + 1) * width;
-        axpby(inv[r], &bar_z[span.clone()], 0.0, &mut bar_m[span.clone()]).unwrap();
+        axpby(inv_r, &bar_z[span.clone()], 0.0, &mut bar_m[span.clone()]).unwrap();
         bar_rho[r] = -conj_dot(&bar_m[span.clone()], &z[span]).unwrap();
     }
     // Caller-owned density derivative: bar_r = bar_rho * (1 - tanh(v^2)^2) * 2 v v'.

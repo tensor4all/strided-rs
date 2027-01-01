@@ -261,6 +261,7 @@ fn chunk_silu_tangent<T: CandidateFloat>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn silu_tangent_baseline_impl<T: CandidateFloat>(
     u: &[T],
     du: &[T],
@@ -382,6 +383,7 @@ impl<T: CandidateFloat, const K: usize> pulp::WithSimd for RowBatch<'_, T, K> {
 
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::needless_range_loop)] // fixed K lanes index both the slice and the accumulator array
 fn process_rows<T: CandidateFloat, const K: usize>(
     z: &[T],
     bar_z: &[T],
@@ -392,13 +394,12 @@ fn process_rows<T: CandidateFloat, const K: usize>(
     r0: usize,
     r1: usize,
 ) {
-    for r in r0..r1 {
+    for (r, &inv_r) in inv.iter().enumerate().take(r1).skip(r0) {
         let span = r * width..(r + 1) * width;
         // SAFETY: `bar_m` and `bar_rho` have `rows * width` / `rows` elements (checked)
         // and `r < rows`; distinct rows belong to distinct tasks.
         let bm = unsafe { span_mut(bm_ptr, r * width, width) };
         let out = unsafe { span_mut(rho_ptr, r, 1) };
-        let inv_r = inv[r];
         let zr = &z[span.clone()];
         let bz = &bar_z[span];
         let mut acc = [T::ZERO; K];
@@ -452,12 +453,12 @@ fn row_scale_reduce_baseline_impl<T: CandidateFloat>(
         exec,
         usize::MAX,
         |r0, r1| {
-            for r in r0..r1 {
+            for (r, &inv_r) in inv.iter().enumerate().take(r1).skip(r0) {
                 let span = r * width..(r + 1) * width;
                 // SAFETY: as in the fused candidate; each row belongs to one task.
                 let bm = unsafe { span_mut(bm_ptr, r * width, width) };
                 let out = unsafe { span_mut(rho_ptr, r, 1) };
-                T::scale_row(inv[r], &bar_z[span.clone()], bm);
+                T::scale_row(inv_r, &bar_z[span.clone()], bm);
                 let dot = T::dot_row(bm, &z[span]);
                 out[0] = -dot;
             }
