@@ -1,8 +1,8 @@
 //! The lane kernel, dispatched at run time.
 //!
-//! `acc[i] = acc[i] + ((c * a0[i]) * a1[i]) * a2[i]` for every lane `i` is the
-//! inner loop of every operation whose arity is one to three, and it is the only
-//! loop whose trip count is the lane extent `u`. It ran on auto-vectorisation
+//! `acc[i] = acc[i] + ((c * a0[i]) * a1[i]) * ... * a_{n-1}[i]` for every lane
+//! `i` is the inner loop of every operation whose arity is one to four, and it is
+//! the only loop whose trip count is the lane extent `u`. It ran on auto-vectorisation
 //! alone, so a baseline x86-64 build used SSE2 on every machine and `f32` bought
 //! nothing over `f64` (tensor4all/strided-rs#496).
 //!
@@ -13,7 +13,7 @@
 //! is `S::F64_LANES` / `S::F32_LANES`, never a literal.
 //!
 //! **The result does not depend on the level.** Each lane is `((c * a0) * a1) *
-//! a2` followed by one add, in the operand order the plan stores; the vector loop
+//! ... * a_{n-1}` followed by one add, in the operand order the plan stores; the vector loop
 //! and the scalar remainder do the same operations in the same order, and
 //! `mul_add` is deliberately not used — the scalar path rounds twice, so the
 //! vector path must too. The scalar level has `S::F64_LANES == 1`, which leaves
@@ -135,7 +135,7 @@ impl<const N: usize, const MASK: u8> WithSimd for RowF32<'_, N, MASK> {
 /// accumulator in registers while the path loop runs.
 ///
 /// Per lane the statement is the scalar contract: start from the accumulator,
-/// then for every path in order add `((c * a_0) * a_1) * a_2`. Only when the
+/// then for every path in order add `((c * a_0) * a_1) * ... * a_{n-1}`. Only when the
 /// accumulator is fetched and written back changes, so the result is bit
 /// identical to fetching it per path.
 #[inline(always)]
@@ -381,8 +381,16 @@ macro_rules! op_row_entry {
     };
 }
 
-op_row_entry!(op_row_f64, RowF64, f64; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]));
-op_row_entry!(op_row_f32, RowF32, f32; (1, [0, 1]), (2, [0, 1, 2, 3]), (3, [0, 1, 2, 3, 4, 5, 6, 7]));
+op_row_entry!(op_row_f64, RowF64, f64;
+    (1, [0, 1]),
+    (2, [0, 1, 2, 3]),
+    (3, [0, 1, 2, 3, 4, 5, 6, 7]),
+    (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
+op_row_entry!(op_row_f32, RowF32, f32;
+    (1, [0, 1]),
+    (2, [0, 1, 2, 3]),
+    (3, [0, 1, 2, 3, 4, 5, 6, 7]),
+    (4, [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]));
 
 /// The `f64` lanes the run-time ISA's vector holds.
 pub(crate) fn lanes_f64() -> usize {

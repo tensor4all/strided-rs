@@ -969,7 +969,7 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 continue;
             }
             let arity = op.inputs.len() + 1;
-            // Arity one to three: the lanes of one path go through the
+            // Arity one to four: the lanes of one path go through the
             // dispatched kernel as whole vectors. Operand bases are resolved
             // once per batch point -- a lane-contiguous buffer is read where it
             // lives, a lane-strided one is copied into this child's pack tile
@@ -1021,7 +1021,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 match op.inputs.len() {
                     1 => lanes!(1),
                     2 => lanes!(2),
-                    _ => lanes!(3),
+                    3 => lanes!(3),
+                    4 => lanes!(4),
+                    _ => unreachable!("the lane path carries one to four inputs"),
                 }
                 continue;
             }
@@ -1152,7 +1154,7 @@ unsafe fn accumulate<T: SegPolyElem>(
     /// the add phase reads only it, which is what lets the compiler vectorise
     /// both. Past this width the lane loop accumulates directly.
     ///
-    /// `shortcut: this path runs only for an operation with more than three
+    /// `shortcut: this path runs only for an operation with more than four
     /// operands or with none at all (`op.lanes` needs at least one input), so it
     /// still indexes lanes by a runtime step and vectorises poorly. Give the deeper arities a packed lane tile and the
     /// dispatched kernel when they are the measured bottleneck` (strided-rs#479).
@@ -1202,7 +1204,8 @@ unsafe fn accumulate<T: SegPolyElem>(
 ///
 /// The same sum as calling [`accumulate`] once per path in plan order: for each
 /// output segment, for each of its paths, `acc[lane] = acc[lane] + ((c · x_0) ·
-/// x_1) · x_2` with the product associated left to right from the coefficient.
+/// x_1) · ... · x_{N-1}` with the product associated left to right from the
+/// coefficient.
 /// Only the bookkeeping moves: the row bases come in resolved, the arity is a
 /// constant, a lane-strided operand was packed into contiguous lanes, and each
 /// path's operand is either a slice of `u` lanes or one splatted scalar. The

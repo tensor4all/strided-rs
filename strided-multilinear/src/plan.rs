@@ -97,6 +97,10 @@ pub const BLOCK_ROWS: usize = 256;
 /// array, so the count is bounded rather than heap-allocated.
 pub const MAX_INPUTS: usize = 16;
 
+/// Inputs one operation may have and still take the dispatched lane kernel.
+/// Arity counts inputs only; the output is an extra segment id in the path.
+const MAX_LANE_INPUTS: usize = 4;
+
 /// Outputs one plan may have; see [`MAX_INPUTS`].
 pub const MAX_OUTPUTS: usize = 8;
 
@@ -113,8 +117,8 @@ mod sealed {
     pub trait Sealed {
         /// One operation row through the dispatched lane kernel: for each output
         /// segment, for each of its paths, `acc[lane] = acc[lane] + ((c · x_0) ·
-        /// x_1) · x_2`, in plan order. The ISA is resolved once per replay and the
-        /// path loop runs inside the dispatched body.
+        /// x_1) · ... · x_{n-1}`, in plan order. The ISA is resolved once per
+        /// replay and the path loop runs inside the dispatched body.
         ///
         /// # Safety
         ///
@@ -216,7 +220,7 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: arity one to three. Deeper operations take the general scalar
+    /// kernel: arity one to four. Deeper operations take the general scalar
     /// path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
@@ -603,10 +607,10 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
 
             // The per-segment ranges below are `u32` path indices.
             u32::try_from(op_paths.len()).map_err(|_| StridedError::OffsetOverflow)?;
-            // One accumulator vector per path for arity one to three; deeper
+            // One accumulator vector per path for arity one to four; deeper
             // operations keep the general scalar loop, and they are also the ones
             // that must not have their offsets rewritten (see `tiled` below).
-            let lanes = !op_inputs.is_empty() && op_inputs.len() <= 3;
+            let lanes = !op_inputs.is_empty() && op_inputs.len() <= MAX_LANE_INPUTS;
 
             // `sort_paths(-1)`: stable, by the output segment id.
             let mut order: Vec<usize> = (0..op_paths.len()).collect();
