@@ -1314,14 +1314,15 @@ unsafe fn pack_into<T: Copy>(
     match runs {
         [run] if u > STEPPED_COPY_LANES => {
             let mut to = tile;
-            for segment in run.start as isize..run.end as isize {
-                // SAFETY: the caller's contract.
-                let from = unsafe { src.offset(segment * seg) };
+            for segment in run.clone() {
+                // SAFETY: the caller's contract; every segment is below the
+                // validated dimension, so it fits in `isize`.
+                let from = unsafe { src.offset(segment as isize * seg) };
                 for index in 0..u {
                     // SAFETY: the caller's contract.
                     unsafe { *to.add(index) = *from.offset(index as isize * lane) };
                 }
-                to = unsafe { to.add(u) };
+                to = to.wrapping_add(u);
             }
             to
         }
