@@ -6,6 +6,17 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
+### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
+
+- Run four-input operations through the run-time dispatched SIMD row that one to
+  three inputs already used, for `f32` and `f64`, repeated and lane-strided
+  buffers and lane reductions included. Results are the same bits as before, and
+  the public API is unchanged.
+- `scratch_len` grows for a four-input operation with lane-strided inputs: one
+  tile per packed operand occurrence, as for one to three inputs. When
+  those operands hold more than two segments per path, the operation keeps the
+  scalar loop and the old figure.
+
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
 - Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`
