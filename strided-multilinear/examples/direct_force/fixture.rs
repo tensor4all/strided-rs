@@ -1695,6 +1695,7 @@ pub struct Report {
     pub w_prime_elems: usize,
     pub sender_runs_permuted: bool,
     pub duplicate_radial_pair: (usize, usize),
+    pub duplicate_radial_bar_r_separate: bool,
     pub subset_outputs_unwritten: bool,
 }
 
@@ -1926,6 +1927,8 @@ pub fn verify() -> Result<Report, String> {
         w_prime_elems: inputs.w_prime.len(),
         sender_runs_permuted: sender_runs.perm().is_some(),
         duplicate_radial_pair,
+        duplicate_radial_bar_r_separate: outputs.bar_r[duplicate_radial_pair.0]
+            != outputs.bar_r[duplicate_radial_pair.1],
         subset_outputs_unwritten,
     })
 }

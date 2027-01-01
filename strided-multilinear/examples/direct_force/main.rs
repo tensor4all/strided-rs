@@ -46,16 +46,20 @@ fn main() {
             );
             println!(
                 "  temporary scratch elements (budget 1): direct {}, split {}; \
-                 split bar_W output {}, additional W' storage {}",
+                 split bar_W output {}; W' input {}",
                 report.direct_scratch_elems,
                 report.split_scratch_elems,
                 report.split_bar_w_elems,
                 report.w_prime_elems
             );
             println!(
-                "  sender runs permuted: {}, duplicate radial pair {:?} kept separate: {}",
+                "  sender runs permuted: {}, duplicate radial pair {:?} bar_r kept separate: {}",
                 report.sender_runs_permuted,
                 report.duplicate_radial_pair,
+                report.duplicate_radial_bar_r_separate
+            );
+            println!(
+                "  omitted subset outputs left unwritten: {}",
                 report.subset_outputs_unwritten
             );
             println!(
