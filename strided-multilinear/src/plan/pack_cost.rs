@@ -31,13 +31,13 @@ const SEGMENT: u64 = 900;
 /// Copying one byte into a tile.
 const COPY_BYTE: u64 = 50;
 /// Loading one byte of memory span that the scalar loop would not touch.
-const UNREAD_BYTE: u64 = 16;
+const UNREAD_BYTE: u64 = 20;
 /// Per-path overhead the lane kernel avoids, and its share per input.
 const PATH: u64 = 2_000;
 const PATH_INPUT: u64 = 1_000;
 /// Scalar work per path and lane the lane kernel avoids, and its share per input.
-const LANE: u64 = 900;
-const LANE_INPUT: u64 = 320;
+const LANE: u64 = 1_300;
+const LANE_INPUT: u64 = 250;
 /// The span one element is charged for at most.
 const CACHE_LINE_BYTES: u64 = 64;
 
@@ -145,6 +145,8 @@ mod tests {
             }
         }
         assert!(pays(1, 32, (64, 32), 128, 2, 8));
+        // So would this one, at four per path.
+        assert!(pays(1, 1, (4, 1), 128, 2, 4));
     }
 
     #[test]
