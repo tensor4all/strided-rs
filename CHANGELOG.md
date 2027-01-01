@@ -6,6 +6,14 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
+### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
+
+- Add private benchmark candidates and focused tests for a fused scaled-SiLU
+  value/tangent pass and a fused row scale/dot pass, plus a checkpoint-free
+  runnable example and two local benchmark targets. No public API change: the
+  scaled-SiLU candidate shows a temporary-memory win but is below 5 % of the
+  complete stage, and the row candidate does not meet the shared time gate; the
+  existing compositions remain the public path.
 ### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
 
 - Run four-input operations through the run-time dispatched SIMD row that one to
