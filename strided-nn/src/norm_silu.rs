@@ -48,7 +48,7 @@ use crate::activation;
 use crate::error::NormError;
 use crate::norm::{check_len, check_opt, ln_stats, rms_stats, rows_of, vjp_params, CLASS};
 use crate::par::{for_unit_ranges, span_mut};
-use crate::real::{lane_sum, Real};
+use crate::real::{lane_sum, lane_sum3, Real};
 
 #[cfg(test)]
 mod tests;
@@ -254,10 +254,21 @@ fn row_vjp_staged<T: Real>(
             }
         }
     }
-    let mean_gx = lane_sum(n, |i| dx[i] * ((x[i] - mu) * scale)) / count;
-    let mean_gc = match center {
-        Some(_) => lane_sum(n, |i| dx[i] - (x[i] - mu) * scale * mean_gx) / count,
-        None => T::ZERO,
+    let (mean_gx, mean_gc) = match center {
+        Some(_) => {
+            // `mean(g_c) = mean(g) - mean(xhat) * mean(g * xhat)`: one pass for all three sums.
+            let (sg, sgx, sx) = lane_sum3(n, |i| {
+                let xh = (x[i] - mu) * scale;
+                let gi = dx[i];
+                (gi, gi * xh, xh)
+            });
+            let mean_gx = sgx / count;
+            (mean_gx, (sg - sx * mean_gx) / count)
+        }
+        None => (
+            lane_sum(n, |i| dx[i] * ((x[i] - mu) * scale)) / count,
+            T::ZERO,
+        ),
     };
     for (o, &v) in dx.iter_mut().zip(x) {
         *o = scale * (*o - (v - mu) * scale * mean_gx - mean_gc);
