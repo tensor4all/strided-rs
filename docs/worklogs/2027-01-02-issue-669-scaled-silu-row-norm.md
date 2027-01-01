@@ -13,20 +13,28 @@ public API change.
   scratch and writes `y` and `dy` directly; it allocates no derivative array of input length.
   It keeps the existing chunk partition, validation/error types, `±inf`/`NaN`/signed-zero
   behaviour and the zero-times-infinite rule (no zero shortcut), and the value-only route is
-  untouched.
+  untouched. The composition's post-activation scale/tangent loop is also parallelized with
+  `for_unit_ranges`, so the 4-worker comparison is not serial on the baseline side.
 - **G2 (`row_scale_reduce`)**: the existing composition uses `strided_basic::axpby` per row
   and `strided_basic::conj_dot` per row. The private candidate fuses `bar_m = inv * bar_z` and
   `bar_rho = -dot(bar_m, z)` in one pass, with one row owner per row, private lane partial
   sums and the same fixed reduction order as `conj_dot` (`K = 16` for `f32`, `8` for `f64`,
-  left-to-right combine). It takes separate input/output slices; no in-place aliasing path
-  is exposed. The caller computes and applies its density derivative; the candidate adds no
-  singularity or nonfinite policy.
+  left-to-right combine). The hot loop processes `as_chunks::<K>()` with explicit
+  `pulp::Simd` lane operations over per-task disjoint row slices, keeping `acc[i % K]` and the
+  left-to-right combine bit-identical to the composition. It takes separate input/output
+  slices; no in-place aliasing path is exposed. The caller computes and applies its density
+  derivative; the candidate adds no singularity or nonfinite policy.
 - `strided-nn/src/candidates.rs` and its tests are private (`#[cfg(test)] mod candidates`) and
   are included by the two benchmark targets, never dispatched from the public API.
 - `strided-nn/examples/radial_stage.rs` is a checkpoint-free runnable consumer: two MLPs of
   shape `10 -> 64 -> 64 -> 64 -> 512` and `... -> 1280` with hidden scaled-SiLU forward/tangent
   and a separate final linear projection, plus the row-normalization stage with a caller-owned
   density derivative. All matrices are column-major.
+- `strided-nn/benches/silu_tangent.rs` measures the elementwise operation, populates the
+  activation inputs before timing, and runs the complete three-hidden-layer MLP
+  (`10 -> 64 -> 64 -> 64 -> 512/1280`) with packing, a SIMD-dispatched and `Exec`-parallel
+  caller GEMM stand-in, the separate final projection, and separated matrix-product and
+  activation times.
 
 ## Correctness
 
@@ -40,12 +48,17 @@ public API change.
   pass `1e-7 * (1 + abs(analytic))` for the G1 scalar directional loss and for the G2 scalar
   loss with both row (`bar_m`) and density (`bar_rho`) perturbations. Direct `f32` fixtures
   pass the shared bound `1e-5 + 1e-4 * abs(reference)`.
-- Tests cover zero/non-unit scales, zero tangents, saturation, tails/subnormals, empty
-  inputs, short scratch, nonfinite propagation, signed zero, the value-only route leaving
-  scratch untouched, and thread-count bit invariance. Validation rejects bad lengths and
-  scratch before writing outputs.
+- Tests cover zero/non-unit scales, zero tangents, saturation, tails/subnormals (f64 tail
+  `-720`/`-740`; f32 tail `-88`/`-103`), empty inputs, short scratch, nonfinite propagation,
+  signed zero, the value-only route leaving scratch untouched, and thread-count bit
+  invariance. Validation rejects bad lengths and scratch before writing outputs.
 - `cargo run -p strided-nn --example radial_stage` runs and prints finite norms for both MLPs
   and the row stage.
+- G2 codegen evidence: `cargo +1.100.0 rustc -p strided-nn --release --bench row_scale_reduce
+  -- --emit=asm` emits the runtime-dispatched `pulp::x86::v3::vectorize::imp<...RowBatch...>`
+  hot loop with `vmulps %ymm`/`vaddps %ymm` for `f32` (and a `zmm` v4 variant), and
+  `vmulpd %ymm`/`vaddpd %ymm` for `f64`; the inner loop advances by 64 bytes (16 `f32` / 8
+  `f64`) per iteration with no scalar indexing.
 
 ## Measurements
 
@@ -55,14 +68,15 @@ tensor4all/strided-rs-benchmark-suite#90, and the host governor is `powersave` w
 
 - Host: minisforum, i9-13900HX, 24 logical CPUs, one 36 MiB L3 domain (`0-23`), Rust 1.100.0,
   baseline target release profile, `threadteam` pool width asserted (`1` and `4`).
-- Affinity: benchmark process `taskset -c 0-7`; observing agent process pinned to `8-23` for
-  the run. Load average about `1.4`. Date: 2027-01-02 JST.
-- Baseline source `bfd4f4421c82`; candidate code `04c0224eaccc1ad9fd1ab6a8350ba0c02ee89cb7`.
+- Affinity: benchmark process `taskset -c 0-7`; no other measurement run concurrently. Load
+  average about `1.4`. Date: 2027-01-02 JST.
+- Baseline source `bfd4f4421c82`; candidate code
+  `8516af27ab418bb5a05b31654b4d6d335fed3bba`.
 - Commands (each run independently, `SAMPLES=11`):
 
 ```text
-taskset -c 0-7 cargo bench -p strided-nn --bench silu_tangent
-taskset -c 0-7 cargo bench -p strided-nn --bench row_scale_reduce
+taskset -c 0-7 cargo +1.100.0 bench -p strided-nn --bench silu_tangent
+taskset -c 0-7 cargo +1.100.0 bench -p strided-nn --bench row_scale_reduce
 ```
 
 ### G1: scaled SiLU values and incoming tangents
@@ -71,35 +85,35 @@ Elementwise (existing composition / private candidate), all listed widths and od
 
 | dtype / workers | min ratio | median ratio | max ratio |
 | --- | ---: | ---: | ---: |
-| f32, 1 | 0.783 | 0.862 | 0.899 |
-| f32, 4 | 0.802 | 0.852 | 0.921 |
-| f64, 1 | 0.766 | 0.847 | 0.934 |
-| f64, 4 | 0.774 | 0.840 | 0.932 |
-
-Selected 1-worker cells (base ns / candidate ns): f32 n=10 `188 / 151` (0.801), n=64
-`207 / 162` (0.783), n=2048 `3441 / 2902` (0.843); f64 n=10 `208 / 168` (0.808), n=2048
-`13147 / 10068` (0.766).
+| f32, 1 | 0.633 | 0.841 | 0.888 |
+| f32, 4 | 0.602 | 0.779 | 0.878 |
+| f64, 1 | 0.667 | 0.809 | 0.920 |
+| f64, 4 | 0.630 | 0.803 | 0.909 |
 
 Peak temporary bytes for the elementwise operation drop from `N * size + scratch` to
 `scratch` (the candidate removes the `N`-element derivative array; scratch is the same
 `activation::scratch_len` for both), a 50 % to 94 % temporary-byte reduction over the tested
 lengths. The candidate is therefore eligible under the shared memory-only rule (time ratio
-at most 1.05 with at least 25 % temporary-byte reduction).
+at most 1.05 with at least 25 % temporary-byte reduction), and is also faster elementwise
+(0.60-0.92x).
 
-Complete hidden-layer consumer (`rows = 128` and `1024`, hidden width 64, separate final
-projection to width 512/1280, packing and coupled `[h; h'] A` products included, identical
-caller GEMM stand-in in both arms):
+Complete three-hidden-layer MLP consumer (`10 -> 64 -> 64 -> 64 -> 512/1280`, `rows = 128`
+and `1024`, packing, coupled `[h; h'] A` products, activation and separate final projection,
+identical SIMD-dispatched/parallel caller GEMM stand-in in both arms):
 
-- Activation alone (rows*64 elements) ratio: 0.659 to 0.761.
-- Complete stage ratio across both Si row counts, both final widths, both dtypes and both
-  worker counts: 0.962 to 1.014 (median 0.993).
-- The activation pass is below 5 % of the complete stage in both Si sizes (about 0.4 % to
-  1.5 % of stage time depending on dtype and final width).
+- Activation alone (one hidden layer, `rows * 64` elements): f32 ratio 0.722-0.728; f64 ratio
+  0.804-0.815.
+- Complete stage ratio: f32 1T 0.991-0.995, f32 4T 0.967-0.978, f64 1T 0.994-0.997,
+  f64 4T 0.962-0.993; overall 0.962-0.997 (median 0.992).
+- Separated activation share of the complete stage: 1.8 %-17.7 % for the baseline arm and
+  1.3 %-14.5 % for the candidate arm (largest at `rows=1024, width=512, T=4`; 2.1 %-9.0 % at
+  `width=1280`). The extra derivative pass is not below 5 % of the complete stage in every
+  cell.
 
 **Disposition G1**: retain the existing public path. The isolated elementwise operation has a
-clear temporary-memory benefit and a 7-23 % time reduction, but the extra derivative pass is
-below 5 % of the complete stage in both Si sizes, public API expansion is outside this
-assignment, and production promotion needs the benchmark-suite protocol. The tested
+clear temporary-memory benefit and a 0.60-0.92x time ratio, but the complete-stage improvement
+is only 0.3-3.8 % (not at the shared 0.80 time gate), the activation pass is not uniformly
+below 5 % of the stage, and public API expansion is outside this assignment. The tested
 composition, private candidate, example and measurements are retained. Minimal API question
 if promotion is later wanted: expose typed entries equivalent to
 `silu_tangent_{f32,f64}(u, du, scale, y, dy, scratch, exec)` (reusing `scratch_len`) and keep
@@ -111,23 +125,25 @@ Ratio of candidate to existing composition (`axpby` + `conj_dot`), all widths an
 
 | dtype / workers | min ratio | median ratio | max ratio |
 | --- | ---: | ---: | ---: |
-| f32, 1 | 0.805 | 1.415 | 1.668 |
-| f32, 4 | 0.802 | 1.402 | 1.649 |
-| f64, 1 | 0.390 | 0.832 | 1.098 |
-| f64, 4 | 0.377 | 0.858 | 1.135 |
+| f32, 1 | 0.258 | 0.704 | 1.003 |
+| f32, 4 | 0.344 | 0.729 | 1.016 |
+| f64, 1 | 0.270 | 0.880 | 0.994 |
+| f64, 4 | 0.271 | 0.840 | 1.004 |
 
-The `f32` candidate is 1.19-1.67x slower for widths of 64 and above; `f64` is near parity
-or modestly faster for several large widths but not consistently at or below the 0.80 time
-gate (and exceeds 1.0 in some cells). Both arms write the same `bar_m` and `bar_rho` outputs
+The rewritten SIMD candidate is much faster than the earlier scalar candidate at widths
+where the vector path runs (for example `f32 rows=1024 width=64 T=1` is 14.7 us versus
+57.2 us, ratio 0.258; `width=2048` is 1.04 ms versus 1.57 ms, ratio 0.665). It is still not
+consistently at or below the shared 0.80 time gate (`f32` medians 0.70-0.73, `f64` medians
+0.84-0.88; some `f64` cells near 1.0). Both arms write the same `bar_m` and `bar_rho` outputs
 and need no extra temporary array, so there is no temporary-byte reduction to qualify under
 the memory-only rule.
 
-**Disposition G2**: keep the existing `strided-basic` composition. The fused candidate does
-not meet the shared time gate and has no memory win; the tested candidate and measurements
-are retained as evidence. Minimal API question if a future rewrite is wanted: a typed
-`row_scale_reduce_{f32,f64}` entry taking separate `z`, `bar_z`, `inv`, `bar_m` and `bar_rho`
-views (with in-place modelled by a single mutable slice, not aliased borrows); not proposed
-here.
+**Disposition G2**: keep the existing `strided-basic` composition. The fused candidate is now
+vectorized and faster in most cells, but does not consistently meet the shared time gate and
+has no memory win; the tested candidate and measurements are retained as evidence. Minimal
+API question if a future rewrite is wanted: a typed `row_scale_reduce_{f32,f64}` entry taking
+separate `z`, `bar_z`, `inv`, `bar_m` and `bar_rho` views (with in-place modelled by a single
+mutable slice, not aliased borrows); not proposed here.
 
 ## Not done
 
