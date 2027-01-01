@@ -16,11 +16,55 @@ use crate::real::{lane_sum, wide_len, Real};
 /// `exp` dominates the forward; the VJP is a reduction plus a map (the log VJP has one `exp`).
 const FORWARD_CLASS: KernelClass = KernelClass::Transcendental;
 
-/// Per-task staging buffer for a tiled row: `chunk_elems::<T>()` on a long row whose `inner`
-/// stays a single column block at every budget (`inner <= max(512 / size, 16)`) so `exp` calls
-/// batch multiple `j` rows instead of dispatching on narrow `inner`; otherwise one `s.block`
-/// row. Independent of `budget` whenever `inner` is narrow, keeping scratch size monotonic in
-/// `budget` and always `>= s.block`.
+/// L1-resident staging chunk in bytes for `exp(y)` during the log-softmax VJP (`1 KiB`:
+/// `128` `f64` or `256` `f32` elements). Keeping the temporary `exp` buffer to 16 cache lines
+/// avoids evicting `dy`, per-column accumulators, and `elem-simd-math`'s tables from L1D
+/// between `exp` and the subtract-multiply apply loop.
+const LOG_VJP_EXP_BYTES: usize = 1024;
+
+/// Maximum staging batch in bytes when combining multiple very short contiguous rows or
+/// consecutive `j` rows of a narrow-`inner` long tiled row (`axis_len > chunk_elems`) into one
+/// `exp` call during the log-softmax VJP (`2 KiB`: `256` `f64` or `512` `f32` elements).
+/// Amortizes `exp` dispatch overhead on narrow shapes (such as `16 x 16` contiguous or
+/// narrow-`inner` long tiled rows) while staying well inside L1D.
+const LOG_VJP_BATCH_BYTES: usize = 2048;
+
+/// Per-task staging stride in bytes for contiguous log-softmax VJP (`4 KiB`: one page per
+/// thread). Each task only touches the leading [`LOG_VJP_EXP_BYTES`] (or [`LOG_VJP_BATCH_BYTES`]
+/// for very short rows), keeping the live buffer in L1D while preventing adjacent worker threads
+/// from sharing a 4 KiB L2 prefetcher page.
+const LOG_VJP_TASK_STRIDE_BYTES: usize = 4096;
+
+/// Padding in bytes between the per-column accumulator and the `exp` staging buffer in tiled
+/// log-softmax VJP, breaking 4 KiB aliasing when `block` is a page-multiple stride (such as
+/// `1024` `f64` = `8 KiB`).
+const TILED_STAGE_PAD_BYTES: usize = 128;
+
+#[inline(always)]
+pub(super) fn log_vjp_exp_elems<T: Real>() -> usize {
+    (LOG_VJP_EXP_BYTES / core::mem::size_of::<T>().max(1)).max(1)
+}
+
+#[inline(always)]
+pub(super) fn log_vjp_batch_elems<T: Real>() -> usize {
+    (LOG_VJP_BATCH_BYTES / core::mem::size_of::<T>().max(1)).max(1)
+}
+
+#[inline(always)]
+fn log_vjp_task_stride_elems<T: Real>() -> usize {
+    (LOG_VJP_TASK_STRIDE_BYTES / core::mem::size_of::<T>().max(1)).max(1)
+}
+
+#[inline(always)]
+fn tiled_stage_pad<T: Real>() -> usize {
+    (TILED_STAGE_PAD_BYTES / core::mem::size_of::<T>().max(1)).max(1)
+}
+
+/// Per-task staging buffer for a tiled row forward: `chunk_elems::<T>()` on a long row whose
+/// `inner` stays a single column block at every budget (`inner <= max(512 / size, 16)`) so `exp`
+/// calls batch multiple `j` rows instead of dispatching on narrow `inner`; otherwise one
+/// `s.block` row. Independent of `budget` whenever `inner` is narrow, keeping scratch size
+/// monotonic in `budget` and always `>= s.block`.
 fn tiled_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
     let c = chunk_elems::<T>();
     let narrow_floor = (512 / core::mem::size_of::<T>().max(1)).max(16);
@@ -28,6 +72,38 @@ fn tiled_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
         c
     } else {
         s.block
+    }
+}
+
+/// Per-task `exp` staging buffer for a tiled log-softmax VJP: batches consecutive `j` rows up to
+/// [`LOG_VJP_BATCH_BYTES`] on a narrow-`inner` long row, and caps wide column blocks at
+/// [`LOG_VJP_EXP_BYTES`] so the staging slice stays L1-resident.
+fn tiled_vjp_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
+    let c = chunk_elems::<T>();
+    let narrow_floor = (512 / core::mem::size_of::<T>().max(1)).max(16);
+    let batch = log_vjp_batch_elems::<T>();
+    if shape.axis_len > c && s.blocks == 1 && shape.inner <= narrow_floor && shape.inner < batch {
+        (batch / shape.inner).max(1) * shape.inner
+    } else {
+        s.block.min(log_vjp_exp_elems::<T>())
+    }
+}
+
+/// Per-task `exp` staging buffer stride for a contiguous log-softmax VJP.
+fn contiguous_vjp_stage_len<T: Real>(shape: AxisShape, s: &Schedule) -> usize {
+    let exp_cap = log_vjp_exp_elems::<T>();
+    let stride = log_vjp_task_stride_elems::<T>();
+    if shape.axis_len >= exp_cap {
+        stride
+    } else {
+        let span = s.blocks.min(shape.outer) * shape.axis_len;
+        let batch_rows = (log_vjp_batch_elems::<T>() / shape.axis_len).max(1);
+        let need = (batch_rows * shape.axis_len).min(span);
+        if s.units > 1 {
+            need.max(stride)
+        } else {
+            need
+        }
     }
 }
 
@@ -41,25 +117,34 @@ fn per_task<T: Real>(
     let log = usize::from(spec.log);
     let c = chunk_elems::<T>();
     if shape.inner == 1 {
-        let span = if shape.axis_len <= c {
-            s.blocks.min(shape.outer) * shape.axis_len
-        } else {
-            c
-        };
         match entry {
-            SoftmaxEntry::Forward => span,
-            SoftmaxEntry::Vjp => log * span,
+            SoftmaxEntry::Forward => {
+                if shape.axis_len <= c {
+                    s.blocks.min(shape.outer) * shape.axis_len
+                } else {
+                    c
+                }
+            }
+            SoftmaxEntry::Vjp => log * contiguous_vjp_stage_len::<T>(shape, s),
         }
     } else if shape.axis_len <= c {
         match entry {
             SoftmaxEntry::Forward => 2 * s.block + wide_len::<T>(s.block),
-            SoftmaxEntry::Vjp => wide_len::<T>(s.block) + log * s.block,
+            SoftmaxEntry::Vjp => {
+                wide_len::<T>(s.block)
+                    + log * (tiled_stage_pad::<T>() + s.block.min(log_vjp_exp_elems::<T>()))
+            }
         }
     } else {
-        let stage = tiled_stage_len::<T>(shape, s);
         match entry {
-            SoftmaxEntry::Forward => s.block + 2 * wide_len::<T>(s.block) + stage,
-            SoftmaxEntry::Vjp => 2 * wide_len::<T>(s.block) + log * stage,
+            SoftmaxEntry::Forward => {
+                let stage = tiled_stage_len::<T>(shape, s);
+                s.block + 2 * wide_len::<T>(s.block) + stage
+            }
+            SoftmaxEntry::Vjp => {
+                let stage = tiled_vjp_stage_len::<T>(shape, s);
+                2 * wide_len::<T>(s.block) + log * (tiled_stage_pad::<T>() + stage)
+            }
         }
     }
 }
@@ -76,20 +161,34 @@ fn split_scratch_parts<T: Real>(
     let chunks = shape.axis_len.div_ceil(c);
     let rows = shape.inner.saturating_mul(shape.outer);
     let partials = chunks.saturating_mul(rows);
-    let stage = if shape.inner == 1 {
-        c
-    } else {
-        tiled_stage_len::<T>(shape, s)
-    };
     match entry {
-        SoftmaxEntry::Forward => (
-            wide_len::<T>(partials).saturating_add(wide_len::<T>(rows)),
-            stage,
-        ),
+        SoftmaxEntry::Forward => {
+            let stage = if shape.inner == 1 {
+                c
+            } else {
+                tiled_stage_len::<T>(shape, s)
+            };
+            (
+                wide_len::<T>(partials).saturating_add(wide_len::<T>(rows)),
+                stage,
+            )
+        }
         SoftmaxEntry::Vjp => {
             if spec.log {
+                let stage = if shape.inner == 1 {
+                    log_vjp_task_stride_elems::<T>()
+                } else {
+                    tiled_vjp_stage_len::<T>(shape, s)
+                };
+                let pad = if shape.inner == 1 {
+                    0
+                } else {
+                    tiled_stage_pad::<T>()
+                };
                 (
-                    wide_len::<T>(partials).saturating_add(wide_len::<T>(rows)),
+                    wide_len::<T>(partials)
+                        .saturating_add(wide_len::<T>(rows))
+                        .saturating_add(pad),
                     stage,
                 )
             } else {
@@ -103,12 +202,13 @@ fn split_scratch_parts<T: Real>(
 /// given `budget`.
 ///
 /// Short contiguous rows (`inner == 1`, `axis_len <= chunk_elems`) stage one group of whole rows
-/// per task for the forward and `log` VJP, and need none for the plain VJP. Long rows
-/// (`axis_len > chunk_elems`, contiguous or tiled) need per-task staging plus, when `budget`
-/// exceeds the whole-unit count and `axis_len > split_min_elems`, the widened chunk partials and
-/// per-row scalars for cross-thread chunk splitting. Short tiled rows need two block-width rows
-/// of `T` (the running max and the temporary row) plus one `f64` running-sum row per task for the
-/// forward, and one `f64` sum per column (plus one row with `log`) for the VJP. A zero-element
+/// per task for the forward, an L1-bounded `exp` staging buffer (page-spaced across threads) for
+/// the `log` VJP, and none for the plain VJP. Long rows (`axis_len > chunk_elems`, contiguous or
+/// tiled) need per-task staging plus, when `budget` exceeds the whole-unit count and
+/// `axis_len > split_min_elems`, the widened chunk partials and per-row scalars for cross-thread
+/// chunk splitting. Short tiled rows need two block-width rows of `T` (the running max and the
+/// temporary row) plus one `f64` running-sum row per task for the forward, and one `f64` sum per
+/// column (plus an L1-bounded padded `exp` staging slice with `log`) for the VJP. A zero-element
 /// shape needs none.
 ///
 /// # Examples
@@ -1382,6 +1482,113 @@ fn tiled_forward<'m, T: Real>(
 
 // ---------------------------------------------------------------------------- VJP
 
+/// Run the split-row VJP path when `exec`, shape, and `scratch` qualify; returns `true` when
+/// handled so the caller skips whole-unit dispatch.
+#[allow(clippy::too_many_arguments)]
+fn try_split_vjp<T: RowFloat>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    sched: &Schedule,
+    len: usize,
+    y: &[T],
+    mask: Option<MaskRef<'_>>,
+    dy: &[T],
+    dx: &mut [MaybeUninit<T>],
+    scratch: &mut [MaybeUninit<T>],
+    dispatch: bool,
+    mut exec: Exec<'_>,
+) -> bool {
+    let c = chunk_elems::<T>();
+    let n = shape.axis_len;
+    if exec.is_serial() || n <= c || n <= split_min_elems::<T>() {
+        return false;
+    }
+    // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
+    // log VJP is dominated by its `exp` pass (`Transcendental`).
+    let est = if spec.log {
+        KernelClass::Transcendental.estimate(len)
+    } else {
+        KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
+    };
+    let width = split_width(&exec, est, 2);
+    if sched.units >= width {
+        return false;
+    }
+    let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, sched);
+    let min_need = if stage == 0 {
+        fixed
+    } else {
+        fixed.saturating_add(2usize.saturating_mul(stage))
+    };
+    if scratch.len() < min_need {
+        return false;
+    }
+    let task_cap = (scratch.len() - fixed)
+        .checked_div(stage)
+        .unwrap_or(usize::MAX);
+    let chunks = n.div_ceil(c);
+    let total_units = sched.units * chunks;
+    let eff_width = width.min(task_cap).min(total_units);
+    if eff_width <= sched.units {
+        return false;
+    }
+    if shape.inner == 1 {
+        split_contiguous_vjp(
+            spec,
+            shape,
+            y,
+            mask,
+            dy,
+            dx,
+            scratch,
+            eff_width,
+            dispatch,
+            exec.reborrow(),
+        );
+    } else {
+        split_tiled_vjp(
+            spec,
+            shape,
+            sched,
+            y,
+            mask,
+            dy,
+            dx,
+            scratch,
+            eff_width,
+            dispatch,
+            exec.reborrow(),
+        );
+    }
+    true
+}
+
+/// Dispatch one whole tiled VJP unit (short or long).
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn run_tiled_vjp_unit<T: Real>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    sched: &Schedule,
+    u: usize,
+    y: &[T],
+    dy: &[T],
+    mask: Option<MaskRef<'_>>,
+    dx_ptr: SendPtr<MaybeUninit<T>>,
+    tmp: &mut [MaybeUninit<T>],
+) {
+    let unit = TiledUnit::new(shape, sched, u);
+    let ob = match &mask {
+        None => 0,
+        Some(m) => m.outer.at(unit.slab),
+    };
+    if shape.axis_len > chunk_elems::<T>() {
+        tiled_long_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
+    } else {
+        tiled_short_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
+    }
+}
+
 /// VJP of [`softmax_row_forward`] from its output `y`: `dx = y * (dy - sum(y * dy))`, or with
 /// `spec.log`, `dx = dy - exp(y) * sum(dy)`.
 ///
@@ -1412,7 +1619,6 @@ pub fn softmax_row_vjp<T: RowFloat>(
     if len == 0 {
         return Ok(());
     }
-    let c = chunk_elems::<T>();
     let n = shape.axis_len;
     let sched = Schedule::of::<T>(shape, exec.budget().get());
     let class = if spec.log {
@@ -1420,103 +1626,127 @@ pub fn softmax_row_vjp<T: RowFloat>(
     } else {
         KernelClass::Reduce
     };
-    if !exec.is_serial() && n > c && n > split_min_elems::<T>() {
-        // Plain VJP runs a reduction pass (`Reduce`) plus an elementwise apply pass (`Map`);
-        // log VJP is dominated by its `exp` pass (`Transcendental`).
-        let est = if spec.log {
-            KernelClass::Transcendental.estimate(len)
-        } else {
-            KernelClass::Reduce.estimate(len) + KernelClass::Map.estimate(len)
-        };
-        let width = split_width(&exec, est, 2);
-        if sched.units < width {
-            let (fixed, stage) = split_scratch_parts::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
-            let min_need = if stage == 0 {
-                fixed
-            } else {
-                fixed.saturating_add(2usize.saturating_mul(stage))
-            };
-            if scratch.len() >= min_need {
-                let task_cap = (scratch.len() - fixed)
-                    .checked_div(stage)
-                    .unwrap_or(usize::MAX);
-                let chunks = n.div_ceil(c);
-                let total_units = sched.units * chunks;
-                let eff_width = width.min(task_cap).min(total_units);
-                if eff_width > sched.units {
-                    if shape.inner == 1 {
-                        split_contiguous_vjp(
-                            spec,
-                            shape,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            exec.reborrow(),
-                        );
-                    } else {
-                        split_tiled_vjp(
-                            spec,
-                            shape,
-                            &sched,
-                            y,
-                            mask,
-                            dy,
-                            dx,
-                            scratch,
-                            eff_width,
-                            exec.reborrow(),
-                        );
-                    }
-                    return Ok(());
-                }
-            }
-        }
+    if try_split_vjp(
+        spec,
+        shape,
+        &sched,
+        len,
+        y,
+        mask,
+        dy,
+        dx,
+        scratch,
+        true,
+        exec.reborrow(),
+    ) {
+        return Ok(());
     }
     let per = per_task::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
     let dx_ptr = SendPtr(dx.as_mut_ptr());
     let s_ptr = SendPtr(scratch.as_mut_ptr());
-    run_units(
-        sched.units,
-        len,
-        class,
-        per,
-        scratch.len(),
-        exec,
-        true,
-        #[inline(always)]
-        |task, u0, u1| {
-            // SAFETY: as in the forward.
-            let tmp = unsafe { slots(s_ptr, task * per, per) };
-            for u in u0..u1 {
-                if shape.inner == 1 {
+    // Dispatch each `(layout, log)` mode in its own small `RowTask` so every AVX2/AVX-512 body
+    // stays compact in L1I cache and avoids register spilling across unrelated paths.
+    let res = match (shape.inner == 1, spec.log) {
+        (true, false) => run_units(
+            sched.units,
+            len,
+            class,
+            per,
+            scratch.len(),
+            exec,
+            true,
+            #[inline(always)]
+            |_, u0, u1| {
+                for u in u0..u1 {
                     let r0 = u * sched.blocks;
                     let r1 = (r0 + sched.blocks).min(shape.outer);
                     let (a, b) = (r0 * n, r1 * n);
                     // SAFETY: as in the forward.
                     let dxg = unsafe { slots(dx_ptr, a, b - a) };
                     let (yg, dyg) = (&y[a..b], &dy[a..b]);
-                    contiguous_vjp(spec, n, r0, yg, dyg, dxg, tmp, |o| row_seg(&mask, o, n));
-                } else {
-                    let unit = TiledUnit::new(shape, &sched, u);
-                    let ob = match &mask {
-                        None => 0,
-                        Some(m) => m.outer.at(unit.slab),
-                    };
-                    if n > c {
-                        tiled_long_vjp(spec, &unit, y, dy, mask, ob, dx_ptr, tmp);
-                    } else {
-                        tiled_vjp(spec, &unit, y, dy, dx_ptr, tmp, |j| {
-                            col_seg(&mask, unit.col, unit.width, j, ob)
-                        });
-                    }
+                    contiguous_vjp_plain(n, r0, yg, dyg, dxg, |o| row_seg(&mask, o, n));
                 }
-            }
-        },
-    )
-    .map_err(|(need, got)| SoftmaxError::ScratchTooSmall { need, got })
+            },
+        ),
+        (true, true) => run_units(
+            sched.units,
+            len,
+            class,
+            per,
+            scratch.len(),
+            exec,
+            true,
+            #[inline(always)]
+            |task, u0, u1| {
+                // SAFETY: as in the forward.
+                let tmp = unsafe { slots(s_ptr, task * per, per) };
+                for u in u0..u1 {
+                    let r0 = u * sched.blocks;
+                    let r1 = (r0 + sched.blocks).min(shape.outer);
+                    let (a, b) = (r0 * n, r1 * n);
+                    // SAFETY: as in the forward.
+                    let dxg = unsafe { slots(dx_ptr, a, b - a) };
+                    let (yg, dyg) = (&y[a..b], &dy[a..b]);
+                    contiguous_vjp_log(n, r0, yg, dyg, dxg, tmp, |o| row_seg(&mask, o, n));
+                }
+            },
+        ),
+        (false, false) => run_units(
+            sched.units,
+            len,
+            class,
+            per,
+            scratch.len(),
+            exec,
+            true,
+            #[inline(always)]
+            |task, u0, u1| {
+                // SAFETY: as in the forward.
+                let tmp = unsafe { slots(s_ptr, task * per, per) };
+                for u in u0..u1 {
+                    run_tiled_vjp_unit(
+                        SoftmaxRow { log: false },
+                        shape,
+                        &sched,
+                        u,
+                        y,
+                        dy,
+                        mask,
+                        dx_ptr,
+                        tmp,
+                    );
+                }
+            },
+        ),
+        (false, true) => run_units(
+            sched.units,
+            len,
+            class,
+            per,
+            scratch.len(),
+            exec,
+            true,
+            #[inline(always)]
+            |task, u0, u1| {
+                // SAFETY: as in the forward.
+                let tmp = unsafe { slots(s_ptr, task * per, per) };
+                for u in u0..u1 {
+                    run_tiled_vjp_unit(
+                        SoftmaxRow { log: true },
+                        shape,
+                        &sched,
+                        u,
+                        y,
+                        dy,
+                        mask,
+                        dx_ptr,
+                        tmp,
+                    );
+                }
+            },
+        ),
+    };
+    res.map_err(|(need, got)| SoftmaxError::ScratchTooSmall { need, got })
 }
 
 /// `dx = keep ? y * (dy - dot) : 0` over one contiguous run.
@@ -1551,6 +1781,7 @@ fn split_contiguous_vjp<T: Real>(
     dx: &mut [MaybeUninit<T>],
     scratch: &mut [MaybeUninit<T>],
     width: usize,
+    dispatch: bool,
     mut exec: Exec<'_>,
 ) {
     let c = chunk_elems::<T>();
@@ -1569,7 +1800,7 @@ fn split_contiguous_vjp<T: Real>(
         total_chunks,
         width,
         exec.reborrow(),
-        true,
+        dispatch,
         #[inline(always)]
         |_, u0, u1| {
             for u in u0..u1 {
@@ -1612,6 +1843,8 @@ fn split_contiguous_vjp<T: Real>(
     let p_init = unsafe { init(partials) };
 
     if spec.log {
+        let exp_cap = log_vjp_exp_elems::<T>();
+        let task_stride = log_vjp_task_stride_elems::<T>();
         let r_slots = wide_len::<T>(outer);
         let (r_raw, staging) = rest.split_at_mut(r_slots);
         let r_wide = wide_slots::<T>(r_raw, outer);
@@ -1629,11 +1862,11 @@ fn split_contiguous_vjp<T: Real>(
             total_chunks,
             width,
             exec,
-            true,
+            dispatch,
             #[inline(always)]
             |task, u0, u1| {
-                // SAFETY: `task < width <= staging.len() / c`, disjoint per task.
-                let tmp = unsafe { slots(st_ptr, task * c, c) };
+                // SAFETY: `task < width <= staging.len() / task_stride`, disjoint per task.
+                let tmp = unsafe { slots(st_ptr, task * task_stride, exp_cap) };
                 for u in u0..u1 {
                     let (o, ch) = (u / chunks, u % chunks);
                     let lo = ch * c;
@@ -1642,10 +1875,22 @@ fn split_contiguous_vjp<T: Real>(
                     let gr = &dy[o * n + lo..o * n + lo + w];
                     // SAFETY: `(o, ch)` spans lie inside `dx` and are disjoint across `u`.
                     let dr = unsafe { slots(dx_ptr, o * n + lo, w) };
-                    let e = exp_slots(yr, &mut tmp[..w]);
                     let sm = row_sums[o];
                     with_keep!(row_seg(&mask, o, n), |keep| {
-                        log_vjp_apply(e, gr, dr, sm, keep.sub(lo, w));
+                        let kc = keep.sub(lo, w);
+                        let mut off = 0;
+                        while off < w {
+                            let m = exp_cap.min(w - off);
+                            let e = exp_slots(&yr[off..off + m], &mut tmp[..m]);
+                            log_vjp_apply(
+                                e,
+                                &gr[off..off + m],
+                                &mut dr[off..off + m],
+                                sm,
+                                kc.sub(off, m),
+                            );
+                            off += m;
+                        }
                     });
                 }
             },
@@ -1665,7 +1910,7 @@ fn split_contiguous_vjp<T: Real>(
             total_chunks,
             width,
             exec,
-            true,
+            dispatch,
             #[inline(always)]
             |_, u0, u1| {
                 for u in u0..u1 {
@@ -1699,6 +1944,7 @@ fn split_tiled_vjp<T: Real>(
     dx: &mut [MaybeUninit<T>],
     scratch: &mut [MaybeUninit<T>],
     width: usize,
+    dispatch: bool,
     mut exec: Exec<'_>,
 ) {
     let c = chunk_elems::<T>();
@@ -1707,7 +1953,7 @@ fn split_tiled_vjp<T: Real>(
     let outer = shape.outer;
     let chunks = n.div_ceil(c);
     let rows = outer * inner;
-    let stage = tiled_stage_len::<T>(shape, sched);
+    let stage = tiled_vjp_stage_len::<T>(shape, sched);
     let total_units = sched.units * chunks;
     let p_slots = wide_len::<T>(chunks * rows);
     let (p_raw, rest) = scratch.split_at_mut(p_slots);
@@ -1720,7 +1966,7 @@ fn split_tiled_vjp<T: Real>(
         total_units,
         width,
         exec.reborrow(),
-        true,
+        dispatch,
         #[inline(always)]
         |_, u0, u1| {
             for idx in u0..u1 {
@@ -1742,7 +1988,8 @@ fn split_tiled_vjp<T: Real>(
 
     if spec.log {
         let r_slots = wide_len::<T>(rows);
-        let (r_raw, staging) = rest.split_at_mut(r_slots);
+        let (r_raw, rest) = rest.split_at_mut(r_slots);
+        let (_, staging) = rest.split_at_mut(tiled_stage_pad::<T>());
         let row_sums = fill(wide_slots::<T>(r_raw, rows), <T::Wide>::ZERO);
         for slab in 0..outer {
             let sm = &mut row_sums[slab * inner..(slab + 1) * inner];
@@ -1758,7 +2005,7 @@ fn split_tiled_vjp<T: Real>(
             total_units,
             width,
             exec,
-            true,
+            dispatch,
             #[inline(always)]
             |task, u0, u1| {
                 // SAFETY: `task < width <= staging.len() / stage`, disjoint per task.
@@ -1791,7 +2038,7 @@ fn split_tiled_vjp<T: Real>(
             total_units,
             width,
             exec,
-            true,
+            dispatch,
             #[inline(always)]
             |_, u0, u1| {
                 for idx in u0..u1 {
@@ -2108,65 +2355,159 @@ fn tiled_chunk_vjp_apply_log<T: Real>(
         }
         return;
     }
-    let stage = &mut stage[..w];
-    for j in j0..j1 {
-        let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-        // SAFETY: distinct `(unit, j)` address disjoint spans inside `dx`.
-        let dr = unsafe { slots(dx_ptr, u.at(j), w) };
-        let e = exp_slots(yr, stage);
-        match mask {
-            None => {
-                for (((slot, &g), &e), &a) in dr.iter_mut().zip(gr).zip(e.iter()).zip(acc.iter()) {
-                    slot.write(T::narrow(g.widen() - e.widen() * a));
+    let exp_cap = log_vjp_exp_elems::<T>().min(stage.len());
+    match mask {
+        None => {
+            if w == u.inner {
+                let elems = (j1 - j0) * w;
+                let y_span = &y[u.at(j0)..u.at(j0) + elems];
+                let g_span = &dy[u.at(j0)..u.at(j0) + elems];
+                // SAFETY: `w == u.inner`, contiguous inside slab, disjoint per `(unit, chunk)`.
+                let d_span = unsafe { slots(dx_ptr, u.at(j0), elems) };
+                for ((dr, yr), gr) in d_span
+                    .chunks_exact_mut(w)
+                    .zip(y_span.chunks_exact(w))
+                    .zip(g_span.chunks_exact(w))
+                {
+                    let mut lo = 0;
+                    while lo < w {
+                        let m = exp_cap.min(w - lo);
+                        let e = exp_slots(&yr[lo..lo + m], &mut stage[..m]);
+                        for (((slot, &g), &ev), &a) in dr[lo..lo + m]
+                            .iter_mut()
+                            .zip(&gr[lo..lo + m])
+                            .zip(e.iter())
+                            .zip(&acc[lo..lo + m])
+                        {
+                            slot.write(T::narrow(g.widen() - ev.widen() * a));
+                        }
+                        lo += m;
+                    }
+                }
+            } else {
+                for j in j0..j1 {
+                    let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+                    // SAFETY: distinct `(unit, j)` address disjoint spans inside `dx`.
+                    let dr = unsafe { slots(dx_ptr, u.at(j), w) };
+                    let mut lo = 0;
+                    while lo < w {
+                        let m = exp_cap.min(w - lo);
+                        let e = exp_slots(&yr[lo..lo + m], &mut stage[..m]);
+                        for (((slot, &g), &ev), &a) in dr[lo..lo + m]
+                            .iter_mut()
+                            .zip(&gr[lo..lo + m])
+                            .zip(e.iter())
+                            .zip(&acc[lo..lo + m])
+                        {
+                            slot.write(T::narrow(g.widen() - ev.widen() * a));
+                        }
+                        lo += m;
+                    }
                 }
             }
-            Some(m) if matches!(m.inner, Map::Linear(1)) => {
+        }
+        Some(m) if matches!(m.inner, Map::Linear(1)) => {
+            for j in j0..j1 {
+                let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+                // SAFETY: distinct `(unit, j)` address disjoint spans inside `dx`.
+                let dr = unsafe { slots(dx_ptr, u.at(j), w) };
                 let off = ob + j * m.axis_stride + u.col;
                 let mb = &m.data[off..off + w];
-                for ((((slot, &g), &e), &a), &kb) in
-                    dr.iter_mut().zip(gr).zip(e.iter()).zip(acc.iter()).zip(mb)
-                {
-                    slot.write(if kb != 0 {
-                        T::narrow(g.widen() - e.widen() * a)
-                    } else {
-                        T::ZERO
-                    });
+                let mut lo = 0;
+                while lo < w {
+                    let chunk = exp_cap.min(w - lo);
+                    let e = exp_slots(&yr[lo..lo + chunk], &mut stage[..chunk]);
+                    for ((((slot, &g), &ev), &a), &kb) in dr[lo..lo + chunk]
+                        .iter_mut()
+                        .zip(&gr[lo..lo + chunk])
+                        .zip(e.iter())
+                        .zip(&acc[lo..lo + chunk])
+                        .zip(&mb[lo..lo + chunk])
+                    {
+                        slot.write(if kb != 0 {
+                            T::narrow(g.widen() - ev.widen() * a)
+                        } else {
+                            T::ZERO
+                        });
+                    }
+                    lo += chunk;
                 }
             }
-            Some(m) => {
+        }
+        Some(m) => {
+            for j in j0..j1 {
+                let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
+                // SAFETY: distinct `(unit, j)` address disjoint spans inside `dx`.
+                let dr = unsafe { slots(dx_ptr, u.at(j), w) };
                 with_keep!(m.col_seg(u.col, w, j, ob), |keep| {
-                    if let Some(bytes) = keep.bytes() {
-                        for ((((slot, &g), &e), &a), &kb) in dr
-                            .iter_mut()
-                            .zip(gr)
-                            .zip(e.iter())
-                            .zip(acc.iter())
-                            .zip(bytes)
-                        {
-                            slot.write(if kb != 0 {
-                                T::narrow(g.widen() - e.widen() * a)
-                            } else {
-                                T::ZERO
-                            });
+                    let mut lo = 0;
+                    while lo < w {
+                        let chunk = exp_cap.min(w - lo);
+                        let e = exp_slots(&yr[lo..lo + chunk], &mut stage[..chunk]);
+                        let kc = keep.sub(lo, chunk);
+                        if let Some(bytes) = kc.bytes() {
+                            for ((((slot, &g), &ev), &a), &kb) in dr[lo..lo + chunk]
+                                .iter_mut()
+                                .zip(&gr[lo..lo + chunk])
+                                .zip(e.iter())
+                                .zip(&acc[lo..lo + chunk])
+                                .zip(bytes)
+                            {
+                                slot.write(if kb != 0 {
+                                    T::narrow(g.widen() - ev.widen() * a)
+                                } else {
+                                    T::ZERO
+                                });
+                            }
+                        } else {
+                            for (k, (((slot, &g), &ev), &a)) in dr[lo..lo + chunk]
+                                .iter_mut()
+                                .zip(&gr[lo..lo + chunk])
+                                .zip(e.iter())
+                                .zip(&acc[lo..lo + chunk])
+                                .enumerate()
+                            {
+                                slot.write(if kc.keep(k) {
+                                    T::narrow(g.widen() - ev.widen() * a)
+                                } else {
+                                    T::ZERO
+                                });
+                            }
                         }
-                    } else {
-                        for (k, (((slot, &g), &e), &a)) in dr
-                            .iter_mut()
-                            .zip(gr)
-                            .zip(e.iter())
-                            .zip(acc.iter())
-                            .enumerate()
-                        {
-                            slot.write(if keep.keep(k) {
-                                T::narrow(g.widen() - e.widen() * a)
-                            } else {
-                                T::ZERO
-                            });
-                        }
+                        lo += chunk;
                     }
                 });
             }
         }
+    }
+}
+
+/// Whole-unit short tiled VJP (`axis_len <= chunk_elems`): shares the hoisted-mask reduction and
+/// apply helpers with [`tiled_long_vjp`], padding the `exp` staging buffer away from `acc` to
+/// prevent 4 KiB aliasing on page-multiple column blocks.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn tiled_short_vjp<T: Real>(
+    spec: SoftmaxRow,
+    u: &TiledUnit,
+    y: &[T],
+    dy: &[T],
+    mask: Option<MaskRef<'_>>,
+    ob: usize,
+    dx_ptr: SendPtr<MaybeUninit<T>>,
+    region: &mut [MaybeUninit<T>],
+) {
+    let w = u.width;
+    let wlen = wide_len::<T>(u.block);
+    let (acc_raw, rest) = region.split_at_mut(wlen);
+    let acc_slots = &mut wide_slots::<T>(acc_raw, u.block)[..w];
+    let acc = tiled_chunk_vjp_reduce(spec.log, u, 0, u.axis_len, y, dy, mask, ob, acc_slots);
+    if spec.log {
+        let (_, stage) = rest.split_at_mut(tiled_stage_pad::<T>());
+        tiled_chunk_vjp_apply_log(u, 0, u.axis_len, y, dy, mask, ob, acc, dx_ptr, stage);
+    } else {
+        let acc = T::narrow_in_place(acc);
+        tiled_chunk_vjp_apply_plain(u, 0, u.axis_len, y, dy, mask, ob, acc, dx_ptr);
     }
 }
 
@@ -2188,7 +2529,7 @@ fn tiled_long_vjp<T: Real>(
     let w = u.width;
     let wlen = wide_len::<T>(u.block);
     let (acc_raw, rest) = region.split_at_mut(wlen);
-    let (chunk_raw, stage) = rest.split_at_mut(wlen);
+    let (chunk_raw, rest) = rest.split_at_mut(wlen);
     let acc = &mut wide_zeros::<T>(acc_raw, u.block)[..w];
     let chunk_acc = &mut wide_slots::<T>(chunk_raw, u.block)[..w];
     let mut j0 = 0;
@@ -2201,6 +2542,7 @@ fn tiled_long_vjp<T: Real>(
         j0 = j1;
     }
     if spec.log {
+        let (_, stage) = rest.split_at_mut(tiled_stage_pad::<T>());
         tiled_chunk_vjp_apply_log(u, 0, u.axis_len, y, dy, mask, ob, acc, dx_ptr, stage);
     } else {
         let acc = T::narrow_in_place(acc);
@@ -2210,8 +2552,33 @@ fn tiled_long_vjp<T: Real>(
 
 #[allow(clippy::too_many_arguments)]
 #[inline(always)]
-fn contiguous_vjp<'m, T: Real>(
-    spec: SoftmaxRow,
+fn contiguous_vjp_plain<'m, T: Real>(
+    n: usize,
+    r0: usize,
+    y: &[T],
+    dy: &[T],
+    dx: &mut [MaybeUninit<T>],
+    seg: impl Fn(usize) -> Seg<'m>,
+) {
+    let c = chunk_elems::<T>();
+    let rows = y.chunks(n).zip(dy.chunks(n)).zip(dx.chunks_mut(n));
+    for (k, ((yr, gr), dr)) in rows.enumerate() {
+        with_keep!(seg(r0 + k), |keep| {
+            let dot = T::narrow(zip_row_sum(yr, gr, c, keep, |ok, y, g| {
+                if ok {
+                    y.widen() * g.widen()
+                } else {
+                    <T::Wide>::ZERO
+                }
+            }));
+            plain_vjp_apply(yr, gr, dr, dot, keep);
+        });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn contiguous_vjp_log<'m, T: Real>(
     n: usize,
     r0: usize,
     y: &[T],
@@ -2221,30 +2588,8 @@ fn contiguous_vjp<'m, T: Real>(
     seg: impl Fn(usize) -> Seg<'m>,
 ) {
     let c = chunk_elems::<T>();
+    let exp_cap = log_vjp_exp_elems::<T>();
     let rows = y.chunks(n).zip(dy.chunks(n)).zip(dx.chunks_mut(n));
-    if !spec.log {
-        for (k, ((yr, gr), dr)) in rows.enumerate() {
-            with_keep!(seg(r0 + k), |keep| {
-                let dot = T::narrow(zip_row_sum(yr, gr, c, keep, |ok, y, g| {
-                    if ok {
-                        y.widen() * g.widen()
-                    } else {
-                        <T::Wide>::ZERO
-                    }
-                }));
-                if let Some(bytes) = keep.bytes() {
-                    for (((slot, &y), &g), &kb) in dr.iter_mut().zip(yr).zip(gr).zip(bytes) {
-                        slot.write(if kb != 0 { y * (g - dot) } else { T::ZERO });
-                    }
-                } else {
-                    for (j, ((slot, &y), &g)) in dr.iter_mut().zip(yr).zip(gr).enumerate() {
-                        slot.write(if keep.keep(j) { y * (g - dot) } else { T::ZERO });
-                    }
-                }
-            });
-        }
-        return;
-    }
     if n > c {
         for (k, ((yr, gr), dr)) in rows.enumerate() {
             with_keep!(seg(r0 + k), |keep| {
@@ -2257,7 +2602,7 @@ fn contiguous_vjp<'m, T: Real>(
                 });
                 let mut lo = 0;
                 while lo < n {
-                    let w = c.min(n - lo);
+                    let w = exp_cap.min(n - lo);
                     let e = exp_slots(&yr[lo..lo + w], &mut tmp[..w]);
                     log_vjp_apply(e, &gr[lo..lo + w], &mut dr[lo..lo + w], sm, keep.sub(lo, w));
                     lo += w;
@@ -2266,28 +2611,64 @@ fn contiguous_vjp<'m, T: Real>(
         }
         return;
     }
-    let e = exp_slots(y, &mut tmp[..y.len()]);
-    for (k, ((er, gr), dr)) in e
-        .chunks(n)
-        .zip(dy.chunks(n))
-        .zip(dx.chunks_mut(n))
-        .enumerate()
+    if n >= exp_cap {
+        for (k, ((yr, gr), dr)) in rows.enumerate() {
+            with_keep!(seg(r0 + k), |keep| {
+                let sm = zip_sum(
+                    gr,
+                    gr,
+                    keep,
+                    |ok, g, _| {
+                        if ok {
+                            g.widen()
+                        } else {
+                            <T::Wide>::ZERO
+                        }
+                    },
+                );
+                let mut lo = 0;
+                while lo < n {
+                    let w = exp_cap.min(n - lo);
+                    let e = exp_slots(&yr[lo..lo + w], &mut tmp[..w]);
+                    log_vjp_apply(e, &gr[lo..lo + w], &mut dr[lo..lo + w], sm, keep.sub(lo, w));
+                    lo += w;
+                }
+            });
+        }
+        return;
+    }
+    let batch_rows = (log_vjp_batch_elems::<T>() / n).max(1);
+    let batch_elems = batch_rows * n;
+    let mut base_row = r0;
+    for ((yb, dyb), dxb) in y
+        .chunks(batch_elems)
+        .zip(dy.chunks(batch_elems))
+        .zip(dx.chunks_mut(batch_elems))
     {
-        with_keep!(seg(r0 + k), |keep| {
-            let sm = zip_sum(
-                gr,
-                gr,
-                keep,
-                |ok, g, _| {
-                    if ok {
-                        g.widen()
-                    } else {
-                        <T::Wide>::ZERO
-                    }
-                },
-            );
-            log_vjp_apply(er, gr, dr, sm, keep);
-        });
+        let e = exp_slots(yb, &mut tmp[..yb.len()]);
+        for (k, ((er, gr), dr)) in e
+            .chunks(n)
+            .zip(dyb.chunks(n))
+            .zip(dxb.chunks_mut(n))
+            .enumerate()
+        {
+            with_keep!(seg(base_row + k), |keep| {
+                let sm = zip_sum(
+                    gr,
+                    gr,
+                    keep,
+                    |ok, g, _| {
+                        if ok {
+                            g.widen()
+                        } else {
+                            <T::Wide>::ZERO
+                        }
+                    },
+                );
+                log_vjp_apply(er, gr, dr, sm, keep);
+            });
+        }
+        base_row += yb.len() / n;
     }
 }
 
@@ -2319,112 +2700,6 @@ fn log_vjp_apply<'m, T: Real>(
     }
 }
 
-#[inline(always)]
-fn tiled_vjp<'m, T: Real>(
-    spec: SoftmaxRow,
-    u: &TiledUnit,
-    y: &[T],
-    dy: &[T],
-    dx_ptr: SendPtr<MaybeUninit<T>>,
-    region: &mut [MaybeUninit<T>],
-    seg: impl Fn(usize) -> Seg<'m>,
-) {
-    let w = u.width;
-    let (acc, rest) = region.split_at_mut(wide_len::<T>(u.block));
-    // The last block of a slab may be narrower than `u.block`; the region is sized for `u.block`.
-    let acc = &mut wide_zeros::<T>(acc, u.block)[..w];
-    for j in 0..u.axis_len {
-        let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-        with_keep!(seg(j), |keep| {
-            if spec.log {
-                if let Some(bytes) = keep.bytes() {
-                    for ((a, &g), &kb) in acc.iter_mut().zip(gr).zip(bytes) {
-                        *a += if kb != 0 { g.widen() } else { <T::Wide>::ZERO };
-                    }
-                } else {
-                    for (k, (a, &g)) in acc.iter_mut().zip(gr).enumerate() {
-                        *a += if keep.keep(k) {
-                            g.widen()
-                        } else {
-                            <T::Wide>::ZERO
-                        };
-                    }
-                }
-            } else if let Some(bytes) = keep.bytes() {
-                for (((a, &y), &g), &kb) in acc.iter_mut().zip(yr).zip(gr).zip(bytes) {
-                    *a += if kb != 0 {
-                        y.widen() * g.widen()
-                    } else {
-                        <T::Wide>::ZERO
-                    };
-                }
-            } else {
-                for (k, ((a, &y), &g)) in acc.iter_mut().zip(yr).zip(gr).enumerate() {
-                    *a += if keep.keep(k) {
-                        y.widen() * g.widen()
-                    } else {
-                        <T::Wide>::ZERO
-                    };
-                }
-            }
-        });
-    }
-    if spec.log {
-        for j in 0..u.axis_len {
-            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-            // SAFETY: as in the tiled forward.
-            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
-            let e = exp_slots(yr, &mut rest[..w]);
-            with_keep!(seg(j), |keep| {
-                if let Some(bytes) = keep.bytes() {
-                    let terms = dr
-                        .iter_mut()
-                        .zip(gr)
-                        .zip(e.iter())
-                        .zip(acc.iter())
-                        .zip(bytes);
-                    for ((((slot, &g), &e), &a), &kb) in terms {
-                        slot.write(if kb != 0 {
-                            T::narrow(g.widen() - e.widen() * a)
-                        } else {
-                            T::ZERO
-                        });
-                    }
-                } else {
-                    let terms = dr.iter_mut().zip(gr).zip(e.iter()).zip(acc.iter());
-                    for (k, (((slot, &g), &e), &a)) in terms.enumerate() {
-                        slot.write(if keep.keep(k) {
-                            T::narrow(g.widen() - e.widen() * a)
-                        } else {
-                            T::ZERO
-                        });
-                    }
-                }
-            });
-        }
-    } else {
-        let acc = T::narrow_in_place(acc);
-        for j in 0..u.axis_len {
-            let (yr, gr) = (&y[u.at(j)..u.at(j) + w], &dy[u.at(j)..u.at(j) + w]);
-            // SAFETY: as in the tiled forward.
-            let dr = unsafe { slots(dx_ptr, u.at(j), w) };
-            with_keep!(seg(j), |keep| {
-                if let Some(bytes) = keep.bytes() {
-                    let terms = dr.iter_mut().zip(yr).zip(gr).zip(acc.iter()).zip(bytes);
-                    for ((((slot, &y), &g), &a), &kb) in terms {
-                        slot.write(if kb != 0 { y * (g - a) } else { T::ZERO });
-                    }
-                } else {
-                    let terms = dr.iter_mut().zip(yr).zip(gr).zip(acc.iter());
-                    for (k, (((slot, &y), &g), &a)) in terms.enumerate() {
-                        slot.write(if keep.keep(k) { y * (g - a) } else { T::ZERO });
-                    }
-                }
-            });
-        }
-    }
-}
-
 /// The mask run of contiguous row `o`, or [`Seg::All`] without a mask.
 #[inline(always)]
 fn row_seg<'m>(mask: &Option<MaskRef<'m>>, o: usize, n: usize) -> Seg<'m> {
@@ -2441,4 +2716,80 @@ fn col_seg<'m>(mask: &Option<MaskRef<'m>>, col: usize, w: usize, j: usize, ob: u
         None => Seg::All,
         Some(m) => m.col_seg(col, w, j, ob),
     }
+}
+
+/// Test-only undispatched mirror of [`softmax_row_vjp`] (`dispatch = false`) used to assert
+/// exact bitwise identity between runtime SIMD dispatch on and off.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn softmax_row_vjp_undispatched<T: RowFloat>(
+    spec: SoftmaxRow,
+    shape: AxisShape,
+    y: &[T],
+    mask: Option<MaskRef<'_>>,
+    dy: &[T],
+    dx: &mut [MaybeUninit<T>],
+    scratch: &mut [MaybeUninit<T>],
+    mut exec: Exec<'_>,
+) -> Result<(), SoftmaxError> {
+    let len = check::<T>(shape, &[y.len(), dy.len()], dx.len(), mask.as_ref())?;
+    if len == 0 {
+        return Ok(());
+    }
+    let n = shape.axis_len;
+    let sched = Schedule::of::<T>(shape, exec.budget().get());
+    let class = if spec.log {
+        KernelClass::Transcendental
+    } else {
+        KernelClass::Reduce
+    };
+    if try_split_vjp(
+        spec,
+        shape,
+        &sched,
+        len,
+        y,
+        mask,
+        dy,
+        dx,
+        scratch,
+        false,
+        exec.reborrow(),
+    ) {
+        return Ok(());
+    }
+    let per = per_task::<T>(spec, shape, SoftmaxEntry::Vjp, &sched);
+    let dx_ptr = SendPtr(dx.as_mut_ptr());
+    let s_ptr = SendPtr(scratch.as_mut_ptr());
+    run_units(
+        sched.units,
+        len,
+        class,
+        per,
+        scratch.len(),
+        exec,
+        false,
+        |task, u0, u1| {
+            // SAFETY: as in `softmax_row_vjp`.
+            let tmp = unsafe { slots(s_ptr, task * per, per) };
+            for u in u0..u1 {
+                if shape.inner == 1 {
+                    let r0 = u * sched.blocks;
+                    let r1 = (r0 + sched.blocks).min(shape.outer);
+                    let (a, b) = (r0 * n, r1 * n);
+                    // SAFETY: as in `softmax_row_vjp`.
+                    let dxg = unsafe { slots(dx_ptr, a, b - a) };
+                    let (yg, dyg) = (&y[a..b], &dy[a..b]);
+                    if spec.log {
+                        contiguous_vjp_log(n, r0, yg, dyg, dxg, tmp, |o| row_seg(&mask, o, n));
+                    } else {
+                        contiguous_vjp_plain(n, r0, yg, dyg, dxg, |o| row_seg(&mask, o, n));
+                    }
+                } else {
+                    run_tiled_vjp_unit(spec, shape, &sched, u, y, dy, mask, dx_ptr, tmp);
+                }
+            }
+        },
+    )
+    .map_err(|(need, got)| SoftmaxError::ScratchTooSmall { need, got })
 }

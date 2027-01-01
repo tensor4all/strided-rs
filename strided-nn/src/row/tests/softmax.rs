@@ -1780,3 +1780,246 @@ fn long_row_split_threshold_boundary_f32() {
 fn long_row_split_threshold_boundary_f64() {
     long_row_split_threshold_boundary::<f64>();
 }
+
+// -------------------------------------- log VJP strip boundaries & dispatch-on/off identity
+
+/// Log-softmax VJP strip-mining (`LOG_VJP_EXP_BYTES`) and short-row batching
+/// (`LOG_VJP_BATCH_BYTES`) keep exact bitwise thread-count invariance across 1, 2, 4, and 8
+/// threads, monotonic scratch lengths, clean 1-region fallback, and special-value handling
+/// across strip boundaries (including `1024 x 1024` axis 0 and axis 1).
+fn log_vjp_strip_boundaries_and_thread_invariance<T: F>() {
+    let exp_cap = super::super::softmax::log_vjp_exp_elems::<T>();
+    let batch_cap = super::super::softmax::log_vjp_batch_elems::<T>();
+    let pool = zero_cost_pool(8);
+
+    let shapes = [
+        // Contiguous shapes straddling `exp_cap`, `batch_cap`, and 1024-wide rows.
+        shape(1, 16, 16),
+        shape(1, exp_cap - 1, 5),
+        shape(1, exp_cap, 5),
+        shape(1, exp_cap + 1, 5),
+        shape(1, batch_cap + 3, 4),
+        shape(1, 1024, 16),
+        // Tiled shapes straddling `exp_cap` and 1024-wide column blocks.
+        shape(16, 16, 2),
+        shape(exp_cap - 1, 8, 2),
+        shape(exp_cap, 8, 2),
+        shape(exp_cap + 1, 8, 2),
+        shape(1024, 16, 1),
+    ];
+
+    for s in shapes {
+        let total = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(total, (total as u64) ^ 0x6631, 6.0));
+        let dy = conv::<T>(&rand(total, (total as u64) ^ 0x6632, 1.5));
+        let dense_bits: Vec<u8> = (0..total).map(|k| u8::from(k % 7 != 3)).collect();
+        let dense_mask = MaskRef {
+            data: &dense_bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        let strided_bits: Vec<u8> = dense_bits.iter().flat_map(|&b| [b, 1 - b]).collect();
+        let strided_mask = MaskRef {
+            data: &strided_bits,
+            inner: Map::Linear(2),
+            axis_stride: 2 * s.inner,
+            outer: Map::Linear(2 * s.inner * s.axis_len),
+        };
+
+        // Scratch length monotonicity in budget.
+        let mut prev = 0;
+        for b in [1usize, 2, 4, 8] {
+            let need = softmax_row_scratch_len::<T>(LOG, s, SoftmaxEntry::Vjp, b);
+            assert!(
+                need >= prev,
+                "non-monotonic VJP scratch for {s:?}: b={b} got {need} < {prev}"
+            );
+            prev = need;
+        }
+
+        for (mname, mask) in [
+            ("none", None),
+            ("dense", Some(dense_mask)),
+            ("strided", Some(strided_mask)),
+        ] {
+            let y = fwd(LOG, s, &x, mask, Exec::serial(), 1);
+            let dx1 = vjp(LOG, s, &y, mask, &dy, Exec::serial(), 1);
+            for nt in [2usize, 4, 8] {
+                let exec = Exec::new(&pool, nt).unwrap();
+                let dxn = vjp(LOG, s, &y, mask, &dy, exec, nt);
+                assert_bits_eq(&dxn, &dx1, &format!("strip {s:?} mask={mname} nt={nt}"));
+            }
+            // Budget-1 scratch cleanly caps an 8-thread Exec with identical bits.
+            let mut dx_fb = uninit::<T>(total);
+            let mut sv1 = uninit::<T>(softmax_row_scratch_len::<T>(LOG, s, SoftmaxEntry::Vjp, 1));
+            let exec8 = Exec::new(&pool, 8).unwrap();
+            softmax_row_vjp(LOG, s, &y, mask, &dy, &mut dx_fb, &mut sv1, exec8).unwrap();
+            // SAFETY: `softmax_row_vjp` wrote every element of `dx_fb`.
+            let dx_fb = unsafe { assume(&dx_fb) };
+            assert_bits_eq(&dx_fb, &dx1, &format!("fallback {s:?} mask={mname}"));
+        }
+    }
+
+    // Special values straddling the `exp_cap` strip boundary on contiguous and tiled rows.
+    for s in [shape(1, exp_cap + 7, 2), shape(exp_cap + 7, 4, 1)] {
+        let total = s.inner * s.axis_len * s.outer;
+        let mut y = conv::<T>(&rand(total, 0x6639, 3.0));
+        let mut dy = conv::<T>(&rand(total, 0x663a, 1.0));
+        let mut bits = vec![1u8; total];
+        y[exp_cap - 1] = T::NEG_INFINITY;
+        y[exp_cap] = T::f(-0.0);
+        y[exp_cap + 1] = T::NAN;
+        dy[exp_cap + 1] = T::f(f64::INFINITY);
+        bits[exp_cap + 1] = 0;
+        let m = MaskRef {
+            data: &bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        let dx1 = vjp(LOG, s, &y, Some(m), &dy, Exec::serial(), 1);
+        let dx4 = vjp(LOG, s, &y, Some(m), &dy, Exec::new(&pool, 4).unwrap(), 4);
+        assert_bits_eq(&dx4, &dx1, &format!("special boundary {s:?}"));
+        assert_eq!(dx1[exp_cap + 1].bits(), T::ZERO.bits());
+    }
+}
+
+#[test]
+fn log_vjp_strip_boundaries_and_thread_invariance_f32() {
+    log_vjp_strip_boundaries_and_thread_invariance::<f32>();
+}
+
+#[test]
+fn log_vjp_strip_boundaries_and_thread_invariance_f64() {
+    log_vjp_strip_boundaries_and_thread_invariance::<f64>();
+}
+
+/// Runtime SIMD dispatch (`dispatch = true`) and undispatched scalar execution
+/// (`dispatch = false`) produce bit-identical `softmax_row_vjp` outputs across contiguous and
+/// tiled, short and long/split, plain and log, unmasked and masked inputs at 1 and 4 threads.
+fn vjp_dispatch_on_matches_dispatch_off_bits<T: F>() {
+    let exp_cap = super::super::softmax::log_vjp_exp_elems::<T>();
+    let split = split_min_elems::<T>();
+    let pool = zero_cost_pool(4);
+
+    let shapes = [
+        shape(1, 16, 16),
+        shape(1, exp_cap + 5, 4),
+        shape(1, 1024, 16),
+        shape(1, split + 7, 1),
+        shape(exp_cap + 5, 6, 2),
+        shape(1024, 16, 1),
+        shape(4, split + 5, 1),
+    ];
+
+    for s in shapes {
+        let total = s.inner * s.axis_len * s.outer;
+        let x = conv::<T>(&rand(total, (total as u64) ^ 0x7711, 5.0));
+        let dy = conv::<T>(&rand(total, (total as u64) ^ 0x7712, 1.5));
+        let dense_bits: Vec<u8> = (0..total).map(|k| u8::from(k % 5 != 2)).collect();
+        let dense_mask = MaskRef {
+            data: &dense_bits,
+            inner: Map::Linear(1),
+            axis_stride: s.inner,
+            outer: Map::Linear(s.inner * s.axis_len),
+        };
+        let strided_bits: Vec<u8> = dense_bits.iter().flat_map(|&b| [b, 1 - b]).collect();
+        let strided_mask = MaskRef {
+            data: &strided_bits,
+            inner: Map::Linear(2),
+            axis_stride: 2 * s.inner,
+            outer: Map::Linear(2 * s.inner * s.axis_len),
+        };
+
+        for spec in [PLAIN, LOG] {
+            for (mname, mask) in [
+                ("none", None),
+                ("dense", Some(dense_mask)),
+                ("strided", Some(strided_mask)),
+            ] {
+                let y = fwd(spec, s, &x, mask, Exec::serial(), 1);
+                for (nt, exec_on, exec_off) in [
+                    (1usize, Exec::serial(), Exec::serial()),
+                    (
+                        4usize,
+                        Exec::new(&pool, 4).unwrap(),
+                        Exec::new(&pool, 4).unwrap(),
+                    ),
+                ] {
+                    let need = softmax_row_scratch_len::<T>(spec, s, SoftmaxEntry::Vjp, nt);
+                    let mut dx_on = uninit::<T>(total);
+                    let mut sc_on = uninit::<T>(need);
+                    softmax_row_vjp(spec, s, &y, mask, &dy, &mut dx_on, &mut sc_on, exec_on)
+                        .unwrap();
+                    let mut dx_off = uninit::<T>(total);
+                    let mut sc_off = uninit::<T>(need);
+                    super::super::softmax::softmax_row_vjp_undispatched(
+                        spec,
+                        s,
+                        &y,
+                        mask,
+                        &dy,
+                        &mut dx_off,
+                        &mut sc_off,
+                        exec_off,
+                    )
+                    .unwrap();
+                    // SAFETY: both VJP calls wrote every element of `dx`.
+                    let (on, off) = unsafe { (assume(&dx_on), assume(&dx_off)) };
+                    assert_bits_eq(
+                        &on,
+                        &off,
+                        &format!("dispatch on/off {s:?} {spec:?} mask={mname} nt={nt}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn vjp_dispatch_on_matches_dispatch_off_bits_f32() {
+    vjp_dispatch_on_matches_dispatch_off_bits::<f32>();
+}
+
+#[test]
+fn vjp_dispatch_on_matches_dispatch_off_bits_f64() {
+    vjp_dispatch_on_matches_dispatch_off_bits::<f64>();
+}
+
+/// Split-row tiled forward with a column block wider than `LOG_VJP_EXP_BYTES` (`1 KiB`) and
+/// fewer tiled units than threads (`1281 x (split + 5)` `f64` at 10 threads: `block = 144`
+/// `f64` = `1152 B > 1 KiB`, `units = 9 < 10`) must size its staging buffer with
+/// `tiled_stage_len` (never `tiled_vjp_stage_len`) and match 1-thread results bit for bit for
+/// both plain and log softmax.
+#[test]
+fn split_tiled_forward_wide_block_matches_serial_bits_f64() {
+    let split = split_min_elems::<f64>();
+    let s = shape(1281, split + 5, 1);
+    let sched = Schedule::of::<f64>(s, 10);
+    assert!(
+        sched.block > super::super::softmax::log_vjp_exp_elems::<f64>(),
+        "test must exercise block > 1 KiB (got {})",
+        sched.block
+    );
+    assert!(
+        sched.units < 10,
+        "test must trigger split-tiled forward (units {} < 10)",
+        sched.units
+    );
+    let total = s.inner * s.axis_len * s.outer;
+    let x = rand(total, 0x6641, 6.0);
+    let pool = zero_cost_pool(10);
+    for spec in [PLAIN, LOG] {
+        let y1 = fwd(spec, s, &x, None, Exec::serial(), 1);
+        let exec = Exec::new(&pool, 10).unwrap();
+        let root = exec.ledger_root().unwrap();
+        let y10 = fwd(spec, s, &x, None, exec, 10);
+        assert!(
+            threadteam::ledger::installs(root) > 0,
+            "split tiled fwd {s:?} {spec:?} must fan out"
+        );
+        assert_bits_eq(&y10, &y1, &format!("split tiled wide block {s:?} {spec:?}"));
+    }
+}
