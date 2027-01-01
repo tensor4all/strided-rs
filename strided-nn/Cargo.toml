@@ -41,3 +41,11 @@ harness = false
 [[bench]]
 name = "row_families"
 harness = false
+
+[[bench]]
+name = "silu_tangent"
+harness = false
+
+[[bench]]
+name = "row_scale_reduce"
+harness = false

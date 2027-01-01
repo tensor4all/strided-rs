@@ -47,19 +47,20 @@ and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
   to zero, handle the near-`-1` region and large-argument overflow, and follow
   the real-component formulas used by tenferro-rs.
 
-### `strided-nn`: center the corrected cotangent in LayerNorm input VJP (strided-rs#646)
+### `strided-nn`: center the corrected cotangent in LayerNorm input VJP (strided-rs#641)
 
 - LayerNorm input VJP computes `g_c = g - xhat * mean(g * xhat)` and subtracts
   `mean(g_c)`, instead of subtracting `mean(g)` computed before the `xhat`
   correction. RMSNorm is unchanged.
 
-### `strided-nn`: `f32` softmax forwards sum in `f64` (strided-rs#649)
+### `strided-nn`: `f32` softmax forwards sum in `f64` (strided-rs#642)
 
 - `f32` softmax and log-softmax forward sums accumulate in `f64` and narrow
   once, matching the `f64` accumulation of the VJP; this changes `f32` results
-  on long rows and grows the strided axis forward scratch for the widened sum.
+  on long rows and grows the strided axis forward scratch for the widened sum
+  and `softmax_row_scratch_len` for the tiled `f32` forward.
 
-### `strided-nn`: split long rows across threads at fixed chunks (strided-rs#652)
+### `strided-nn`: split long rows across threads at fixed chunks (strided-rs#643)
 
 - Long rows (more than `ROW_CHUNK_BYTES`, 32 KiB) split across threads at fixed
   chunk boundaries when fewer whole units than workers exist, merging the chunk
@@ -95,6 +96,15 @@ and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
   against 4 KiB aliasing, and routes the VJP through the split-row dispatch.
   Scratch sizes for log-softmax VJP follow the new staging buffers.
 
+### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
+
+- Add private benchmark candidates and focused tests for a fused scaled-SiLU
+  value/tangent pass and a fused row scale/dot pass, plus a checkpoint-free
+  runnable example and two local benchmark targets. No public API change: the
+  scaled-SiLU candidate shows a temporary-memory win but is below 5 % of the
+  complete stage, and the row candidate does not meet the shared time gate; the
+  existing compositions remain the public path.
+
 ### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
 
 - Run four-input operations through the run-time dispatched SIMD row that one to
@@ -120,13 +130,10 @@ and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
 
 - `strided-nn` (strided-rs#651): the row norm reference helper centers the
   corrected cotangent to match #646.
-- `strided-basic` (strided-rs#660): allow one ulp of platform libm in the `f32`
+- `strided-basic` (strided-rs#658): allow one ulp of platform libm in the `f32`
   `log1p(-inf)` pi test.
 - `strided-basic` (strided-rs#665): record the owner-accepted norm cells in the
   #648 worklog.
-- `CHANGELOG` (strided-rs#673): record the one-pass LayerNorm VJP sums.
-
-Note: #674, #675, #667 and #669 may be added to this section before the release.
 
 ## 0.19.6
 

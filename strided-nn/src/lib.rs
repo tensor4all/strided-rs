@@ -13,6 +13,9 @@
 //! thread.
 
 pub mod activation;
+#[cfg(test)]
+#[allow(dead_code)]
+mod candidates;
 mod error;
 pub mod norm;
 pub mod norm_silu;
