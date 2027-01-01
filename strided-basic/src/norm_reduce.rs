@@ -94,6 +94,12 @@ trait NormAcc<T: ComplexFloat>: Copy + Send + Sync {
         let _ = bad;
         self.push(value);
     }
+    /// Folds a contiguous slice of at least `2 * LANES` elements on the
+    /// moderate-range fast path with independent lane accumulators.
+    #[inline(always)]
+    fn fold_slice_fast_lanes<Op: ElementOp<T>>(slice: &[T]) -> (Self, u8) {
+        fold_slice_fast_lanes_generic::<Self, T, Op>(slice)
+    }
     fn combine(self, rhs: Self) -> Self;
     fn finish(self) -> f64;
     /// Sweeps a block of adjacent outputs, updating each with its reduced
@@ -453,6 +459,21 @@ impl<const COMPLEX: bool> BlueAcc<COMPLEX> {
         }
         term
     }
+
+    #[inline(always)]
+    fn lane_term<T: ComplexFloat>(value: T) -> (f64, u64) {
+        let re = to_f64(value.re());
+        let ax = re.abs();
+        let mut flag = ((ax > Self::TBIG) | ((ax < Self::TSML) & (ax != 0.0))) as u64;
+        let mut term = re * re;
+        if COMPLEX {
+            let im = to_f64(value.im());
+            let ay = im.abs();
+            flag |= ((ay > Self::TBIG) | ((ay < Self::TSML) & (ay != 0.0))) as u64;
+            term += im * im;
+        }
+        (term, flag)
+    }
 }
 
 impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
@@ -476,6 +497,40 @@ impl<const COMPLEX: bool, T: ComplexFloat> NormAcc<T> for BlueAcc<COMPLEX> {
     #[inline(always)]
     fn push_fast(&mut self, value: T, bad: &mut u8) {
         self.smed += Self::sweep_term(value, bad);
+    }
+
+    #[inline(always)]
+    fn fold_slice_fast_lanes<Op: ElementOp<T>>(slice: &[T]) -> (Self, u8) {
+        // Flat lane sums let the compiler vectorize the moderate-range loop;
+        // an array of three-bucket structs stayed scalar in the f64 body.
+        let mut sums = [0.0f64; LANES];
+        let mut flags = [0u64; LANES];
+        let (chunks, remainder) = slice.as_chunks::<LANES>();
+        for chunk in chunks {
+            for lane in 0..LANES {
+                let (term, flag) = Self::lane_term(Op::apply(chunk[lane]));
+                flags[lane] |= flag;
+                sums[lane] += term;
+            }
+        }
+        for (lane, &value) in remainder.iter().enumerate() {
+            let (term, flag) = Self::lane_term(Op::apply(value));
+            flags[lane] |= flag;
+            sums[lane] += term;
+        }
+        let mut total = sums[0];
+        for &sum in &sums[1..] {
+            total += sum;
+        }
+        let bad = flags.iter().fold(0u8, |bad, &flag| bad | (flag != 0) as u8);
+        (
+            Self {
+                sbig: 0.0,
+                smed: total,
+                ssml: 0.0,
+            },
+            bad,
+        )
     }
 
     #[inline(always)]
@@ -968,60 +1023,6 @@ where
     acc
 }
 
-/// Folds one contiguous slice with independent lane accumulators.
-///
-/// With `FAST`, each lane accumulates through [`NormAcc::push_fast`] and
-/// returns the combined range flag; `bad` is only meaningful when `FAST`.
-#[inline(always)]
-fn fold_slice_mode<A, T, Op, const FAST: bool>(slice: &[T]) -> (A, u8)
-where
-    A: NormAcc<T>,
-    T: ComplexFloat,
-    Op: ElementOp<T>,
-{
-    let mut bad = 0u8;
-    if slice.len() < 2 * LANES {
-        // Below two lanes there is no lane parallelism to amortize the range
-        // flag; the bucket path is both correct and slightly faster here.
-        let mut acc = A::identity();
-        for &value in slice {
-            acc.push(Op::apply(value));
-        }
-        return (acc, 0);
-    }
-    let (head, rest) = slice.split_at(LANES);
-    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
-        let mut acc = A::identity();
-        let value = Op::apply(head[lane]);
-        if FAST {
-            acc.push_fast(value, &mut bad);
-        } else {
-            acc.push(value);
-        }
-        acc
-    });
-    let (chunks, remainder) = rest.as_chunks::<LANES>();
-    for chunk in chunks {
-        for (lane, &value) in lanes.iter_mut().zip(chunk) {
-            let value = Op::apply(value);
-            if FAST {
-                lane.push_fast(value, &mut bad);
-            } else {
-                lane.push(value);
-            }
-        }
-    }
-    for (lane, &value) in lanes.iter_mut().zip(remainder) {
-        let value = Op::apply(value);
-        if FAST {
-            lane.push_fast(value, &mut bad);
-        } else {
-            lane.push(value);
-        }
-    }
-    (combine_lanes(lanes), bad)
-}
-
 /// Folds one contiguous slice with independent lane accumulators using the
 /// scaled buckets.
 #[inline(always)]
@@ -1031,7 +1032,60 @@ where
     T: ComplexFloat,
     Op: ElementOp<T>,
 {
-    fold_slice_mode::<A, T, Op, false>(slice).0
+    if slice.len() < 2 * LANES {
+        // Below two lanes there is no lane parallelism to amortize the range
+        // flag; the bucket path is both correct and slightly faster here.
+        let mut acc = A::identity();
+        for &value in slice {
+            acc.push(Op::apply(value));
+        }
+        return acc;
+    }
+    let (head, rest) = slice.split_at(LANES);
+    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
+        let mut acc = A::identity();
+        acc.push(Op::apply(head[lane]));
+        acc
+    });
+    let (chunks, remainder) = rest.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+            lane.push(Op::apply(value));
+        }
+    }
+    for (lane, &value) in lanes.iter_mut().zip(remainder) {
+        lane.push(Op::apply(value));
+    }
+    combine_lanes(lanes)
+}
+
+/// Default fast lane fold for accumulators whose lanes are single accumulators.
+///
+/// The slice must hold at least `2 * LANES` elements.
+#[inline(always)]
+fn fold_slice_fast_lanes_generic<A, T, Op>(slice: &[T]) -> (A, u8)
+where
+    A: NormAcc<T>,
+    T: ComplexFloat,
+    Op: ElementOp<T>,
+{
+    let mut bad = 0u8;
+    let (head, rest) = slice.split_at(LANES);
+    let mut lanes: [A; LANES] = core::array::from_fn(|lane| {
+        let mut acc = A::identity();
+        acc.push_fast(Op::apply(head[lane]), &mut bad);
+        acc
+    });
+    let (chunks, remainder) = rest.as_chunks::<LANES>();
+    for chunk in chunks {
+        for (lane, &value) in lanes.iter_mut().zip(chunk) {
+            lane.push_fast(Op::apply(value), &mut bad);
+        }
+    }
+    for (lane, &value) in lanes.iter_mut().zip(remainder) {
+        lane.push_fast(Op::apply(value), &mut bad);
+    }
+    (combine_lanes(lanes), bad)
 }
 
 /// Folds one contiguous slice with independent lane accumulators on the
@@ -1043,7 +1097,14 @@ where
     T: ComplexFloat,
     Op: ElementOp<T>,
 {
-    fold_slice_mode::<A, T, Op, true>(slice)
+    if slice.len() < 2 * LANES {
+        let mut acc = A::identity();
+        for &value in slice {
+            acc.push(Op::apply(value));
+        }
+        return (acc, 0);
+    }
+    A::fold_slice_fast_lanes::<Op>(slice)
 }
 
 /// Dispatched contiguous leaf body for [`push_run`].

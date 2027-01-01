@@ -127,7 +127,10 @@ CHECKS = [
     ("strided_basic::reduce_view::FoldContiguous<f64", "vcmpunordpd"),
     ("strided_basic::reduce_view::SweepBlock<f64", "vcmpunordpd"),
     ("strided_basic::norm_reduce::FoldSlice<", "vaddpd"),
-    ("strided_basic::norm_reduce::FoldSliceFast<", "vaddpd"),
+    (
+        "strided_basic::norm_reduce::FoldSliceFast<strided_basic::norm_reduce::BlueAcc<false>, f64",
+        "vaddpd",
+    ),
     ("strided_basic::norm_reduce::SweepRun<", "vaddpd"),
     ("strided_basic::norm_reduce::SweepRunInit<", "vaddpd"),
     (

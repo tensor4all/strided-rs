@@ -234,9 +234,19 @@ reductions run it per output and redo the whole flagged output. Short slices
 below `2 * LANES` keep the bucket path, where there are no lanes to amortize
 the range flag; strided runs on the outputs path also stay on the scaled-bucket
 `push` path because they have no lanes (full-reduction strided leaves keep the
-fast path). The leaf boundaries and
-per-output element order are unchanged, so results stay bit-identical for every
-thread count. On all-tiny data the full reduction pays the same two-pass cost
+fast path). The first version of the fast leaf kept an array of `BlueAcc` lanes,
+which stayed scalar for `BlueAcc<false>, f64` (0 `vaddpd`, 17 `vaddsd` in both
+AVX2 and AVX-512 bodies); the dispatch check passed only because it matched any
+`FoldSliceFast` instantiation (`AbsAcc` supplied `vaddpd`). `BlueAcc` now folds
+flat `[f64; LANES]` sums with per-lane `u64` range flags and combines the lane
+sums in the same left-to-right order, so the f64/c64 fast leaves vectorize with
+unchanged bits, and `scripts/check-runtime-simd-dispatch.py` names
+`FoldSliceFast<BlueAcc<false>, f64>` explicitly (61 dispatched bodies). The
+reviewer measured 1T `norm` f64 4194304 full reduction 4.43 -> 2.01 ms, c64
+full 7.06 -> 4.57 ms, and f64 300x300 axis 0 column-major 98 -> 42 us. The leaf
+boundaries and per-output element order are unchanged, so results stay
+bit-identical for every thread count. On all-tiny data the full reduction pays
+the same two-pass cost
 as the sweep: it is 1.9x `0dd9d657` (5.0 -> 9.5 ms on the reviewer's host).
 The tests `full_reduce_and_outputs_norm_handle_extreme_values` (multi-leaf full
 reduction, column-major outputs path, strided outputs path, f64 and c64) and
