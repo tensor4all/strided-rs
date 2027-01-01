@@ -36,6 +36,18 @@ Per-release worklogs live in `docs/worklogs/`.
 - `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
   the float casts, and nothing is written.
 
+### `strided-nn`: one-pass LayerNorm input VJP reduction sums (strided-rs#650)
+
+- LayerNorm input VJP accumulates the three reduction sums (`mean(g)`,
+  `mean(g * xhat)`, `mean(xhat)`) in one pass on contiguous long rows, tiled
+  long rows, and the split path; fused `norm_silu` and short rows use
+  `lane_sum3`. RMSNorm keeps its single sum. Results are bitwise unchanged.
+- Five `f64` rows stay 5-6 % slower than `main` and are accepted: 16384-element
+  rows at 1, 4 and 8 threads (1.053-1.055) and 1M-element rows at 4 and 8
+  threads (1.052 and 1.058). Faster elsewhere: short rows 0.73 (`f32`) / 0.87
+  (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows 0.75/0.68/0.74 at 1/4/8
+  threads, `f64` 1M rows 0.89 at 1 thread.
+
 ## 0.19.6
 
 Bump all published crates together: the seven `0.19.x` crates move to 0.19.6
