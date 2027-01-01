@@ -251,7 +251,11 @@ fn lane_sum_vjp_gx_slice<T: Real>(xr: &[T], gr: &[T], weight: Option<&[T]>, mean
 /// `sum_k g[k]`, `sum_k g[k] * xhat[k]`, `sum_k xhat[k]` over eight fixed lanes, identical in
 /// order to three [`lane_sum`] calls, with `g[k] = gr[k] * weight[k]` (or `gr[k]` when `weight`
 /// is `None`) and `xhat[k] = (xr[k] - mean) * inv`.
-#[inline(always)]
+///
+/// Kept out of line: the three sets of eight lanes (24 accumulators) spill when inlined into
+/// the split/whole-unit task closures, while as a leaf function they fit the baseline build's
+/// registers. The call happens once per 32 KiB chunk.
+#[inline(never)]
 fn lane_sum3_vjp_slice<T: Real>(
     xr: &[T],
     gr: &[T],
