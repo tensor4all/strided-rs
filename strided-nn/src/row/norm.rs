@@ -252,10 +252,12 @@ fn lane_sum_vjp_gx_slice<T: Real>(xr: &[T], gr: &[T], weight: Option<&[T]>, mean
 /// order to three [`lane_sum`] calls, with `g[k] = gr[k] * weight[k]` (or `gr[k]` when `weight`
 /// is `None`) and `xhat[k] = (xr[k] - mean) * inv`.
 ///
-/// Kept out of line: the three sets of eight lanes (24 accumulators) spill when inlined into
-/// the split/whole-unit task closures, while as a leaf function they fit the baseline build's
-/// registers. The call happens once per 32 KiB chunk.
-#[inline(never)]
+/// Inlined into the whole-unit loop (the serial row path and rows below the split threshold),
+/// which keeps the one-pass chunk loop free of call overhead. The split path uses
+/// [`lane_sum3_vjp_slice_split`] instead: the three sets of eight lanes (24 accumulators)
+/// spill when inlined into the split task closure, while as an out-of-line leaf function they
+/// fit the baseline build's registers.
+#[inline(always)]
 fn lane_sum3_vjp_slice<T: Real>(
     xr: &[T],
     gr: &[T],
@@ -305,6 +307,19 @@ fn lane_sum3_vjp_slice<T: Real>(
     }
     let reduce = |a: [T; 8]| ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
     (reduce(ag), reduce(agx), reduce(ax))
+}
+
+/// Out-of-line wrapper of [`lane_sum3_vjp_slice`] for the split task closure, where inlining
+/// the 24 accumulators spills registers. Same accumulation order, once per 32 KiB chunk.
+#[inline(never)]
+fn lane_sum3_vjp_slice_split<T: Real>(
+    xr: &[T],
+    gr: &[T],
+    weight: Option<&[T]>,
+    mean: T,
+    inv: T,
+) -> (T, T, T) {
+    lane_sum3_vjp_slice(xr, gr, weight, mean, inv)
 }
 
 /// Write `inv * (g[k] - (xr[k] - mean) * inv * mean_gx - mean_gc)` for one contiguous slice,
@@ -1515,7 +1530,7 @@ fn split_contiguous_norm_vjp_input<T: Real>(
             let s = inv[o];
             let wt = weight.map(|wt| &wt[lo..lo + w]);
             if center {
-                let (sg, sgx, sx) = lane_sum3_vjp_slice(xr, gr, wt, m, s);
+                let (sg, sgx, sx) = lane_sum3_vjp_slice_split(xr, gr, wt, m, s);
                 // SAFETY: `u < total_chunks` and the planes are disjoint across `u`.
                 unsafe {
                     (*p_ptr.as_ptr().add(u)).write(sg);
