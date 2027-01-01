@@ -169,3 +169,43 @@ All output bits are equal. The other GATE rows did not regress:
 - One clean full GATE round (132 rows, paired ABBA): every row at most 1.025 except
   `arity-1/gate-64x64x128/f64` at 1.057; the 15-round cell measurement above puts
   that row at 0.990 (arity 1, 3 valid rounds).
+
+## Second fix round: all-named operands keep the old copy loop
+
+The evo2 15-round run of head `75e9242` still read the two `gate-4x4x128`
+`f64` cells (arity 2 and 3) at +4.5 % to +4.7 %. For that layout every path
+names every segment of every packed operand, so the named tile is the whole
+`[segments, u]` block in buffer order, exactly the old tile. The remaining cost
+was the named-tile path itself: a per-operand `Vec<Vec<Range<u64>>>` lookup, the
+run-list match, and the extra loop bounds.
+
+Head `df02dd8` adds `full_mask`: a packed operand whose paths name all its buffer
+segments is copied by the old whole-block loop (`pack_all`), without a run list.
+The named runs of the remaining operands are stored in one flat
+`Vec<Range<u64>>` per operation with per-operand offsets, removing the
+per-operand `Vec` indirection. Sparse shapes still copy only the segments their
+paths name, so their gains are unchanged.
+
+### Measurements (evo, 1T, pinned, no idle guard)
+
+Ryzen AI 9 HX 470, one pinned core (CPU 3 in L3 domain 0-3; observer on CPU 4),
+serial, AVX-512, performance governor, boost on, other workers on CPUs 0-2
+running. ABBA, 20 rounds, paired median; base `bfd4f44` (with this PR's bench
+file) -> `df02dd8`, microseconds, and the paired median ratio:
+
+| `gate-4x4x128` | base us | new us | ratio (paired) |
+| --- | ---: | ---: | ---: |
+| arity 1, f32 | 7.685 | 7.703 | 1.0020 |
+| arity 1, f64 | 10.015 | 10.130 | 1.0191 |
+| arity 2, f32 | 12.463 | 12.690 | 1.0187 |
+| arity 2, f64 | 16.840 | 16.845 | 1.0027 |
+| arity 3, f32 | 17.722 | 17.715 | 0.9983 |
+| arity 3, f64 | 24.450 | 24.523 | 1.0032 |
+
+All output bits are equal. The two `f64` cells that motivated this round read
+1.003; the other cells are within the noisy host's ~2 % spread. Sparse GATE rows
+keep their gains in 3-round ABBA checks: `gate-1x256x128/f64` 0.004 to 0.007,
+`gate-32x64x128/f64` 0.42 to 0.66, `gate-32x64x8/f64` 0.58 to 0.64,
+`gate-1x256x8/f64` 0.03 to 0.08.
+
+Not re-run: the evo2 promotion run, NEON.
