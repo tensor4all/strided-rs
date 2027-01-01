@@ -6,16 +6,18 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
-### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
+### `strided-multilinear`: opt-in lane kernel for four-input operations (strided-rs#666)
 
-- Run four-input operations through the run-time dispatched SIMD row that one to
-  three inputs already used, for `f32` and `f64`, repeated and lane-strided
-  buffers and lane reductions included. Results are the same bits as before, and
-  the public API is unchanged.
-- `scratch_len` grows for a four-input operation with lane-strided inputs: one
-  tile per packed operand occurrence, as for one to three inputs. When
-  those operands hold more than two segments per path, the operation keeps the
-  scalar loop and the old figure.
+- Add run-time dispatched SIMD rows for four-input operations, for `f32` and `f64`,
+  repeated and lane-strided buffers and lane reductions included. They are **off by
+  default**: four-input operations keep the scalar loop, `scratch_len` and the public
+  API are unchanged, and a default build does not compile the rows.
+- A build with `RUSTFLAGS="--cfg strided_four_input_lanes"` opts in. Results are the
+  same bits. `scratch_len` then grows by one tile per packed operand occurrence, as
+  for one to three inputs, unless those operands hold more than two segments per
+  path, where the operation keeps the scalar loop.
+- `scripts/check-runtime-simd-dispatch.py` reads the instruction bytes, so an
+  EVEX-encoded instruction on low `ymm` registers in an AVX2 body fails it.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 

@@ -75,12 +75,15 @@ The loop bodies are ordinary Rust loops, and LLVM auto-vectorizes them at the di
 ## Regression check
 
 `python3 scripts/check-runtime-simd-dispatch.py` builds `strided-kernel/examples/runtime_simd_probe.rs`
-in release mode with `RUSTFLAGS` cleared, runs it, and disassembles it. For each dispatched body
+and `strided-multilinear/examples/simd_probe.rs` in release mode without a `target-cpu` (the only
+flag is the `--cfg strided_four_input_lanes` that compiles multilinear's opt-in four-input rows),
+runs them, and disassembles them. For each dispatched body
 (map `sqrt`, zip `add`, fused chunk `sqrt`, the four-input fused `sqrt`/`rsqrt` specialization,
 softmax `f32` max and divide, softmax `f64` divide, multilinear's `f64` and `f32` operation row,
 and the slice BLAS-1 `axpby`, conjugate dot and squared norm bodies for `f32`/`f64`/`Complex32`/`Complex64`),
 the `V4` version must use the named instruction on `zmm` registers and the `V3` version on `ymm`,
-with no operand that only an EVEX encoding has. CI
+with no EVEX-encoded instruction and no mask register. The encoding is read from the instruction
+bytes, because an EVEX instruction may name low `ymm` registers only. CI
 runs it on the ubuntu test job. A body that pulp does not inline fails it. A new dispatched path
 should get a probe call and a `CHECKS` entry (`strided-multilinear`'s `simd_probe` example exists for
 that).

@@ -1,17 +1,19 @@
 //! One operation at every arity around the lane kernel's limit, and the two
 //! four-input expressions behind tensor4all/strided-rs#666.
 //!
-//! `harness = false`: one run prints a table, it gates nothing. The file uses the
-//! public API only, so it also builds on a commit before the limit moved: run both
-//! builds and compare them row by row. `bits` is a hash of the output, which must
-//! not differ between two builds on one host.
+//! `harness = false`: one run prints a table, it gates nothing. A plain build times
+//! the default, where four inputs take the scalar loop; the same source built with
+//! `--cfg strided_four_input_lanes` times the opt-in lane kernel. Compare the two
+//! row by row. `bits` is a hash of the output, which must not differ between two
+//! builds on one host.
 //!
 //! - `arity-N/<layout>/<dtype>`: one dense row of `PATHS` paths over `N` inputs.
 //!   Arities one to three are the regression guard, five is the scalar fallback.
 //!   `unit-lane` has one lane; `packed` has lane stride 2; `splat` broadcasts every
 //!   input but the first.
 //! - `packed-sparse`: one path over 64-segment packed inputs. Four inputs take the
-//!   scalar loop here, because packing every segment would cost more than it saves.
+//!   scalar loop here in both builds, because packing every segment would cost more
+//!   than it saves.
 //! - `cubic`: channel-weighted cubic, `coeff[p,c] * x[a,c] * x[b,c] * x[d,c]`.
 //! - `distance/direct`: a scalar derivative per edge from four inputs, against
 //!   `distance/composed`, the three-input gradient materialised and then dotted.
@@ -20,6 +22,8 @@
 //!
 //! ```text
 //! cargo bench --profile release -p strided-multilinear --bench four_inputs
+//! RUSTFLAGS="--cfg strided_four_input_lanes" CARGO_TARGET_DIR=target/four-input-lanes \
+//!     cargo bench --profile release -p strided-multilinear --bench four_inputs
 //! ```
 
 use std::cell::RefCell;
@@ -354,6 +358,14 @@ fn distance() {
 }
 
 fn main() {
+    println!(
+        "four-input lane kernel: {}",
+        if cfg!(strided_four_input_lanes) {
+            "opted in"
+        } else {
+            "off (default)"
+        }
+    );
     println!(
         "{:<30} {:>10} {:>10} {:>10}  bits",
         "row", "median us", "q1", "q3"

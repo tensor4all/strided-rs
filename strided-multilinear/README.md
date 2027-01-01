@@ -222,13 +222,15 @@ shared weight; it is a batch reduction and follows the same fixed order.
 
 Building the descriptor from a polynomial (a separate descriptor-lowering crate),
 element-indexed inputs (`REPEATED` / `indexed_linear`), half precision, CUDA, and
-shared partial products for degree 2-3 operands. Operations with five or more
-inputs take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`); one to
-four inputs run a runtime-dispatched SIMD body. The exception is a
-four-input operation whose packed inputs (full lane extent, lane stride neither 0
-nor 1) hold more than two segments per path, counted once per operand occurrence:
-it takes the scalar loop too, because every packed segment is copied at every batch
-point. Operations of one to three inputs take the SIMD body whatever they pack. The
+shared partial products for degree 2-3 operands. Operations of one to three inputs
+run a runtime-dispatched SIMD body whatever they pack; operations with four or more
+take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`).
+
+A SIMD body for four inputs exists behind a build flag, off until a promotion run
+supports it: build with `RUSTFLAGS="--cfg strided_four_input_lanes"`. Even then a
+four-input operation keeps the scalar loop when its packed inputs (full lane extent,
+lane stride neither 0 nor 1) hold more than two segments per path, counted once per
+operand occurrence, because every packed segment is copied at every batch point. The
 result is the same bits on both routes.
 
 ## Divergences from the reference

@@ -762,9 +762,18 @@ fn compile_follows_the_build_opt_in() {
 /// opt-in route either.
 #[test]
 fn a_budget_split_keeps_the_bits_of_packed_lanes() {
+    use strided_basic::execution::{tree_width, KernelClass};
+    use threadteam::{DispatchCosts, DispatchKind, HostClass, WidthCosts};
     let (batch, segments, u) = (4096usize, 8usize, 9usize);
+    let cheap = WidthCosts::flat(core::time::Duration::from_nanos(100));
     let pool = strided_basic::Pool::builder()
         .threads(4)
+        .dispatch_costs(
+            DispatchCosts::for_class(HostClass::Generic)
+                .with(DispatchKind::Team, cheap)
+                .with(DispatchKind::InPool, cheap)
+                .with(DispatchKind::Outside, cheap),
+        )
         .build()
         .expect("a test pool");
     for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
@@ -789,6 +798,8 @@ fn a_budget_split_keeps_the_bits_of_packed_lanes() {
         oracle(&case, &mut want, true);
         for budget in [2usize, 4] {
             let exec = Exec::new(&pool, budget).expect("a token");
+            let width = tree_width(&exec, KernelClass::Map, plan.macs(batch)).get();
+            assert_eq!(width, budget, "the width gate has to open");
             let mut got = vec![convert::<f64>(&case.outputs[0].data)];
             let mut scratch = vec![0.0; plan.scratch_len(budget, batch)];
             replay(&case, &plan, &mut got, &mut scratch, exec, true).expect("executes");
