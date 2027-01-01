@@ -46,7 +46,8 @@ fn placed(block: Block) -> Block {
     block.align_to(align).expect("a small alignment")
 }
 
-// SAFETY: both calls reach `System` with the same adjusted layout, which is at least
+// SAFETY: the default `realloc` and `alloc_zeroed` go through these two methods, and
+// both reach `System` with the same adjusted layout for the same requested one, which is at least
 // as strict as the one the caller asked for.
 unsafe impl GlobalAlloc for Placed {
     unsafe fn alloc(&self, block: Block) -> *mut u8 {
@@ -213,7 +214,7 @@ fn operation_row<T: SegPolyElem + Into<f64>>(name: &str, inputs: &[Input], u: us
 }
 
 /// The layouts of tensor4all/strided-rs#672: paths, segments, lanes, lane stride.
-const GATE: [(usize, usize, usize, usize); 21] = [
+const GATE: [(usize, usize, usize, usize); 22] = [
     (1, 1, 128, 2),
     (1, 2, 128, 2),
     (1, 2, 128, 16),
@@ -225,6 +226,7 @@ const GATE: [(usize, usize, usize, usize); 21] = [
     (1, 64, 8, 2),
     (1, 256, 8, 2),
     (4, 16, 128, 2),
+    (4, 4, 128, 2),
     (32, 32, 128, 2),
     (32, 64, 128, 2),
     (64, 64, 128, 2),

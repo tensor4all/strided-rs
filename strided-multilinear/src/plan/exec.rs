@@ -1247,27 +1247,59 @@ unsafe fn op_row_lanes<T: SegPolyElem, const N: usize>(
     unsafe { T::op_row_lanes(arch, row) };
 }
 
-/// Most lanes [`pack_into`] copies by stepping the pointers; above, it indexes.
+/// Most lanes [`pack_runs`] copies by stepping the pointers; above, it indexes.
 const STEPPED_COPY_LANES: usize = 64;
 
 /// Copy the named segments of one input row into a contiguous tile, one slot of `u`
 /// lanes each, so its lanes can be read as whole vectors. `runs` holds the segments as
 /// ranges of consecutive ids. Returns the end of the tile.
 ///
+/// One segment of many lanes is copied here, in the caller: the call to [`pack_runs`]
+/// would be 3 to 5 % of a row with one path.
+///
 /// # Safety
 ///
 /// `src.offset(segment * seg).offset(lane * lane_step)` must reach an initialised
 /// element for every `segment` in `runs` and `lane < u`, and `tile` must hold `u`
 /// elements per segment and not overlap them.
-// Out of line: the caller expands this once per operand of every arity, and there the
-// per-segment state of the loop was reloaded from the stack (5 to 10 % of an `f32` row
-// whose segments are all named).
-#[inline(never)]
+#[inline]
 unsafe fn pack_into<T: Copy>(
     src: *const T,
     seg: isize,
     lane: isize,
-    runs: &[Range<u32>],
+    runs: &[Range<u64>],
+    u: usize,
+    tile: *mut T,
+) -> *mut T {
+    match runs {
+        [run] if run.end - run.start == 1 && u > STEPPED_COPY_LANES => {
+            // SAFETY: the caller's contract.
+            let from = unsafe { src.offset(run.start as isize * seg) };
+            for index in 0..u {
+                // SAFETY: the caller's contract.
+                unsafe { *tile.add(index) = *from.offset(index as isize * lane) };
+            }
+            tile.wrapping_add(u)
+        }
+        // SAFETY: the caller's contract.
+        _ => unsafe { pack_runs(src, seg, lane, runs, u, tile) },
+    }
+}
+
+/// The general copy of [`pack_into`].
+///
+/// # Safety
+///
+/// As [`pack_into`].
+// Out of line: the caller expands this once per operand of every arity, and there the
+// per-segment state of the loop was reloaded from the stack (5 to 10 % of an `f32` row
+// whose segments are all named).
+#[inline(never)]
+unsafe fn pack_runs<T: Copy>(
+    src: *const T,
+    seg: isize,
+    lane: isize,
+    runs: &[Range<u64>],
     u: usize,
     tile: *mut T,
 ) -> *mut T {

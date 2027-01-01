@@ -261,7 +261,7 @@ struct OpPlan {
     /// increasing order, one slot of `u` lanes each, as ranges of consecutive ids.
     /// They are the segments the paths name through the operand; empty when it is not
     /// packed.
-    tiles: Vec<Vec<Range<u32>>>,
+    tiles: Vec<Vec<Range<u64>>>,
     /// Scratch elements this operation's packed input tiles need at one batch
     /// point (0 when every input is lane-contiguous or a splat).
     pack_elems: usize,
@@ -649,11 +649,12 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             //
             // A packed operand's tile holds the segments the paths name through it,
             // so the copies are bounded by the path count, not by the buffer.
+            let packs = op_inputs.len() <= MAX_LANE_INPUTS;
             let mut named: Vec<Vec<u32>> = op_inputs
                 .iter()
                 .enumerate()
                 .map(|(position, &input)| {
-                    if packed[input as usize] {
+                    if packs && packed[input as usize] {
                         named_segments(op_paths, position)
                     } else {
                         Vec::new()
@@ -1049,11 +1050,12 @@ fn named_segments(paths: &[Path<'_>], position: usize) -> Vec<u32> {
     named
 }
 
-/// Increasing segment ids as ranges of consecutive ones.
-fn runs(segments: &[u32]) -> Vec<Range<u32>> {
+/// Increasing segment ids as ranges of consecutive ones. `u64`, so that the end of a
+/// range holding `u32::MAX` is representable.
+fn runs(segments: &[u32]) -> Vec<Range<u64>> {
     segments
-        .chunk_by(|&a, &b| a + 1 == b)
-        .map(|run| run[0]..run[0] + run.len() as u32)
+        .chunk_by(|&a, &b| b - a == 1)
+        .map(|run| run[0] as u64..run[0] as u64 + run.len() as u64)
         .collect()
 }
 

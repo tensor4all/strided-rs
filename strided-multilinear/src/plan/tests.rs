@@ -1564,3 +1564,60 @@ fn rejects_scratch_below_the_block_floor() {
         .expect_err("one element short is rejected");
     assert!(matches!(error, SegPolyError::ScratchTooSmall { .. }));
 }
+
+/// A broadcast segment axis may be longer than `u32::MAX`, so a path may name the
+/// largest id. Its tile slot, and the tile after it, must still be filled.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn a_packed_operand_may_name_the_largest_segment_id() {
+    for u in [LANE_U, 200] {
+        let lanes = 2 * u as isize;
+        let x: Vec<f64> = (0..2 * u).map(|i| 1.0 + i as f64).collect();
+        let y: Vec<f64> = (0..4 * u).map(|i| 0.5 - i as f64).collect();
+        let x_layout = ([1, 1usize << 32, u], [0, 0, 2]);
+        let y_layout = ([1, 2, u], [2 * lanes, lanes, 2]);
+        let out_layout = ([1, 2, u], [lanes, u as isize, 1]);
+        let operations = [Operation {
+            buffers: &[0, 1, 2],
+            path_start: 0,
+            num_paths: 2,
+        }];
+        let paths = [
+            Path {
+                segments: &[u32::MAX, 0, 0],
+                coefficient: 1.0,
+            },
+            Path {
+                segments: &[u32::MAX - 1, 1, 1],
+                coefficient: 1.0,
+            },
+        ];
+        let indexes = [BATCHED; 3];
+        let plan = SegPolyPlan::<f64>::compile(
+            &spec(&operations, &paths, &indexes),
+            &[
+                layout(&x_layout.0, &x_layout.1),
+                layout(&y_layout.0, &y_layout.1),
+            ],
+            &[layout(&out_layout.0, &out_layout.1)],
+        )
+        .expect("compiles");
+        assert_eq!(plan.pack_elems, 4 * u, "both operands are packed");
+        let mut out = vec![0.0f64; 2 * u];
+        let mut scratch = vec![f64::NAN; plan.scratch_len(1, 1)];
+        plan.execute_into(
+            &mut [RawStridedMut::new(&mut out, &out_layout.0, &out_layout.1, 0).unwrap()],
+            &[
+                RawStridedRef::new(&x, &x_layout.0, &x_layout.1, 0).unwrap(),
+                RawStridedRef::new(&y, &y_layout.0, &y_layout.1, 0).unwrap(),
+            ],
+            &indexes,
+            &[],
+            &mut scratch,
+            Exec::serial(),
+        )
+        .expect("runs");
+        let expected: Vec<f64> = (0..2 * u).map(|i| x[2 * (i % u)] * y[2 * i]).collect();
+        assert_eq!(out, expected, "{u} lanes");
+    }
+}

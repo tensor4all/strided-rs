@@ -25,6 +25,9 @@ Per-release worklogs live in `docs/worklogs/`.
 - An operation of one to three inputs compares, at compile time, the work of those
   copies with the scalar work its paths save, and keeps the scalar loop when packing
   would lose: a few paths over a few lanes.
+- An operation of four inputs keeps its limit: the scalar loop when its packed
+  buffers hold more than two segments per path. All segments of those buffers count,
+  also the ones no path names and the replay no longer copies.
 - Results are the same bits, and the public API is unchanged. `scratch_len` shrinks
   to one tile slot per named segment, and to no tiles on the scalar loop.
 

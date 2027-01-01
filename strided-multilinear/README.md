@@ -229,7 +229,7 @@ adjacent (full lane extent, lane stride neither 0 nor 1) is packed for it: the
 segments the paths name are copied at every batch point. Two kinds of operation with
 packed inputs take the scalar loop instead: one to three inputs when the paths and
 lanes are too few to repay the copies, and four inputs when the packed buffers hold
-more than two segments per path, counted once per operand occurrence. The result is
+more than two segments per path, named or not, counted once per operand occurrence. The result is
 the same bits on both routes.
 
 ## Divergences from the reference
