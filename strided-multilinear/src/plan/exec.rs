@@ -1259,6 +1259,10 @@ unsafe fn op_row_lanes<T: SegPolyElem, const N: usize>(
 /// `src.offset(segment * seg).offset(lane * lane_step)` must reach an initialised
 /// element for every `segment` in `segments` and `lane < u`, and `tile` must hold
 /// `segments.len() * u` elements.
+// Out of line: the caller expands this once per operand of every arity, and there the
+// per-segment state of the loop was reloaded from the stack (5 to 10 % of an `f32` row
+// whose segments are all named).
+#[inline(never)]
 unsafe fn pack_into<T: Copy>(
     src: *const T,
     seg: isize,

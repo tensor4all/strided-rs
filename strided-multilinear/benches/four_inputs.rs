@@ -19,12 +19,17 @@
 //! - `distance/direct`: a scalar derivative per edge from four inputs, against
 //!   `distance/composed`, the three-input gradient materialised and then dotted.
 //!
-//! Everything is serial, and setup is outside the timed window.
+//! Everything is serial, and setup is outside the timed window. Every buffer
+//! starts at a page and every small block at a cache line: a build that allocates a
+//! little more or less while it compiles a plan would otherwise move the operands
+//! across cache lines or onto each other's page offsets, which alone is worth up to
+//! 1.4x with 64-byte vectors.
 //!
 //! ```text
 //! cargo bench --profile release -p strided-multilinear --bench four_inputs
 //! ```
 
+use std::alloc::{GlobalAlloc, Layout as Block, System};
 use std::cell::RefCell;
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -32,6 +37,28 @@ use std::time::{Duration, Instant};
 use strided_basic::{conj_dot, Exec, RawStridedMut, RawStridedRef};
 use strided_multilinear::IndexMode::{Batched, Gather, Shared};
 use strided_multilinear::{IndexMode, Layout, Operation, Path, SegPolyElem, SegPolyPlan, Spec};
+
+/// The system allocator with fixed block placement, whatever was allocated before.
+struct Placed;
+
+fn placed(block: Block) -> Block {
+    let align = if block.size() < 4096 { 64 } else { 4096 };
+    block.align_to(align).expect("a small alignment")
+}
+
+// SAFETY: both calls reach `System` with the same adjusted layout, which is at least
+// as strict as the one the caller asked for.
+unsafe impl GlobalAlloc for Placed {
+    unsafe fn alloc(&self, block: Block) -> *mut u8 {
+        unsafe { System.alloc(placed(block)) }
+    }
+    unsafe fn dealloc(&self, pointer: *mut u8, block: Block) {
+        unsafe { System.dealloc(pointer, placed(block)) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Placed = Placed;
 
 /// Wall time one sample aims for.
 const SAMPLE_TARGET: Duration = Duration::from_millis(10);
