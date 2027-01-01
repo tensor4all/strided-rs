@@ -10,6 +10,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use std::collections::BTreeSet;
+
 use strided_basic::{Exec, RawStridedMut, RawStridedRef};
 use strided_multilinear::{
     lane_width, IndexMode, SegPolyElem, SegPolyError, SegPolyPlan, BLOCK_ROWS,
@@ -453,10 +455,14 @@ fn mixed_arities<T: Elem>() {
         for step in [2, -3] {
             let case = mixed_case(u, step);
             let plan = check::<T>(&case, &format!("mixed arities, u {u}, step {step}"));
-            // One streamed row of two segments, and one four-segment tile for each
-            // of the three `x` occurrences of the widest lane operation; the
-            // five-input one packs nothing. One lane is a splat.
-            let tiles = if u == 1 { 0 } else { 3 * 4 * u };
+            // One streamed row of two segments, and for each of the three `x`
+            // occurrences of the widest lane operation a tile of the segments its
+            // paths name; the five-input one packs nothing. One lane is a splat.
+            let tiles = if u == 1 {
+                0
+            } else {
+                named_tiles(&case.ops[1], 0b1110, u)
+            };
             let need = 2 * u + tiles;
             assert_eq!(plan.scratch_len(1, case.batch), need, "u {u}");
             let mut outputs = vec![convert::<T>(&case.outputs[0].data)];
@@ -479,12 +485,13 @@ fn a_packed_buffer_repeats_across_three_four_and_five_inputs() {
     mixed_arities::<f32>();
 }
 
-/// Seven paths read `x` twice: up to fourteen packed segments the plan reserves
-/// tiles for the lane kernel, past that it keeps the scalar loop and reserves none.
+/// Seven paths read `x` twice: while the buffer holds up to seven segments (fourteen
+/// for the two operands) the plan reserves tiles for those the paths name, past that
+/// it keeps the scalar loop and reserves none.
 /// The bits are the oracle's on both sides.
 fn packing_gate<T: Elem>() {
     let (batch, u) = (3usize, 2 * lane_width::<T>() + 1);
-    for (segments, tiles) in [(6, 2 * 6 * u), (7, 2 * 7 * u), (8, 0), (40, 0)] {
+    for (segments, packs) in [(6, true), (7, true), (8, false), (40, false)] {
         let dense = Lanes::Slice { pad: 0 };
         let case = Case {
             batch,
@@ -506,6 +513,11 @@ fn packing_gate<T: Elem>() {
             }],
             expected: vec![],
         };
+        let tiles = if packs {
+            named_tiles(&case.ops[0], 0b1010, u)
+        } else {
+            0
+        };
         let plan = check::<T>(&case, &format!("{segments} packed segments"));
         assert_eq!(
             plan.scratch_len(1, batch),
@@ -521,44 +533,65 @@ fn few_paths_over_many_packed_segments_keep_the_scalar_route() {
     packing_gate::<f32>();
 }
 
-/// One to three inputs over seven paths: a few packed segments reserve tiles for
-/// the lane kernel, many keep the scalar loop and reserve none. The bits are the
-/// oracle's on both sides, whatever the other operands are.
+/// The tile elements `op` needs when every operand in `packed` is packed: one slot of
+/// `u` lanes per segment its paths name through that operand.
+fn named_tiles(op: &Op, packed: u32, u: usize) -> usize {
+    (0..op.buffers.len() - 1)
+        .filter(|t| packed & (1 << t) != 0)
+        .map(|t| {
+            let named: BTreeSet<u32> = op.paths.iter().map(|path| path.segments[t]).collect();
+            named.len() * u
+        })
+        .sum()
+}
+
+/// One to three inputs over a few or many lane-strided segments: with enough work the
+/// operation reserves a tile slot for each segment the paths name and no more, with too
+/// little it keeps the scalar loop and reserves none. The bits are the oracle's on both
+/// sides, whatever the other operands are.
 fn cost_gate<T: Elem>() {
-    let (batch, u) = (3usize, 4 * lane_width::<T>() + 1);
+    let batch = 3usize;
     let dense = Lanes::Slice { pad: 0 };
     for inputs in 1..=3usize {
         for step in [2, -3] {
             // Which operands are packed; the others are read in place or splatted.
             for packed in 1..1u32 << inputs {
-                let count = packed.count_ones() as usize;
-                for (segments, tiles) in [(4, count * 4 * u), (256, 0)] {
-                    for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
-                        let lanes = |t: usize| match (packed & (1 << t) != 0, t) {
-                            (true, _) => Lanes::Packed { step },
-                            (false, 1) => Lanes::Unit,
-                            (false, _) => dense,
-                        };
-                        let case = Case {
-                            batch,
-                            inputs: (0..inputs)
-                                .map(|t| {
-                                    let seed = 1 + t as u64;
-                                    operand(batch, segments, u, lanes(t), Mode::Batched, seed)
-                                })
-                                .collect(),
-                            outputs: vec![operand(rows, 2, u, dense, mode, 9)],
-                            ops: vec![Op {
+                for segments in [4, 256] {
+                    for (u, count) in [(4 * lane_width::<T>() + 1, 7), (2, 1)] {
+                        for (rows, mode) in [(batch, Mode::Batched), (1, Mode::Shared)] {
+                            let lanes = |t: usize| match (packed & (1 << t) != 0, t) {
+                                (true, _) => Lanes::Packed { step },
+                                (false, 1) => Lanes::Unit,
+                                (false, _) => dense,
+                            };
+                            // The last path of the table names high segment ids.
+                            let op = Op {
                                 buffers: (0..=inputs as u32).collect(),
-                                paths: paths(inputs, segments, 2),
-                            }],
-                            expected: vec![],
-                        };
-                        let what = format!(
-                            "{inputs} inputs, packed {packed:#b}, step {step}, {segments} segments"
-                        );
-                        let plan = check::<T>(&case, &what);
-                        assert_eq!(plan.scratch_len(1, batch), 2 * u + tiles, "{what}");
+                                paths: paths(inputs, segments, 2)[7 - count..].to_vec(),
+                            };
+                            let tiles = if count == 7 {
+                                named_tiles(&op, packed, u)
+                            } else {
+                                0
+                            };
+                            let input = |t: usize| {
+                                let seed = 1 + t as u64;
+                                operand(batch, segments, u, lanes(t), Mode::Batched, seed)
+                            };
+                            let case = Case {
+                                batch,
+                                inputs: (0..inputs).map(input).collect(),
+                                outputs: vec![operand(rows, 2, u, dense, mode, 9)],
+                                ops: vec![op],
+                                expected: vec![],
+                            };
+                            let what = format!(
+                                "{inputs} inputs, packed {packed:#b}, step {step}, \
+                                 {segments} segments, {u} lanes, {count} paths"
+                            );
+                            let plan = check::<T>(&case, &what);
+                            assert_eq!(plan.scratch_len(1, batch), 2 * u + tiles, "{what}");
+                        }
                     }
                 }
             }
@@ -572,44 +605,52 @@ fn one_to_three_inputs_match_the_oracle_on_both_sides_of_the_packing_gate() {
     cost_gate::<f32>();
 }
 
-/// Two operations of one plan read the same lane-strided buffer, one from a tile
-/// and one in place, so their path offsets live in different spaces.
+/// Operations of one plan read the same lane-strided buffer, some from a tile and
+/// one in place, so their path offsets live in different spaces; the two that pack
+/// name different segments, so their tiles differ too.
 fn one_buffer_on_both_routes<T: Elem>() {
-    let (batch, segments, u) = (3usize, 16usize, 4 * lane_width::<T>() + 1);
+    // Five lanes: one path does not pay for the dispatch, seven do.
+    let (batch, segments, u) = (3usize, 40usize, 5usize);
     let dense = Lanes::Slice { pad: 0 };
-    let many: Vec<PathSpec> = (0..8).flat_map(|_| paths(2, segments, 2)).collect();
     let op = |paths: Vec<PathSpec>| Op {
         buffers: vec![0, 1, 2],
         paths,
     };
-    let case = |ops: Vec<Op>| Case {
-        batch,
-        inputs: vec![
-            operand(
-                batch,
-                segments,
-                u,
-                Lanes::Packed { step: 2 },
-                Mode::Batched,
-                1,
-            ),
-            operand(1, segments, u, dense, Mode::Shared, 2),
-        ],
-        outputs: vec![operand(batch, 2, u, dense, Mode::Batched, 3)],
-        ops,
-        expected: vec![],
-    };
-    let few = || paths(2, segments, 2)[6..].to_vec();
+    let low = op(paths(2, segments, 2));
+    let high = op((0..14usize)
+        .map(|path| PathSpec {
+            segments: vec![(39 - path * 5 % 11) as u32, path as u32, (path % 2) as u32],
+            coefficient: 0.3 + path as f64 / 7.0,
+        })
+        .collect());
+    let single = op(paths(2, segments, 2)[6..].to_vec());
     let tiles = |ops: Vec<Op>, what: &str| {
-        let plan = check::<T>(&case(ops), what);
-        plan.scratch_len(1, batch) - 2 * u
+        let case = Case {
+            batch,
+            inputs: vec![
+                operand(
+                    batch,
+                    segments,
+                    u,
+                    Lanes::Packed { step: 2 },
+                    Mode::Batched,
+                    1,
+                ),
+                operand(1, segments, u, dense, Mode::Shared, 2),
+            ],
+            outputs: vec![operand(batch, 2, u, dense, Mode::Batched, 3)],
+            ops,
+            expected: vec![],
+        };
+        check::<T>(&case, what).scratch_len(1, batch) - 2 * u
     };
-    assert_eq!(tiles(vec![op(many.clone())], "many paths"), segments * u);
-    assert_eq!(tiles(vec![op(few())], "one path"), 0);
-    assert_eq!(
-        tiles(vec![op(few()), op(many), op(few())], "both"),
-        segments * u
-    );
+    let (narrow, wide) = (named_tiles(&low, 1, u), named_tiles(&high, 1, u));
+    assert_eq!((narrow, wide), (7 * u, 11 * u));
+    assert_eq!(tiles(vec![low.clone()], "low segments"), narrow);
+    assert_eq!(tiles(vec![high.clone()], "high segments"), wide);
+    assert_eq!(tiles(vec![single.clone()], "one path"), 0);
+    // The widest operation sizes the one pack region they share.
+    assert_eq!(tiles(vec![single, low, high], "all three"), wide);
 }
 
 #[test]

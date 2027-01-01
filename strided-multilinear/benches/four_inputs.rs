@@ -10,9 +10,8 @@
 //!   Arities one to three are the regression guard, five is the scalar fallback.
 //!   `unit-lane` has one lane; `packed` has lane stride 2; `splat` broadcasts every
 //!   input but the first.
-//! - `packed-sparse`: one path over 64-segment packed inputs. Up to four inputs
-//!   take the scalar loop here, because packing every segment would cost more than
-//!   it saves.
+//! - `packed-sparse`: one path over 64-segment packed inputs. Three inputs copy
+//!   the one segment each operand names; four and five take the scalar loop.
 //! - `gate-PxSxU`: one to three packed inputs, `P` paths over `S` segments of `U`
 //!   lanes at stride 2 (`-wide`: 16), around the packing decision of
 //!   tensor4all/strided-rs#672.
@@ -187,8 +186,10 @@ fn operation_row<T: SegPolyElem + Into<f64>>(name: &str, inputs: &[Input], u: us
 }
 
 /// The layouts of tensor4all/strided-rs#672: paths, segments, lanes, lane stride.
-const GATE: [(usize, usize, usize, usize); 14] = [
+const GATE: [(usize, usize, usize, usize); 16] = [
     (1, 2, 128, 2),
+    (1, 2, 128, 16),
+    (4, 16, 8, 2),
     (1, 4, 128, 2),
     (1, 16, 128, 2),
     (1, 64, 128, 2),

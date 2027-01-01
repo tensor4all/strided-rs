@@ -17,14 +17,16 @@ Per-release worklogs live in `docs/worklogs/`.
   those operands hold more than two segments per path, the operation keeps the
   scalar loop and the old figure.
 
-### `strided-multilinear`: one to three inputs pack only when it pays (strided-rs#672)
+### `strided-multilinear`: pack only the segments the paths name (strided-rs#672)
 
-- An operation of one to three inputs with lane-strided inputs now compares, at
-  compile time, the work of packing them with the scalar work its paths save, and
-  keeps the scalar loop when packing would lose. Few paths over many lane-strided
-  segments no longer slow down with the segment count. Results are the same bits,
-  and the public API is unchanged.
-- `scratch_len` shrinks for an operation that no longer packs: it reserves no tiles.
+- An operation with lane-strided inputs copies only the segments its paths name
+  into the lane kernel's tiles, instead of every segment of the buffer. Few paths
+  over many lane-strided segments no longer slow down with the segment count.
+- An operation of one to three inputs compares, at compile time, the work of those
+  copies with the scalar work its paths save, and keeps the scalar loop when packing
+  would lose: a few paths over a few lanes.
+- Results are the same bits, and the public API is unchanged. `scratch_len` shrinks
+  to one tile slot per named segment, and to no tiles on the scalar loop.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 

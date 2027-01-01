@@ -972,9 +972,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             // Up to `MAX_LANE_INPUTS` inputs: the lanes of one path go through
             // the dispatched kernel as whole vectors. Operand bases are resolved
             // once per batch point -- a lane-contiguous buffer is read where it
-            // lives, a lane-strided one is copied into this child's pack tile
-            // (and the plan's offsets for it are already in tile space), and a
-            // unit-lane one is read as the splat it is.
+            // lives, the segments the paths name in a lane-strided one are copied
+            // into this child's pack tile (and the plan's offsets for it are already
+            // in tile space), and a unit-lane one is read as the splat it is.
             if op.lanes {
                 let paths = op.base..op.base + op.num_paths();
                 let offsets = op.offsets_base..op.offsets_base + op.num_paths() * arity;
@@ -992,17 +992,18 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                             if step == 0 || step == 1 {
                                 return base;
                             }
-                            let segments = self.dims[input][1];
+                            let segments = &op.tiles[t][..];
                             unsafe {
                                 pack_into(base, self.strides[input][1], step, segments, u, tile)
                             };
                             let packed = tile;
-                            tile = unsafe { tile.add(segments * u) };
+                            tile = unsafe { tile.add(segments.len() * u) };
                             packed
                         });
-                        // SAFETY: every base reaches the whole segment block
-                        // this op reads, the accumulator holds `segments * u`,
-                        // and a lane-strided operand was packed above.
+                        // SAFETY: every base reaches the segments this op's paths
+                        // name, the accumulator holds `segments * u`, and the named
+                        // segments of a lane-strided operand were packed above into
+                        // the slots its offsets point at.
                         unsafe {
                             op_row_lanes::<T, $n>(
                                 arch,
@@ -1250,26 +1251,26 @@ unsafe fn op_row_lanes<T: SegPolyElem, const N: usize>(
     unsafe { T::op_row_lanes(arch, row) };
 }
 
-/// Copy one input's `[segments, u]` block into a contiguous tile, so its lanes
-/// can be read as whole vectors.
+/// Copy the named segments of one input row into a contiguous tile, one slot of `u`
+/// lanes each, so its lanes can be read as whole vectors.
 ///
 /// # Safety
 ///
 /// `src.offset(segment * seg).offset(lane * lane_step)` must reach an initialised
-/// element for every `segment < segments` and `lane < u`, and `tile` must hold
-/// `segments * u` elements.
+/// element for every `segment` in `segments` and `lane < u`, and `tile` must hold
+/// `segments.len() * u` elements.
 unsafe fn pack_into<T: Copy>(
     src: *const T,
     seg: isize,
     lane: isize,
-    segments: usize,
+    segments: &[u32],
     u: usize,
     tile: *mut T,
 ) {
-    for segment in 0..segments {
+    for (slot, &segment) in segments.iter().enumerate() {
         // SAFETY: the caller's contract.
         let from = unsafe { src.offset(segment as isize * seg) };
-        let to = unsafe { tile.add(segment * u) };
+        let to = unsafe { tile.add(slot * u) };
         for index in 0..u {
             // SAFETY: the caller's contract.
             unsafe {
