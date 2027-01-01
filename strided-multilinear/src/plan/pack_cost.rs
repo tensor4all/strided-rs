@@ -15,7 +15,7 @@
 //!
 //! Strides do not enter: both routes load the same cache lines.
 //!
-//! The coefficients are picoseconds measured on one Zen 5 core; the record is
+//! The coefficients are picoseconds measured on one Zen 5c core; the record is
 //! `docs/worklogs/2027-01-01-issue-672-pack-cost.md`. Only their ratios matter. Both
 //! routes give the same bits.
 
