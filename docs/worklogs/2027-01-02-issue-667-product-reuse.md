@@ -33,19 +33,26 @@ zero changes to default `SegPolyPlan` dispatch.
     - `/sys/devices/system/cpu/intel_pstate/no_turbo = 1` (turbo disabled)
   - Multi-worker host caveat: `minisforum` is a shared CI/worker host. Because
     `scaling_governor=powersave` (not `performance`), background load was
-    non-zero (`loadavg` ~1.4–2.6), and Apple Silicon was not measured here,
-    these x86-64 Linux results are **diagnostic / provisional** rather than a
-    full A3 dual-host production promotion campaign. Default `SegPolyPlan` is
-    not modified.
+    non-zero (`loadavg` `1.38–1.61` during `w=1`, `2.13–3.02` during `w=4`),
+    and Apple Silicon was not measured here, these x86-64 Linux results are
+    **diagnostic / provisional** rather than a full A3 dual-host production
+    promotion campaign. Default `SegPolyPlan` is not modified.
 - **Affinity and process isolation:**
   - Stage 1 preselection (serial): separate process pinned to 1 physical P-core
     (`taskset -c 0`).
   - Stage 2 `w=1` (serial): separate process pinned to 1 physical P-core
-    (`taskset -c 0`), no worker pool created.
-  - Stage 2 `w=4` (4 workers): separate process pinned to the 8 physical P-cores
-    in shared L3 domain 0 (`taskset -c 0-7`, excluding all E-cores). Earlier
-    attempts (`taskset -c 0-3` and a contended `f32/w4` pass on `taskset -c 0-7`
-    that failed the 10% pre/post drift gate) are preserved in full below.
+    (`taskset -c 0`), no worker pool created (`--stage 2 --workers 1`, running
+    `f32` then `f64`).
+  - Stage 2 `w=4` (4 workers): separate processes from `w=1`, pinned to the 8
+    physical P-cores in shared L3 domain 0 (`taskset -c 0-7`, excluding all
+    E-cores). The published `f64/w4` block came from the unfiltered
+    `taskset -c 0-7 "$BIN" --stage 2 --workers 4` process (where `f32/w4` ran
+    first and failed the `<= 10%` drift gate at `-51.78%`, followed by `f64/w4`
+    passing at `-0.04%`), and the published `f32/w4` block was then re-run in a
+    standalone process with `taskset -c 0-7 "$BIN" --stage 2 --workers 4 --dtype f32`.
+    Summaries of the two invalidated `w=4` attempts (`taskset -c 0-3` and the
+    contended `f32/w4` block from the unfiltered `taskset -c 0-7` process) are
+    preserved below.
 - **Allocation counting:** Process-wide atomic `GlobalAlloc` counter covering
   `alloc`, `alloc_zeroed`, and `realloc` across all participating threads,
   disabled during timed loops and enabled only during post-warmup steady-state
@@ -58,16 +65,39 @@ zero changes to default `SegPolyPlan` dispatch.
   re-timed before (preflight) and after (postflight) each Stage 2 block with a
   `<= 10%` median drift gate.
 
-## Reproduction commands
+## Invocations and rerun recipe
+
+Build the baseline release comparator binary (code SHA `ecf771d`):
 
 ```sh
 cargo +1.100.0 bench --profile release -p strided-multilinear --bench product_reuse --no-run
 BIN=$(find target/release -maxdepth 4 -type f -name 'product_reuse-*' -executable | head -n 1)
+```
 
+### Actual invocations that produced the published samples
+
+```sh
 # Stage 1 preselection on 1 physical P-core (SMT off)
 taskset -c 0 "$BIN" --stage 1
 
-# Stage 2 held-out comparison, separate process per worker count
+# Stage 2 w=1 (f32 then f64 in one serial process, no worker pool)
+taskset -c 0 "$BIN" --stage 2 --workers 1
+
+# Stage 2 w=4 unfiltered process (default --dtype all: runs f32 first, then f64).
+# Its f32/w4 block failed the <=10% drift gate (-51.78%, summarized in Attempt 2);
+# its subsequent f64/w4 block passed drift (-0.04%) and produced the published f64/w4 rows.
+taskset -c 0-7 "$BIN" --stage 2 --workers 4
+
+# Stage 2 w=4 f32 standalone rerun (passed drift at +1.09%; produced the published f32/w4 rows)
+taskset -c 0-7 "$BIN" --stage 2 --workers 4 --dtype f32
+```
+
+### Standalone rerun recipe
+
+For a fresh rerun isolating each `w=4` dtype in its own process:
+
+```sh
+taskset -c 0   "$BIN" --stage 1
 taskset -c 0   "$BIN" --stage 2 --workers 1
 taskset -c 0-7 "$BIN" --stage 2 --workers 4 --dtype f32
 taskset -c 0-7 "$BIN" --stage 2 --workers 4 --dtype f64
@@ -116,7 +146,13 @@ Preselected configurations carried into Stage 2:
 | `f32/w1` | `taskset -c 0` | 10,698.1 | 10,266.2 | -4.04% | PASS | `1.38 1.35 1.59` -> `1.61 1.42 1.60` |
 | `f64/w1` | `taskset -c 0` | 20,890.9 | 20,897.0 | +0.03% | PASS | `1.38 1.35 1.59` -> `1.61 1.42 1.60` |
 | `f32/w4` | `taskset -c 0-7` | 2,698.6 | 2,728.1 | +1.09% | PASS | `2.57 1.88 1.74` -> `2.65 1.93 1.76` |
-| `f64/w4` | `taskset -c 0-7` | 5,398.2 | 5,396.2 | -0.04% | PASS | `2.13 1.61 1.65` -> `3.02 1.92 1.75` |
+| `f64/w4` | `taskset -c 0-7` (unfiltered `--stage 2 --workers 4`, `f64` block after rejected `f32` block) | 5,398.2 | 5,396.2 | -0.04% | PASS | `2.13 1.61 1.65` -> `3.02 1.92 1.75` |
+
+Note: `host_state[start]` and `host_state[end]` are emitted once per process in
+`main()`. For `f64/w4`, the start `loadavg` (`2.13 1.61 1.65 29/1364`) is the
+process start before the rejected `f32/w4` block in the same unfiltered
+`--stage 2 --workers 4` invocation, and the end `loadavg` (`3.02 1.92 1.75 2/1238`)
+is immediately after `f64/w4`.
 
 ### Summary table (`allocs(w) = 0/0/0` across all 16 rows, measured across all threads at each row's worker count)
 
@@ -276,9 +312,17 @@ ref_postflight (f32/w4 mp0b3-Si128 ctrl): median=2728.1us Q1=2694.0 Q3=2761.5 dr
 host_state[end]: Cpus_allowed_list: 0-7 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="2.65 1.93 1.76 1/1234"
 ```
 
-### Run W4-f64 (`taskset -c 0-7`, `--stage 2 --workers 4`, `f64` block)
+### Run W4-f64 (`taskset -c 0-7 "$BIN" --stage 2 --workers 4`, unfiltered process, `f64` block)
+
+Invocation: `taskset -c 0-7 "$BIN" --stage 2 --workers 4` (defaults to
+`--dtype all`, running `f32` first and `f64` second). The preceding `f32/w4`
+block in this process failed the `<= 10%` drift gate (`-51.78%`, summarized in
+Attempt 2 below); the `f64/w4` block ran second in the same process and passed
+(`-0.04%`). The process-level `host_state[start]` was emitted before that
+preceding `f32/w4` block and `host_state[end]` immediately after `f64/w4`:
 
 ```text
+host_state[start] (process start, before rejected f32/w4 block): Cpus_allowed_list: 0-7 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="2.13 1.61 1.65 29/1364"
 ref_preflight (f64/w4 mp0b3-Si128 ctrl): median=5398.2us Q1=5353.8 Q3=5445.9 samples=[5491.6, 5398.2, 5451.4, 5434.3, 5445.9, 5319.3, 5383.1, 5366.1, 5353.8, 5440.0, 5325.8, 5344.6]
 mp0b3-Si128/f64/w4:
   raw_ord_ctrl_us(AB/BA): [5524.1, 5314.9, 5370.2, 5387.3, 5447.9, 5323.7, 5305.3, 5448.1, 5349.2, 5398.7, 5320.6, 5334.4]
@@ -305,17 +349,19 @@ ref_postflight (f64/w4 mp0b3-Si128 ctrl): median=5396.2us Q1=5349.4 Q3=5427.7 dr
 host_state[end]: Cpus_allowed_list: 0-7 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="3.02 1.92 1.75 2/1238"
 ```
 
-## Preserved invalidated attempts (failed 10% drift gate due to background contention)
+## Preserved invalidated attempt summaries (failed 10% drift gate due to background contention)
 
 Per the A3 protocol ("Preserve all attempts. Never discard individual slow
-cells."), the two earlier `w=4` attempts that failed the pre/post drift gate
-under transient host contention are recorded here:
+cells."), summaries of the two earlier `w=4` attempts that failed the pre/post
+drift gate under transient host contention are preserved here (the raw per-pair
+stdout from those invalidated runs was not retained verbatim):
 
-1. **Attempt 1 (`taskset -c 0-3`, `--stage 2 --workers 4`, `f32` + `f64`):**
-   - `host_state[start]`: `Cpus_allowed_list: 0-3 | loadavg="1.47 1.40 1.59 1/1226"`
-   - `host_state[end]`: `Cpus_allowed_list: 0-3 | loadavg="2.15 1.59 1.64 4/1278"`
-   - `f32/w4`: `ref_preflight=2709.4us` -> `ref_postflight=5349.9us` (**drift `+97.46%`, INVALID**; background load contended on CPUs `0-3` starting mid-block). Rows: `mp0b3-Si128` ctrl `2544.9` ord `1.723` rea `1.027 [1.022,1.049]`; `mp0b3-Si1024` ctrl `22688.9` ord `1.734` rea `1.039 [1.036,1.044]`; `non-mace-poly` ctrl `2277.7` ord `2.032` rea `0.880 [0.854,0.912]`; `alloc 0/0/0` on all rows.
-   - `f64/w4` (in same contended window): `ref_preflight=10282.7us` -> `ref_postflight=10225.2us` (both ~2x throttled by contention on `0-3`, bimodal 69ms/91ms on Si1024). Rows: `mp0b3-Si128` ctrl `10157.5` ord `1.621` rea `1.003`; `mp0b3-Si1024` ctrl `70299.2` ord `1.400` rea `1.015`; `non-mace-poly` ctrl `4277.7` ord `2.174` rea `0.823`; `alloc 0/0/0` on all rows.
-2. **Attempt 2 (`taskset -c 0-7`, `--stage 2 --workers 4`, `f32` block only; `f64` block of this process was clean and is reported above):**
-   - `host_state[start]`: `Cpus_allowed_list: 0-7 | loadavg="2.13 1.61 1.65 29/1364"` (29 runnable threads on the host at start of `f32/w4`).
-   - `f32/w4`: `ref_preflight=5747.6us` -> `ref_postflight=2771.5us` (**drift `-51.78%`, INVALID** as the 29-thread burst subsided mid-block). Rows: `mp0b3-Si128` ctrl `5398.9` ord `1.719` rea `0.990 [0.940,1.241]` `alloc 0/0/0`; `mp0b3-Si1024` ctrl `23257.7` ord `1.699` rea `0.949 [0.879,1.250]` `alloc 0/0/0`; `non-mace-poly` ctrl `1272.0` ord `1.941` rea `1.064 [1.047,1.089]` `alloc 1/0/0` (1 transient Rayon/crossbeam deque allocation under contention).
+1. **Attempt 1 (`taskset -c 0-3 "$BIN" --stage 2 --workers 4`, `f32` + `f64`):**
+   - `host_state[start]`: `Cpus_allowed_list: 0-3 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="1.47 1.40 1.59 1/1226"`
+   - `host_state[end]`: `Cpus_allowed_list: 0-3 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="2.15 1.59 1.64 4/1278"`
+   - `f32/w4`: `ref_preflight=2709.4us` -> `ref_postflight=5349.9us` (**drift `+97.46%`, INVALID**; background load contended on CPUs `0-3` starting mid-block). Summary rows: `mp0b3-Si128` ctrl `2544.9` ord `1.723` rea `1.027 [1.022,1.049]`; `mp0b3-Si1024` ctrl `22688.9` ord `1.734` rea `1.039 [1.036,1.044]`; `non-mace-poly` ctrl `2277.7` ord `2.032` rea `0.880 [0.854,0.912]`; `alloc 0/0/0` on all rows.
+   - `f64/w4` (in same contended window): `ref_preflight=10282.7us` -> `ref_postflight=10225.2us` (both ~2x throttled by contention on `0-3`, bimodal 69ms/91ms on Si1024). Summary rows: `mp0b3-Si128` ctrl `10157.5` ord `1.621` rea `1.003`; `mp0b3-Si1024` ctrl `70299.2` ord `1.400` rea `1.015`; `non-mace-poly` ctrl `4277.7` ord `2.174` rea `0.823`; `alloc 0/0/0` on all rows.
+2. **Attempt 2 (`taskset -c 0-7 "$BIN" --stage 2 --workers 4`, `f32` block only; the subsequent `f64` block of this same process passed drift at `-0.04%` and is reported in full under `Run W4-f64` above):**
+   - `host_state[start]` (process start): `Cpus_allowed_list: 0-7 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="2.13 1.61 1.65 29/1364"` (29 runnable threads on the host at start of `f32/w4`).
+   - `host_state[end]` (process end, after `f64/w4`): `Cpus_allowed_list: 0-7 | smt_active=0 | governor=powersave | intel_no_turbo=1 | loadavg="3.02 1.92 1.75 2/1238"`.
+   - `f32/w4`: `ref_preflight=5747.6us` -> `ref_postflight=2771.5us` (**drift `-51.78%`, INVALID** as the 29-thread burst subsided mid-block). Summary rows: `mp0b3-Si128` ctrl `5398.9` ord `1.719` rea `0.990 [0.940,1.241]` `alloc 0/0/0`; `mp0b3-Si1024` ctrl `23257.7` ord `1.699` rea `0.949 [0.879,1.250]` `alloc 0/0/0`; `non-mace-poly` ctrl `1272.0` ord `1.941` rea `1.064 [1.047,1.089]` `alloc 1/0/0` (1 transient Rayon/crossbeam deque allocation under contention).
