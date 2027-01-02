@@ -71,10 +71,11 @@
 //!   changes the speed only: the loops are auto-vectorized, which keeps the order of every
 //!   floating-point operation.
 //! - `NormRow` parameter VJP: fixed chunks of [`PARAM_CHUNK`] outer slabs (each a lane
-//!   reduction over `inner`) into caller scratch, combined in ascending chunk order. When the
-//!   call fans out across threads, tasks receive disjoint parameter-entry ranges and keep all
-//!   outer-chunk partials and the ascending merge for each entry on its owning task, preserving
-//!   the exact reduction order of the serial path.
+//!   reduction over `inner`) into caller scratch, combined in ascending chunk order. Shapes the
+//!   original schedule split over outer chunks keep that two-stage schedule; shapes where it had
+//!   a single part split across threads by disjoint parameter-entry ranges instead, each entry
+//!   keeping all outer-chunk partials and the ascending merge on its owning task. The reduction
+//!   order is identical to the serial path at every thread count.
 //!
 //! # Scratch
 //!

@@ -8,12 +8,13 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ### `strided-nn`: split `norm_row_vjp_params` by parameter entry (strided-rs#644)
 
-- Split the parallel `norm_row_vjp_params` summing pass across threads by disjoint parameter-entry
-  ranges (`axis_len`), keeping all fixed `PARAM_CHUNK` outer chunks and their ascending merge on
-  each entry's owning task so single-chunk and few-chunk shapes such as `[1024, 1024]` axis 1
-  (`outer = 1`), `[262144, 4]` axis 0 (`outer = 4`), and single long rows fan out across workers.
-- Preserve the existing serial/small path and `norm_row_scratch_len` contract when the split does
-  not apply, keeping the exact floating-point reduction order identical across thread counts.
+- Split `norm_row_vjp_params` across threads by disjoint parameter-entry ranges (`axis_len`)
+  only where the original schedule had a single part (one `PARAM_CHUNK` outer chunk, such as
+  `[1024, 1024]` axis 1, `[262144, 4]` axis 0, and single long rows), keeping all fixed outer
+  chunks and their ascending merge on each entry's owning task. Shapes the original schedule
+  split over outer chunks keep that two-stage schedule, and serial calls keep the original
+  two-stage serial walk, so the exact floating-point reduction order is identical across thread
+  counts.
 
 ### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
 
