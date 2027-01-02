@@ -4,7 +4,97 @@ Crates: `strided-traits`, `strided-view`, `strided-perm`, `strided-basic`,
 `strided-multilinear`, `strided-kernel`, `strided-fused`, `strided-nn`.
 Per-release worklogs live in `docs/worklogs/`.
 
-## Unreleased
+## 0.19.7
+
+Bump all published crates together: the seven `0.19.x` crates move to 0.19.7
+and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
+`=0.19.7` (including `strided-multilinear`'s exact `strided-basic` pin).
+
+### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+
+- Add `CastFrom`, `cast_into` / `cast_into_uninit`, the dtype-erased one-shot
+  `erased_cast_into` / `erased_cast_into_uninit` entries, and
+  `validate_real_cast_to_i32` / `validate_real_cast_to_i64` over the shared
+  explicit-cast table. Refused values return the new `CastError`: a structured
+  `RefusedValue` carrying the `f64` value for float/complex sources,
+  `RefusedInt` carrying the exact `i64` value for integer sources, both with
+  source/target dtype labels, plus a `Strided(StridedError)` wrapper.
+  `StridedError` gains no variant, so this release stays compatible with
+  0.19.6.
+- Real and complex values cast to `i32` or `i64` are range-checked by a fold
+  over contiguous runs, split through the execution token, before any write.
+- `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
+  the float casts, and nothing is written.
+
+### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
+
+- Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`
+  over any subset of axes for `f32`/`f64`/`Complex32`/`Complex64` with real
+  output. `f32` and `Complex32` accumulate in `f64` and `norm` sums squares in
+  `f64` before the square root; `f64` and `Complex64` `norm` use a scaled
+  three-bucket accumulator. `squared_norm_into` writes the squared norm into
+  caller storage and accumulates `f32`/`Complex32` in `f64`, unlike the
+  contiguous-slice `squared_norm`, which accumulates in the scalar type. Full
+  reductions split at fixed boundaries and partial reductions visit each
+  output's reduced elements in a fixed order, so results are bit-identical
+  across thread counts. Metadata and traversal allocate nothing up to the
+  inline rank.
+
+### `strided-basic` / `strided-fused`: accurate complex `expm1` and `log1p` (strided-rs#647)
+
+- Fused complex `expm1` and `log1p` use accurate implementations that keep the
+  tiny real and imaginary parts where `exp(z) - 1` or `ln(1 + z)` would round
+  to zero, handle the near-`-1` region and large-argument overflow, and follow
+  the real-component formulas used by tenferro-rs.
+
+### `strided-nn`: center the corrected cotangent in LayerNorm input VJP (strided-rs#641)
+
+- LayerNorm input VJP computes `g_c = g - xhat * mean(g * xhat)` and subtracts
+  `mean(g_c)`, instead of subtracting `mean(g)` computed before the `xhat`
+  correction. RMSNorm is unchanged.
+
+### `strided-nn`: `f32` softmax forwards sum in `f64` (strided-rs#642)
+
+- `f32` softmax and log-softmax forward sums accumulate in `f64` and narrow
+  once, matching the `f64` accumulation of the VJP; this changes `f32` results
+  on long rows and grows the strided axis forward scratch for the widened sum
+  and `softmax_row_scratch_len` for the tiled `f32` forward.
+
+### `strided-nn`: split long rows across threads at fixed chunks (strided-rs#643)
+
+- Long rows (more than `ROW_CHUNK_BYTES`, 32 KiB) split across threads at fixed
+  chunk boundaries when fewer whole units than workers exist, merging the chunk
+  partials in ascending order so results stay bitwise identical at every thread
+  count.
+
+### `strided-nn`: split long rows across threads only above 128 KiB (strided-rs#661)
+
+- Rows between 32 KiB and 128 KiB stay on the whole-unit path; longer rows split
+  at the fixed 32 KiB chunks. Results remain bitwise identical at every thread
+  count.
+
+### `strided-nn`: one-pass LayerNorm input VJP reduction sums (strided-rs#650)
+
+- LayerNorm input VJP accumulates the three reduction sums (`mean(g)`,
+  `mean(g * xhat)`, `mean(xhat)`) in one pass on contiguous long rows, tiled
+  long rows, and the split path; contiguous norm, fused `norm_silu` and short
+  contiguous rows use `lane_sum3`, and short tiled rows accumulate per-column
+  sums in one pass. RMSNorm keeps its single sum. #646's semantics and #641's
+  large-offset accuracy are preserved (no test or tolerance loosened), and
+  results stay bitwise identical across thread counts (serial vs split) and
+  between fused `norm_silu` and composed norm + silu.
+- Five `f64` rows stay 5-6 % slower than the pre-#656 two-pass baseline and are
+  accepted: 16384-element rows at 1, 4 and 8 threads (1.053-1.055) and
+  1M-element rows at 4 and 8 threads (1.052 and 1.058). Faster elsewhere:
+  short rows 0.73 (`f32`) / 0.87 (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows
+  0.75/0.68/0.74 at 1/4/8 threads, `f64` 1M rows 0.89 at 1 thread.
+
+### `strided-nn`: L1-strip-mine log-softmax VJP exp staging and split dispatch (strided-rs#663)
+
+- Log-softmax VJP stages `exp` in an L1-resident buffer (1 KiB per chunk, 2 KiB
+  batches for narrow rows, a 4 KiB task stride), pads the tiled staging buffer
+  against 4 KiB aliasing, and routes the VJP through the split-row dispatch.
+  Scratch sizes for log-softmax VJP follow the new staging buffers.
 
 ### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
 
@@ -40,51 +130,24 @@ Per-release worklogs live in `docs/worklogs/`.
 - Results are the same bits, and the public API is unchanged. `scratch_len` shrinks
   to one tile slot per named segment, and to no tiles on the scalar loop.
 
-### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
+### `strided-multilinear`: direct force VJP example (strided-rs#668)
 
-- Add `norm`, `norm_into`, `abs_sum`, `abs_sum_into` and `squared_norm_into`
-  over any subset of axes for `f32`/`f64`/`Complex32`/`Complex64` with real
-  output. `f32` and `Complex32` accumulate in `f64` and `norm` sums squares in
-  `f64` before the square root; `f64` and `Complex64` `norm` use a scaled
-  three-bucket accumulator. `squared_norm_into` writes the squared norm into
-  caller storage and accumulates `f32`/`Complex32` in `f64`, unlike the
-  contiguous-slice `squared_norm`, which accumulates in the scalar type. Full
-  reductions split at fixed boundaries and partial reductions visit each
-  output's reduced elements in a fixed order, so results are bit-identical
-  across thread counts. Metadata and traversal allocate nothing up to the
-  inline rank.
+- Add the runnable `direct_force` example and fixture: for a fixed output
+  cotangent it computes `bar_X`, `bar_Y` and the W-mediated scalar `bar_r` in
+  one descriptor with `W'` as an input (no per-edge `bar_W` tensor), checked
+  against an independent `f64` reference and the directional identity. Tests
+  cover `f32`/`f64`, one and four workers, `execute_into`/`execute_acc`, compact
+  radial rows, batched weights, empty inputs and a sender run longer than
+  `BLOCK_ROWS`.
 
-### `strided-basic` / `strided-kernel`: checked dtype cast (strided-rs#654)
+### Tests and docs
 
-- Add `CastFrom`, `cast_into` / `cast_into_uninit`, the dtype-erased one-shot
-  `erased_cast_into` / `erased_cast_into_uninit` entries, and
-  `validate_real_cast_to_i32` / `validate_real_cast_to_i64` over the shared
-  explicit-cast table. Refused values return the new `CastError`: a structured
-  `RefusedValue` carrying the `f64` value for float/complex sources,
-  `RefusedInt` carrying the exact `i64` value for integer sources, both with
-  source/target dtype labels, plus a `Strided(StridedError)` wrapper.
-  `StridedError` gains no variant, so the next release stays compatible with
-  0.19.6.
-- Real and complex values cast to `i32` or `i64` are range-checked by a fold
-  over contiguous runs, split through the execution token, before any write.
-- `i64 -> i32` no longer wraps silently: an out-of-range value is refused like
-  the float casts, and nothing is written.
-
-### `strided-nn`: one-pass LayerNorm input VJP reduction sums (strided-rs#650)
-
-- LayerNorm input VJP accumulates the three reduction sums (`mean(g)`,
-  `mean(g * xhat)`, `mean(xhat)`) in one pass on contiguous long rows, tiled
-  long rows, and the split path; contiguous norm, fused `norm_silu` and short
-  contiguous rows use `lane_sum3`, and short tiled rows accumulate per-column
-  sums in one pass. RMSNorm keeps its single sum. #646's semantics and #641's
-  large-offset accuracy are preserved (no test or tolerance loosened), and
-  results stay bitwise identical across thread counts (serial vs split) and
-  between fused `norm_silu` and composed norm + silu.
-- Five `f64` rows stay 5-6 % slower than the pre-#656 two-pass baseline and are
-  accepted: 16384-element rows at 1, 4 and 8 threads (1.053-1.055) and
-  1M-element rows at 4 and 8 threads (1.052 and 1.058). Faster elsewhere:
-  short rows 0.73 (`f32`) / 0.87 (`f64`), `f32` 16384 rows 0.93, `f32` 1M rows
-  0.75/0.68/0.74 at 1/4/8 threads, `f64` 1M rows 0.89 at 1 thread.
+- `strided-nn` (strided-rs#651): the row norm reference helper centers the
+  corrected cotangent to match #646.
+- `strided-basic` (strided-rs#658): allow one ulp of platform libm in the `f32`
+  `log1p(-inf)` pi test.
+- `strided-basic` (strided-rs#665): record the owner-accepted norm cells in the
+  #648 worklog.
 
 ## 0.19.6
 
