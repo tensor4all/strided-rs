@@ -116,6 +116,20 @@ and `strided-multilinear` to 0.1.4, with every internal dependency pinned to
   those operands hold more than two segments per path, the operation keeps the
   scalar loop and the old figure.
 
+### `strided-multilinear`: pack only the segments the paths name (strided-rs#672)
+
+- An operation with lane-strided inputs copies only the segments its paths name
+  into the lane kernel's tiles, instead of every segment of the buffer. Few paths
+  over many lane-strided segments no longer slow down with the segment count.
+- An operation of one to three inputs compares, at compile time, the work of those
+  copies with the scalar work its paths save, and keeps the scalar loop when packing
+  would lose: a few paths over a few lanes.
+- An operation of four inputs keeps its limit: the scalar loop when its packed
+  buffers hold more than two segments per path. All segments of those buffers count,
+  also the ones no path names and the replay no longer copies.
+- Results are the same bits, and the public API is unchanged. `scratch_len` shrinks
+  to one tile slot per named segment, and to no tiles on the scalar loop.
+
 ### `strided-multilinear`: direct force VJP example (strided-rs#668)
 
 - Add the runnable `direct_force` example and fixture: for a fixed output
