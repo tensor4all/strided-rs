@@ -1827,8 +1827,8 @@ fn accum_param_chunk_range<T: Real>(
 /// original two-stage schedule split over outer chunks keep that schedule unchanged; shapes where
 /// it had a single part (one outer chunk, such as `[1024, 1024]` axis 1, `[262144, 4]` axis 0,
 /// or a single long row) split across threads by disjoint parameter-entry ranges instead, each
-/// entry keeping its chunk partials and ascending merge on the owning task. Serial calls (width
-/// 1) and shapes with a single parameter block keep the original two-stage serial walk. Every
+/// entry keeping its chunk partials and ascending merge on the owning task. Serial calls and
+/// shapes with a single parameter block keep the original two-stage serial walk. Every
 /// parameter entry therefore executes the exact same floating-point summation order at every
 /// thread count, so finite values, signed zeros, and infinities are bit-identical across thread
 /// counts and `NaN`s propagate identically (Rust / IEEE 754 does not specify canonical `NaN` bit
