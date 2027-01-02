@@ -2,7 +2,7 @@
 
 use core::mem::MaybeUninit;
 
-use strided_basic::execution::{KernelClass, SendPtr};
+use strided_basic::execution::{tree_width, KernelClass, SendPtr};
 use strided_basic::Exec;
 
 use super::softmax::row_sum;
@@ -15,7 +15,8 @@ use crate::error::NormError;
 use crate::real::{lane_sum, lane_sum3, Real};
 
 const CLASS: KernelClass = KernelClass::Reduce;
-/// Columns (`j`) per task when the parameter-VJP chunk partials are combined.
+/// Columns (`j`) per block when splitting contiguous (`inner == 1`) `norm_row_vjp_params` across
+/// parameter entries.
 const COLUMN_BLOCK: usize = 64;
 
 /// Scratch elements one task of `entry` needs in whole-unit mode (forward and input VJP).
@@ -1765,14 +1766,76 @@ fn split_tiled_norm_vjp_input<T: Real>(
 
 // ---------------------------------------------------------------------- VJP params
 
+/// Accumulate outer slabs `o0..o1` of a parameter-VJP chunk for parameter entries `j0..j1` into
+/// already-initialized `pw` and `pb` slices (each of length `j1 - j0`, when `Some`).
+#[allow(clippy::too_many_arguments)]
+fn accum_param_chunk_range<T: Real>(
+    inner: usize,
+    n: usize,
+    x: &[T],
+    mean: Option<&[T]>,
+    inv: &[T],
+    dy: &[T],
+    o0: usize,
+    o1: usize,
+    j0: usize,
+    j1: usize,
+    mut pw: Option<&mut [T]>,
+    mut pb: Option<&mut [T]>,
+) {
+    for o in o0..o1 {
+        if inner == 1 {
+            // One row per slab: the lane reduction over `inner` is its single term,
+            // so accumulate along `j` directly (vectorizable, same values).
+            let (m, s) = (mean.map_or(T::ZERO, |m| m[o]), inv[o]);
+            let base = o * n;
+            let (xr, gr) = (&x[base + j0..base + j1], &dy[base + j0..base + j1]);
+            if let Some(p) = pw.as_deref_mut() {
+                for ((a, &g), &v) in p.iter_mut().zip(gr).zip(xr) {
+                    *a += g * ((v - m) * s);
+                }
+            }
+            if let Some(p) = pb.as_deref_mut() {
+                for (a, &g) in p.iter_mut().zip(gr) {
+                    *a += g;
+                }
+            }
+            continue;
+        }
+        let r = o * inner;
+        for k in 0..(j1 - j0) {
+            let j = j0 + k;
+            let at = inner * (j + n * o);
+            if let Some(p) = pw.as_deref_mut() {
+                p[k] += lane_sum(inner, |i| {
+                    let m = mean.map_or(T::ZERO, |m| m[r + i]);
+                    dy[at + i] * ((x[at + i] - m) * inv[r + i])
+                });
+            }
+            if let Some(p) = pb.as_deref_mut() {
+                p[k] += lane_sum(inner, |i| dy[at + i]);
+            }
+        }
+    }
+}
+
 /// Parameter VJP of [`norm_row_forward`]: overwrites `dweight[j] = sum dy * xhat` and
 /// `dbias[j] = sum dy`, summed over every `(i, o)`.
 ///
 /// The sum runs in fixed chunks of [`PARAM_CHUNK`] outer slabs (each slab a lane reduction
-/// over `inner`) into `scratch`, then the chunks are added in ascending order, so the result
-/// does not depend on the thread count. `scratch` is sized by [`norm_row_scratch_len`] with
-/// [`NormEntry::VjpParams`] (half of it when only one output is requested) and may be
-/// uninitialized. An empty `inner * outer` writes zeros.
+/// over `inner`) into `scratch`, then the chunks are added in ascending order. Shapes that the
+/// original two-stage schedule split over outer chunks keep that schedule unchanged; shapes where
+/// it had a single part (one outer chunk, such as `[1024, 1024]` axis 1, `[262144, 4]` axis 0,
+/// or a single long row) split across threads by disjoint parameter-entry ranges instead, each
+/// entry keeping its chunk partials and ascending merge on the owning task. Serial calls and
+/// shapes with a single parameter block keep the original two-stage serial walk. Every
+/// parameter entry therefore executes the exact same floating-point summation order at every
+/// thread count, so finite values, signed zeros, and infinities are bit-identical across thread
+/// counts and `NaN`s propagate identically (Rust / IEEE 754 does not specify canonical `NaN` bit
+/// payloads across targets or codegen).
+/// `scratch` is sized by [`norm_row_scratch_len`] with [`NormEntry::VjpParams`] (half of it
+/// when only one output is requested) and may be uninitialized. An empty `inner * outer` writes
+/// zeros.
 ///
 /// # Errors
 ///
@@ -1817,96 +1880,168 @@ pub fn norm_row_vjp_params<T: RowFloat>(
         return Ok(());
     }
     let inv = stats.inv;
-    let (n, inner) = (shape.axis_len, shape.inner);
-    let chunks = shape.outer.div_ceil(PARAM_CHUNK);
+    let (n, inner, outer) = (shape.axis_len, shape.inner, shape.outer);
+    let chunks = outer.div_ceil(PARAM_CHUNK);
     let plane = chunks * n;
     let (has_w, has_b) = (dweight.is_some(), dbias.is_some());
     let b_off = if has_w { plane } else { 0 };
     let s_ptr = SendPtr(scratch.as_mut_ptr());
 
-    // Stage 1: one partial per chunk of outer slabs; slabs in order, `i` in eight lanes.
-    let stage1 = run_units(
-        chunks,
-        len,
-        CLASS,
-        0,
-        0,
-        exec.reborrow(),
-        false,
-        |_, c0, c1| {
-            for c in c0..c1 {
-                // SAFETY: `scratch.len() >= planes * chunks * n` (checked) and `c < chunks`; chunk
-                // `c` belongs to one task, and the weight and bias planes are disjoint.
-                let mut pw = has_w.then(|| fill(unsafe { slots(s_ptr, c * n, n) }, T::ZERO));
-                let mut pb =
-                    has_b.then(|| fill(unsafe { slots(s_ptr, b_off + c * n, n) }, T::ZERO));
-                for o in c * PARAM_CHUNK..((c + 1) * PARAM_CHUNK).min(shape.outer) {
-                    if inner == 1 {
-                        // One row per slab: the lane reduction over `inner` is its single term,
-                        // so accumulate along `j` directly (vectorizable, same values).
-                        let (m, s) = (mean.map_or(T::ZERO, |m| m[o]), inv[o]);
-                        let (xr, gr) = (&x[o * n..(o + 1) * n], &dy[o * n..(o + 1) * n]);
-                        if let Some(p) = pw.as_deref_mut() {
-                            for ((a, &g), &v) in p.iter_mut().zip(gr).zip(xr) {
-                                *a += g * ((v - m) * s);
+    let j_block = if inner == 1 { COLUMN_BLOCK } else { 1 };
+    let j_blocks = n.div_ceil(j_block);
+    let width = split_width(&exec, CLASS.estimate(len), 1);
+    let old_split = chunks > 1 && tree_width(&exec, CLASS, len).get() > 1;
+    let new_width = width.min(j_blocks);
+
+    // Restore the original two-stage schedule wherever it split over outer chunks, and use it
+    // as the serial path whenever no parameter-entry split applies (width 1 or one block).
+    if width <= 1 || old_split || new_width <= 1 {
+        // Stage 1: one partial per chunk of outer slabs; slabs in order, `i` in eight lanes.
+        let stage1 = run_units(
+            chunks,
+            len,
+            CLASS,
+            0,
+            0,
+            exec.reborrow(),
+            false,
+            |_, c0, c1| {
+                for c in c0..c1 {
+                    // SAFETY: `scratch.len() >= planes * chunks * n` (checked) and `c < chunks`;
+                    // chunk `c` belongs to one task, and the weight and bias planes are disjoint.
+                    let mut pw = has_w.then(|| fill(unsafe { slots(s_ptr, c * n, n) }, T::ZERO));
+                    let mut pb =
+                        has_b.then(|| fill(unsafe { slots(s_ptr, b_off + c * n, n) }, T::ZERO));
+                    for o in c * PARAM_CHUNK..((c + 1) * PARAM_CHUNK).min(shape.outer) {
+                        if inner == 1 {
+                            // One row per slab: the lane reduction over `inner` is its single
+                            // term, so accumulate along `j` directly (vectorizable, same values).
+                            let (m, s) = (mean.map_or(T::ZERO, |m| m[o]), inv[o]);
+                            let (xr, gr) = (&x[o * n..(o + 1) * n], &dy[o * n..(o + 1) * n]);
+                            if let Some(p) = pw.as_deref_mut() {
+                                for ((a, &g), &v) in p.iter_mut().zip(gr).zip(xr) {
+                                    *a += g * ((v - m) * s);
+                                }
                             }
-                        }
-                        if let Some(p) = pb.as_deref_mut() {
-                            for (a, &g) in p.iter_mut().zip(gr) {
-                                *a += g;
+                            if let Some(p) = pb.as_deref_mut() {
+                                for (a, &g) in p.iter_mut().zip(gr) {
+                                    *a += g;
+                                }
                             }
+                            continue;
                         }
-                        continue;
-                    }
-                    let r = o * inner;
-                    for j in 0..n {
-                        let at = inner * (j + n * o);
-                        if let Some(p) = pw.as_deref_mut() {
-                            p[j] += lane_sum(inner, |i| {
-                                let m = mean.map_or(T::ZERO, |m| m[r + i]);
-                                dy[at + i] * ((x[at + i] - m) * inv[r + i])
-                            });
-                        }
-                        if let Some(p) = pb.as_deref_mut() {
-                            p[j] += lane_sum(inner, |i| dy[at + i]);
+                        let r = o * inner;
+                        for j in 0..n {
+                            let at = inner * (j + n * o);
+                            if let Some(p) = pw.as_deref_mut() {
+                                p[j] += lane_sum(inner, |i| {
+                                    let m = mean.map_or(T::ZERO, |m| m[r + i]);
+                                    dy[at + i] * ((x[at + i] - m) * inv[r + i])
+                                });
+                            }
+                            if let Some(p) = pb.as_deref_mut() {
+                                p[j] += lane_sum(inner, |i| dy[at + i]);
+                            }
                         }
                     }
                 }
-            }
-        },
-    );
-    debug_assert!(stage1.is_ok(), "no per-task scratch");
+            },
+        );
+        debug_assert!(stage1.is_ok(), "no per-task scratch");
 
-    // Stage 2: chunks combined in ascending order, one column block per unit.
+        // Stage 2: chunks combined in ascending order, one column block per unit.
+        let dw_ptr = dweight.map(|d| SendPtr(d.as_mut_ptr()));
+        let db_ptr = dbias.map(|d| SendPtr(d.as_mut_ptr()));
+        let blocks = n.div_ceil(COLUMN_BLOCK);
+        let stage2 = run_units(
+            blocks,
+            plane * planes,
+            CLASS,
+            0,
+            0,
+            exec,
+            false,
+            |_, b0, b1| {
+                let (j0, j1) = (b0 * COLUMN_BLOCK, (b1 * COLUMN_BLOCK).min(n));
+                for (out, off) in [(dw_ptr, 0), (db_ptr, b_off)] {
+                    let Some(out) = out else { continue };
+                    // SAFETY: the outputs have `n` elements (checked), `j0..j1 <= n`, and column
+                    // blocks are disjoint across tasks.
+                    let dst =
+                        unsafe { core::slice::from_raw_parts_mut(out.as_ptr().add(j0), j1 - j0) };
+                    dst.fill(T::ZERO);
+                    for c in 0..chunks {
+                        // SAFETY: stage 1 has joined and initialized every partial; stage 2 only
+                        // reads.
+                        let part = unsafe { init(slots(s_ptr, off + c * n + j0, j1 - j0)) };
+                        for (a, &v) in dst.iter_mut().zip(part.iter()) {
+                            *a += v;
+                        }
+                    }
+                }
+            },
+        );
+        debug_assert!(stage2.is_ok(), "no per-task scratch");
+        return Ok(());
+    }
+
+    // New parameter-entry split: the original schedule had a single outer part. Each task owns a
+    // disjoint parameter range `j0..j1`, accumulates every fixed `PARAM_CHUNK` outer chunk for
+    // that range into its disjoint slice of `scratch`, and merges the chunk partials in ascending
+    // chunk order into `dweight`/`dbias`.
     let dw_ptr = dweight.map(|d| SendPtr(d.as_mut_ptr()));
     let db_ptr = dbias.map(|d| SendPtr(d.as_mut_ptr()));
-    let blocks = n.div_ceil(COLUMN_BLOCK);
-    let stage2 = run_units(
-        blocks,
-        plane * planes,
-        CLASS,
-        0,
-        0,
-        exec,
-        false,
-        |_, b0, b1| {
-            let (j0, j1) = (b0 * COLUMN_BLOCK, (b1 * COLUMN_BLOCK).min(n));
-            for (out, off) in [(dw_ptr, 0), (db_ptr, b_off)] {
-                let Some(out) = out else { continue };
-                // SAFETY: the outputs have `n` elements (checked), `j0..j1 <= n`, and column
-                // blocks are disjoint across tasks.
-                let dst = unsafe { core::slice::from_raw_parts_mut(out.as_ptr().add(j0), j1 - j0) };
-                dst.fill(T::ZERO);
-                for c in 0..chunks {
-                    // SAFETY: stage 1 has joined and initialized every partial; stage 2 only reads.
-                    let part = unsafe { init(slots(s_ptr, off + c * n + j0, j1 - j0)) };
-                    for (a, &v) in dst.iter_mut().zip(part.iter()) {
-                        *a += v;
-                    }
+    run_flat_units(j_blocks, new_width, exec, false, |_, b0, b1| {
+        let j0 = b0 * j_block;
+        let j1 = (b1 * j_block).min(n);
+        let w = j1 - j0;
+        // SAFETY: `dweight`/`dbias` have `n` elements (checked), `j0 < j1 <= n`, and parameter
+        // block ranges `b0..b1` are disjoint across tasks.
+        let mut dw =
+            dw_ptr.map(|p| unsafe { core::slice::from_raw_parts_mut(p.as_ptr().add(j0), w) });
+        let mut db =
+            db_ptr.map(|p| unsafe { core::slice::from_raw_parts_mut(p.as_ptr().add(j0), w) });
+        if let Some(dst) = dw.as_deref_mut() {
+            dst.fill(T::ZERO);
+        }
+        if let Some(dst) = db.as_deref_mut() {
+            dst.fill(T::ZERO);
+        }
+        for c in 0..chunks {
+            // SAFETY: `chunks >= 1`, `scratch.len() >= planes * chunks * n >= planes * n`
+            // (checked), `j0 < j1 <= n`, parameter ranges `j0..j1` are disjoint across tasks, and
+            // the weight and bias planes are disjoint (`b_off == plane` when both are present).
+            // Each task reuses its own `j0..j1` scratch slice across chunks `0..chunks`, merging
+            // each chunk partial in ascending order immediately after accumulating it.
+            let mut pw = has_w.then(|| fill(unsafe { slots(s_ptr, j0, w) }, T::ZERO));
+            let mut pb = has_b.then(|| fill(unsafe { slots(s_ptr, b_off + j0, w) }, T::ZERO));
+            let o0 = c * PARAM_CHUNK;
+            let o1 = (o0 + PARAM_CHUNK).min(outer);
+            accum_param_chunk_range(
+                inner,
+                n,
+                x,
+                mean,
+                inv,
+                dy,
+                o0,
+                o1,
+                j0,
+                j1,
+                pw.as_deref_mut(),
+                pb.as_deref_mut(),
+            );
+            if let (Some(dst), Some(part)) = (dw.as_deref_mut(), pw.as_deref()) {
+                for (a, &v) in dst.iter_mut().zip(part.iter()) {
+                    *a += v;
                 }
             }
-        },
-    );
-    debug_assert!(stage2.is_ok(), "no per-task scratch");
+            if let (Some(dst), Some(part)) = (db.as_deref_mut(), pb.as_deref()) {
+                for (a, &v) in dst.iter_mut().zip(part.iter()) {
+                    *a += v;
+                }
+            }
+        }
+    });
     Ok(())
 }

@@ -6,6 +6,16 @@ Per-release worklogs live in `docs/worklogs/`.
 
 ## Unreleased
 
+### `strided-nn`: split `norm_row_vjp_params` by parameter entry (strided-rs#644)
+
+- Split `norm_row_vjp_params` across threads by disjoint parameter-entry ranges (`axis_len`)
+  only where the original schedule had a single part (one `PARAM_CHUNK` outer chunk, such as
+  `[1024, 1024]` axis 1, `[262144, 4]` axis 0, and single long rows), keeping all fixed outer
+  chunks and their ascending merge on each entry's owning task. Shapes the original schedule
+  split over outer chunks keep that two-stage schedule, and serial calls keep the original
+  two-stage serial walk, so the exact floating-point reduction order is identical across thread
+  counts.
+
 ### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
 
 - Add private benchmark candidates and focused tests for a fused scaled-SiLU
