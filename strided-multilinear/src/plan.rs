@@ -69,11 +69,14 @@
 //! The lane loop runs `u` lanes of one path at a time through the dispatched
 //! kernel in [`crate::simd`]. An input's lanes must be unit-stride for that; an
 //! input whose lane extent is `u` but whose lane stride is not 1 is *packed*:
-//! per batch point the replay copies its `[num_segments, u]` row block into a
-//! contiguous tile in the caller's scratch, and the plan stores its path offsets
-//! in tile space (`segment_id * u`) instead of buffer space. An input with lane
-//! extent 1 is a splat: one value broadcast over the `u` lanes, the same read the
-//! scalar replay did.
+//! per batch point the replay copies the segments the operation's paths name into
+//! a contiguous tile in the caller's scratch, one slot of `u` lanes each, and the
+//! plan stores the path offsets in tile space (`slot * u`) instead of buffer
+//! space. When the copies are expected to cost more than the lane kernel saves, the
+//! operation replays the scalar loop on the buffer itself (`pack_cost` for one to
+//! three inputs, `MAX_PACKED_SEGMENTS_PER_PATH` for four). An input with lane extent
+//! 1 is a splat: one value broadcast over the `u` lanes, the same read the scalar
+//! replay did.
 
 use core::ops::{Add, Mul, Range};
 
@@ -82,7 +85,9 @@ use strided_basic::execution::is_injective_layout;
 use strided_basic::{Result as StridedResult, StridedError};
 
 use crate::error::SegPolyError;
-use crate::spec::{IndexMode, Layout, ModeKind, Spec};
+use crate::spec::{IndexMode, Layout, ModeKind, Path, Spec};
+
+use pack_cost::packing_pays;
 
 /// Rows in one fixed reduction block.
 ///
@@ -112,16 +117,17 @@ const MAX_LANE_INPUTS: usize = 4;
 ///
 /// The rule holds for every four-input operation that has a packed input (full
 /// lane extent, lane stride neither 0 nor 1), whatever its path count. The
-/// segments count once per operand occurrence, so a buffer named three times
-/// counts three times. With no packed input the count is 0 and the operation
-/// always takes the kernel, as one to three inputs do whatever they pack.
+/// count is of the buffer's segments, once per operand occurrence, so a buffer named
+/// three times counts three times. With no packed input the count is 0 and the operation
+/// always takes the kernel. One to three inputs are decided by [`pack_cost`]
+/// instead.
 ///
-/// The replay packs every segment of such an input at every batch point, while the
-/// scalar loop reads only the segments the paths name. Without the rule, one path
-/// over four packed inputs of 64 segments and 128 lanes ran 37x (`f32`) and 61x
-/// (`f64`) slower than the scalar loop (strided-rs#666). Packing a lane costs about
-/// a third of the scalar loop's four-input lane at worst, so two segments per path
-/// is below break-even. The results are the same bits on both routes.
+/// The limit was measured when the replay packed every segment of such an input: one
+/// path over four packed inputs of 64 segments and 128 lanes ran 37x (`f32`) and 61x
+/// (`f64`) slower than the scalar loop (strided-rs#666). The replay now packs only the
+/// segments the paths name (strided-rs#672), so the limit keeps more operations on the
+/// scalar loop than it has to; four inputs have not been measured again. The results
+/// are the same bits on both routes.
 const MAX_PACKED_SEGMENTS_PER_PATH: usize = 2;
 
 /// Outputs one plan may have; see [`MAX_INPUTS`].
@@ -243,13 +249,26 @@ struct OpPlan {
     /// Per output segment: one past the last local path index.
     seg_ends: Vec<u32>,
     /// Whether the replay runs this operation's lanes through the dispatched
-    /// kernel: one to three inputs always, four unless they pack more than
-    /// [`MAX_PACKED_SEGMENTS_PER_PATH`] segments per path. The others take the
-    /// general scalar path in `accumulate`.
+    /// kernel: up to [`MAX_LANE_INPUTS`] inputs, unless packing them costs more than
+    /// the kernel saves ([`pack_cost::packing_pays`] for one to three inputs,
+    /// [`MAX_PACKED_SEGMENTS_PER_PATH`] for four). The others take the general
+    /// scalar path in `accumulate`.
     lanes: bool,
     /// Bit `t` set when input `t` has lane extent 1, so its value for a path is
     /// one scalar broadcast over the lane axis rather than `u` lanes.
     splat_mask: u32,
+    /// Bit `t` set when operand `t` is packed and the paths name every segment of
+    /// its buffer. Its tile is then the whole `[segments, u]` block in buffer order,
+    /// which the replay copies with the old whole-block loop.
+    full_mask: u32,
+    /// The segments the replay copies into the packed operands' tiles, in
+    /// increasing order, one slot of `u` lanes each, as ranges of consecutive ids,
+    /// concatenated over the operands. Operand `t`'s runs are
+    /// `tiles[tile_offsets[t]..tile_offsets[t + 1]]`; empty when it is not packed.
+    tiles: Vec<Range<u64>>,
+    /// Per input: start of its runs in [`Self::tiles`], with one past the last at
+    /// the operation's arity.
+    tile_offsets: [u32; MAX_LANE_INPUTS + 1],
     /// Scratch elements this operation's packed input tiles need at one batch
     /// point (0 when every input is lane-contiguous or a splat).
     pack_elems: usize,
@@ -634,23 +653,45 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             // The lane kernel takes one to `MAX_LANE_INPUTS` inputs; the others
             // keep the general scalar loop, and they are also the ones that must
             // not have their offsets rewritten (see `tiled` below).
-            let packed_segments = op_inputs
+            //
+            // A packed operand's tile holds the segments the paths name through it,
+            // so the copies are bounded by the path count, not by the buffer.
+            let packs = op_inputs.len() <= MAX_LANE_INPUTS;
+            let mut named: Vec<Vec<u32>> = op_inputs
                 .iter()
-                .filter(|&&input| packed[input as usize])
-                .fold(0usize, |sum, &input| {
-                    sum.saturating_add(dims[input as usize][1])
-                });
+                .enumerate()
+                .map(|(position, &input)| {
+                    if packs && packed[input as usize] {
+                        named_segments(op_paths, position)
+                    } else {
+                        Vec::new()
+                    }
+                })
+                .collect();
+            // Packing gate: an operation leaves the kernel when the copies cost more
+            // than its paths save. Inputs read in place and splats do not count.
             let lanes = match op_inputs.len() {
-                1..=3 => true,
-                // Packing gate: a four-input operation leaves the kernel when its
-                // packed inputs hold more than two segments per path, because the
-                // replay would copy them all at every batch point. Inputs read in
-                // place and splats do not count. One to three inputs are not gated.
+                1..=3 => packing_pays(
+                    op_inputs.len(),
+                    op_paths.len(),
+                    u,
+                    core::mem::size_of::<T>(),
+                    named.iter().map(Vec::len).sum(),
+                ),
                 MAX_LANE_INPUTS => {
-                    packed_segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
+                    let segments = op_inputs
+                        .iter()
+                        .filter(|&&input| packed[input as usize])
+                        .fold(0usize, |sum, &input| {
+                            sum.saturating_add(dims[input as usize][1])
+                        });
+                    segments <= op_paths.len().saturating_mul(MAX_PACKED_SEGMENTS_PER_PATH)
                 }
                 _ => false,
             };
+            if !lanes {
+                named.iter_mut().for_each(Vec::clear);
+            }
 
             // `sort_paths(-1)`: stable, by the output segment id.
             let mut order: Vec<usize> = (0..op_paths.len()).collect();
@@ -669,22 +710,27 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                         break;
                     }
                     path_coeffs.push(T::from_coefficient(path.coefficient));
-                    for (buffer, &segment_id) in operation.buffers.iter().zip(path.segments.iter())
+                    for (position, (&buffer, &segment_id)) in operation
+                        .buffers
+                        .iter()
+                        .zip(path.segments.iter())
+                        .enumerate()
                     {
-                        let buffer_usize = *buffer as usize;
-                        // A packed input's tile has lane stride 1 and segment
-                        // stride `u`, so its offsets live in tile space. Only an
-                        // operation the replay runs through the lane kernel packs,
-                        // so only its offsets may be rewritten; a deeper operation
-                        // falls back to the scalar loop and reads the buffer it
-                        // names, with the buffer's own segment stride.
-                        let tiled = lanes && packed.get(buffer_usize).copied().unwrap_or(false);
-                        let stride = if tiled {
-                            u as isize
-                        } else {
-                            strides[buffer_usize][1]
+                        // A packed operand's tile has lane stride 1 and one slot of
+                        // `u` lanes per named segment, so its offsets live in tile
+                        // space. Only an operation the replay runs through the lane
+                        // kernel packs, so only its offsets may be rewritten; any
+                        // other reads the buffer it names, with the buffer's own
+                        // segment stride. The output is never packed.
+                        let tile = named.get(position).filter(|tile| !tile.is_empty());
+                        let (slot, stride) = match tile {
+                            Some(tile) => {
+                                let slot = tile.partition_point(|&segment| segment < segment_id);
+                                (slot as isize, u as isize)
+                            }
+                            None => (segment_id as isize, strides[buffer as usize][1]),
                         };
-                        let offset = (segment_id as isize)
+                        let offset = slot
                             .checked_mul(stride)
                             .ok_or(StridedError::OffsetOverflow)?;
                         path_offsets.push(offset);
@@ -695,21 +741,42 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
             }
 
             let mut splat_mask = 0u32;
+            let mut full_mask = 0u32;
             let mut pack_elems = 0usize;
             for (position, &input) in op_inputs.iter().enumerate() {
                 if splat[input as usize] {
                     splat_mask |= 1 << position;
                 }
+                // Every segment named means the named tile is the whole buffer block,
+                // so the old whole-block copy produces it without a run list.
+                if lanes
+                    && packed[input as usize]
+                    && named[position].len() == dims[input as usize][1]
+                {
+                    full_mask |= 1 << position;
+                }
                 // Counted per occurrence, as the replay packs: an operand that
                 // repeats a buffer gets its own tile.
-                if lanes && packed[input as usize] {
-                    let tile = dims[input as usize][1]
-                        .checked_mul(u)
-                        .ok_or(StridedError::OffsetOverflow)?;
-                    pack_elems = pack_elems
-                        .checked_add(tile)
-                        .ok_or(StridedError::OffsetOverflow)?;
+                let tile = named[position]
+                    .len()
+                    .checked_mul(u)
+                    .ok_or(StridedError::OffsetOverflow)?;
+                pack_elems = pack_elems
+                    .checked_add(tile)
+                    .ok_or(StridedError::OffsetOverflow)?;
+            }
+            let mut tiles = Vec::new();
+            let mut tile_offsets = [0u32; MAX_LANE_INPUTS + 1];
+            if lanes {
+                for (position, segments) in named.iter().enumerate() {
+                    tile_offsets[position] =
+                        u32::try_from(tiles.len()).map_err(|_| StridedError::OffsetOverflow)?;
+                    if full_mask & (1 << position) == 0 {
+                        tiles.extend(runs(segments));
+                    }
                 }
+                tile_offsets[named.len()] =
+                    u32::try_from(tiles.len()).map_err(|_| StridedError::OffsetOverflow)?;
             }
             ops.push(OpPlan {
                 out,
@@ -720,6 +787,9 @@ impl<T: SegPolyElem> SegPolyPlan<T> {
                 seg_ends,
                 lanes,
                 splat_mask,
+                full_mask,
+                tiles,
+                tile_offsets,
                 pack_elems,
             });
         }
@@ -1003,6 +1073,23 @@ fn zero_u32(len: usize) -> StridedResult<Vec<u32>> {
     Ok(table)
 }
 
+/// The segments the paths name through the operand at `position`, increasing.
+fn named_segments(paths: &[Path<'_>], position: usize) -> Vec<u32> {
+    let mut named: Vec<u32> = paths.iter().map(|path| path.segments[position]).collect();
+    named.sort_unstable();
+    named.dedup();
+    named
+}
+
+/// Increasing segment ids as ranges of consecutive ones. `u64`, so that the end of a
+/// range holding `u32::MAX` is representable.
+fn runs(segments: &[u32]) -> Vec<Range<u64>> {
+    segments
+        .chunk_by(|&a, &b| b - a == 1)
+        .map(|run| run[0] as u64..run[0] as u64 + run.len() as u64)
+        .collect()
+}
+
 fn block_count(rows: usize, block_rows: usize) -> usize {
     if rows <= block_rows {
         1
@@ -1084,6 +1171,7 @@ fn check_layout(layout: &Layout<'_>) -> StridedResult<()> {
 }
 
 mod exec;
+mod pack_cost;
 
 #[cfg(test)]
 #[path = "plan/tests.rs"]

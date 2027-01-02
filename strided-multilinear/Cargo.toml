@@ -35,3 +35,7 @@ harness = false
 [[bench]]
 name = "four_inputs"
 harness = false
+
+[[bench]]
+name = "product_reuse"
+harness = false

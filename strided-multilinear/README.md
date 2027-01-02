@@ -224,12 +224,13 @@ Building the descriptor from a polynomial (a separate descriptor-lowering crate)
 element-indexed inputs (`REPEATED` / `indexed_linear`), half precision, CUDA, and
 shared partial products for degree 2-3 operands. Operations with five or more
 inputs take the scalar per-lane loop (`shortcut:` in `plan/exec.rs`); one to
-four inputs run a runtime-dispatched SIMD body. The exception is a
-four-input operation whose packed inputs (full lane extent, lane stride neither 0
-nor 1) hold more than two segments per path, counted once per operand occurrence:
-it takes the scalar loop too, because every packed segment is copied at every batch
-point. Operations of one to three inputs take the SIMD body whatever they pack. The
-result is the same bits on both routes.
+four inputs run a runtime-dispatched SIMD body. An input whose lanes are not
+adjacent (full lane extent, lane stride neither 0 nor 1) is packed for it: the
+segments the paths name are copied at every batch point. Two kinds of operation with
+packed inputs take the scalar loop instead: one to three inputs when the paths and
+lanes are too few to repay the copies, and four inputs when the packed buffers hold
+more than two segments per path, named or not, counted once per operand occurrence. The result is
+the same bits on both routes.
 
 ## Divergences from the reference
 

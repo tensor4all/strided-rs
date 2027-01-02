@@ -15,6 +15,15 @@ Per-release worklogs live in `docs/worklogs/`.
 - Preserve the existing serial/small path and `norm_row_scratch_len` contract when the split does
   not apply, keeping the exact floating-point reduction order identical across thread counts.
 
+### `strided-nn`: scaled-SiLU tangent and row scale/reduction evaluation (strided-rs#669)
+
+- Add private benchmark candidates and focused tests for a fused scaled-SiLU
+  value/tangent pass and a fused row scale/dot pass, plus a checkpoint-free
+  runnable example and two local benchmark targets. No public API change: the
+  scaled-SiLU candidate shows a temporary-memory win but is below 5 % of the
+  complete stage, and the row candidate does not meet the shared time gate; the
+  existing compositions remain the public path.
+
 ### `strided-multilinear`: four-input operations on the lane kernel (strided-rs#666)
 
 - Run four-input operations through the run-time dispatched SIMD row that one to
@@ -25,6 +34,20 @@ Per-release worklogs live in `docs/worklogs/`.
   tile per packed operand occurrence, as for one to three inputs. When
   those operands hold more than two segments per path, the operation keeps the
   scalar loop and the old figure.
+
+### `strided-multilinear`: pack only the segments the paths name (strided-rs#672)
+
+- An operation with lane-strided inputs copies only the segments its paths name
+  into the lane kernel's tiles, instead of every segment of the buffer. Few paths
+  over many lane-strided segments no longer slow down with the segment count.
+- An operation of one to three inputs compares, at compile time, the work of those
+  copies with the scalar work its paths save, and keeps the scalar loop when packing
+  would lose: a few paths over a few lanes.
+- An operation of four inputs keeps its limit: the scalar loop when its packed
+  buffers hold more than two segments per path. All segments of those buffers count,
+  also the ones no path names and the replay no longer copies.
+- Results are the same bits, and the public API is unchanged. `scratch_len` shrinks
+  to one tile slot per named segment, and to no tiles on the scalar loop.
 
 ### `strided-basic` / `strided-kernel`: thread-count-independent norm reductions (strided-rs#648)
 
